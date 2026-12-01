@@ -13,6 +13,8 @@ import os
 import sqlite3
 import threading
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -46,11 +48,17 @@ class JobStore:
             db.execute("CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, created_at)")
         os.chmod(self.path, 0o600)
 
-    def _connect(self) -> sqlite3.Connection:
+    @contextmanager
+    def _connect(self) -> Iterator[sqlite3.Connection]:
         db = sqlite3.connect(self.path, timeout=10)
-        db.row_factory = sqlite3.Row
-        db.execute("PRAGMA busy_timeout=10000")
-        return db
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA busy_timeout=10000")
+            # Connection.__exit__ commits or rolls back but does not close it.
+            with db:
+                yield db
+        finally:
+            db.close()
 
     @staticmethod
     def _write(db: sqlite3.Connection, record: dict[str, Any]) -> None:

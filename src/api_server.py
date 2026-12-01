@@ -6,7 +6,6 @@ The dashboard uses a bearer token from API_TOKEN or the local .api-token file.
 from __future__ import annotations
 
 import csv
-import hashlib
 import json
 import logging
 import mimetypes
@@ -38,7 +37,7 @@ from .jobs import JobConflict, JobManager, UNFINISHED, public_job, utc_now
 from .pipeline import Pipeline, write_bundle_index
 from .provenance import current_proof as _current_proof
 from .prompt_gallery import SLOT_IDS
-from .utils import PROJECT_ROOT, image_fingerprint, operation_lock as pipeline_lock, read_json, verify_generated_image, write_json
+from .utils import PROJECT_ROOT, image_fingerprint, operation_lock as pipeline_lock, read_json, sha256_file, verify_generated_image, write_json
 from .wm_clean import _engine_dir, _resolve_model, clean_generated_image
 
 log = logging.getLogger("amz.api")
@@ -162,22 +161,14 @@ def _image_path(cfg: Config, asin: str, slot: dict) -> Path | None:
     return path
 
 
-@lru_cache(maxsize=2048)
-def _cached_digest(path: str, size: int, modified: int, changed: int) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
 def _digest(path: Path) -> str:
-    info = path.stat()
-    return _cached_digest(str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    # Timestamps can be restored, and Windows ctime is creation time.
+    # Always read the bytes before reusing expensive decoded image checks.
+    return sha256_file(path)
 
 
 @lru_cache(maxsize=2048)
-def _checked_image(path: str, size: int, modified: int, changed: int, width: int, height: int) -> dict:
+def _checked_image(path: str, digest: str, width: int, height: int) -> dict:
     try:
         return verify_generated_image(path, targets=[width / height],
                                       expected_size=(width, height), expected_format="PNG")
@@ -200,12 +191,13 @@ def _technical_state(cfg: Config, slot: dict, path: Path | None, source_current:
         return "stale", "This legacy output lacks verified fingerprints. Run generation to validate it."
     if not expected_input or expected_input != slot["input_digest"]:
         return "stale", "The source, saved prompt or output settings changed. Regenerate this slot before approval."
-    info = path.stat()
-    quality = _checked_image(str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    digest = _digest(path)
+    quality = _checked_image(str(path), digest,
                              int(cfg.get("studio.panel_width", 1536)), int(cfg.get("studio.panel_height", 2048)))
     if not quality["ok"]:
         return "failed", _safe_detail(quality["reason"])
-    if quality["sha256"] != slot["file_sha256"] or quality["fingerprint"] != slot["image_fingerprint"]:
+    if (digest != slot["file_sha256"] or quality["sha256"] != digest
+            or quality["fingerprint"] != slot["image_fingerprint"]):
         return "stale", "The generated file changed after validation. Regenerate it before approval."
     return "completed", ""
 

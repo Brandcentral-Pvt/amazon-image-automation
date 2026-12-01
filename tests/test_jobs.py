@@ -1,11 +1,13 @@
 """Offline durability, concurrency and actual cooperative-control checks."""
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 from src.jobs import JobConflict, JobManager, JobStore
 
@@ -34,6 +36,36 @@ class DurableJobs(unittest.TestCase):
         manager = JobManager(self.path, execute)
         self.managers.append(manager)
         return manager
+
+    def test_connections_close_after_commit_rollback_and_early_reader_close(self):
+        connections = []
+        connect = sqlite3.connect
+
+        def tracked_connect(*args, **kwargs):
+            connection = connect(*args, **kwargs)
+            connections.append(connection)
+            return connection
+
+        with patch("src.jobs.sqlite3.connect", side_effect=tracked_connect):
+            store = JobStore(self.path)
+            job = store.create("generate", {"asins": ["B012345678"]})
+            with self.assertRaisesRegex(RuntimeError, "abort transaction"):
+                with store._connect() as db:
+                    db.execute("DELETE FROM jobs")
+                    raise RuntimeError("abort transaction")
+            self.assertEqual(store.get(job["id"])["status"], "queued")
+            self.assertEqual(store.active_count(), 1)
+            self.assertEqual(len(store.list()), 1)
+            store.mutate(job["id"], lambda row: row.update(status="paused"))
+            self.assertIsNone(store.claim())
+            store.recover()
+            records = store.records()
+            self.assertEqual(next(records)["id"], job["id"])
+            records.close()
+
+        for connection in connections:
+            with self.assertRaisesRegex(sqlite3.ProgrammingError, "closed"):
+                connection.execute("SELECT 1")
 
     def test_restart_preserves_history_and_marks_active_work_interrupted(self):
         store = JobStore(self.path)

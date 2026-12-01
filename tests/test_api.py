@@ -236,13 +236,22 @@ class APIContracts(unittest.TestCase):
         path = directory / "generated" / f"{SLOT_IDS[0]}.png"
         slots = self.client.get(f"/api/asins/{ASIN}/slots", headers=self.headers).json()["data"]
         self.assertEqual(slots[0]["status"], "completed")
+        original_version = slots[0]["imageVersion"]
         original_stat = path.stat()
         damaged = bytearray(path.read_bytes())
         damaged[len(damaged) // 2] ^= 0xFF
         path.write_bytes(damaged)
         os.utime(path, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
-        slots = self.client.get(f"/api/asins/{ASIN}/slots", headers=self.headers).json()["data"]
+        real_stat = Path.stat
+
+        def unchanged_stat(candidate, *args, **kwargs):
+            # Windows keeps creation time after a same-size edit with restored mtime.
+            return original_stat if candidate == path else real_stat(candidate, *args, **kwargs)
+
+        with patch.object(Path, "stat", unchanged_stat):
+            slots = self.client.get(f"/api/asins/{ASIN}/slots", headers=self.headers).json()["data"]
         self.assertEqual(slots[0]["status"], "failed")
+        self.assertNotEqual(slots[0]["imageVersion"], original_version)
         self.bundle(count=1)
         self.client.post(f"/api/asins/{ASIN}/review", json={"approved": True, "slot_ids": [SLOT_IDS[0]]}, headers=self.headers)
         manifest = read_json(directory / "manifest.json")

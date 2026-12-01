@@ -6,37 +6,47 @@ The pure pipeline digest functions are imported lazily to avoid import cycles.
 from __future__ import annotations
 
 import json
+import hashlib
+import io
 from functools import lru_cache
 from pathlib import Path
 
 from .config import Config
 from .prompt_gallery import SLOT_IDS
-from .utils import image_fingerprint, read_json, safe_child, validate_asin
+from .utils import image_fingerprint, read_json, safe_child, sha256_file, validate_asin
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
 
 
 @lru_cache(maxsize=2048)
-def _reference_hash(path: str, size: int, modified: int, changed: int, min_pixels: int) -> str:
+def _reference_hash(path: str, content_sha256: str, min_pixels: int) -> str:
     from PIL import Image
-    with Image.open(path) as image:
+    payload = Path(path).read_bytes()
+    if hashlib.sha256(payload).hexdigest() != content_sha256:
+        raise ValueError("Source reference changed during validation")
+    with Image.open(io.BytesIO(payload)) as image:
         image.load()
         if min(image.size) < min_pixels:
             raise ValueError("Source reference is too small")
-    return image_fingerprint(path)
+    return image_fingerprint(payload)
 
 
 def _file_stamp(path: Path) -> tuple:
-    info = path.stat() if path.is_file() else None
-    return (str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns) if info else (str(path), None)
+    # Windows creation time and restored modification times cannot prove unchanged
+    # contents. Cache the expensive checks by freshly computed file bytes instead.
+    return (str(path), sha256_file(path) if path.is_file() else None)
 
 
 @lru_cache(maxsize=4096)
 def _expected_digest(config_json: str, template_stamp: tuple, gallery_stamp: tuple,
                      prompt: str, refs: tuple[str, ...], include_watermark: bool) -> str:
     from .pipeline import compute_input_digest
-    return compute_input_digest(Config(json.loads(config_json)), {"prompt": prompt}, list(refs),
-                                include_watermark=include_watermark)
+    digest = compute_input_digest(Config(json.loads(config_json)), {"prompt": prompt}, list(refs),
+                                  include_watermark=include_watermark)
+    for stamp in (template_stamp, gallery_stamp):
+        if stamp and _file_stamp(Path(stamp[0])) != stamp:
+            raise ValueError("Prompt inputs changed during provenance validation")
+    return digest
 
 
 def current_proof(cfg: Config, asin: str, manifest: dict, *,
@@ -69,8 +79,7 @@ def current_proof(cfg: Config, asin: str, manifest: dict, *,
             if path.name.startswith(".") or path.suffix.lower() not in IMAGE_EXTENSIONS or not path.is_file():
                 continue
             safe_child(references, path.name)
-            info = path.stat()
-            hashes.append(_reference_hash(str(path), info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+            hashes.append(_reference_hash(str(path), sha256_file(path),
                                           int(cfg.get("amazon.min_image_px", 500))))
         if not hashes or compute_source_digest(product, hashes) != manifest["source_digest"]:
             return False, {}

@@ -44,7 +44,7 @@ class GeminiProfileTests(unittest.TestCase):
         self.assertIs(context, pw.chromium.context)
         self.assertIsNone(browser)
         path, kwargs = pw.chromium.calls[0]
-        self.assertEqual(path, "C:/isolated-gemini")
+        self.assertEqual(path, str(ensure.return_value[0]))
         self.assertIn("--profile-directory=Profile 2", kwargs["args"])
         self.assertEqual(kwargs["channel"], "chrome")
         self.assertFalse(kwargs["headless"])
@@ -69,7 +69,10 @@ class GeminiProfileTests(unittest.TestCase):
         pw = FakePlaywright()
         self.assertEqual(launch_gemini_context(pw, cfg), (pw.chromium.context, None))
         path, kwargs = pw.chromium.calls[0]
-        self.assertEqual(path, "/gemini-profile")
+        expected = cfg.resolve(cfg.get("gemini.user_data_dir"))
+        self.assertEqual(path, str(expected))
+        self.assertNotEqual(Path(path), cfg.resolve(cfg.get("browser.user_data_dir")))
+        mkdir.assert_called_once_with(expected)
         self.assertEqual(kwargs["channel"], "chrome")
         self.assertIn("--profile-directory=Default", kwargs["args"])
 

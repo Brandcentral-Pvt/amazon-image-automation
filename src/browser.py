@@ -370,7 +370,7 @@ def ensure_gemini_profile(cfg: Config) -> tuple[Path, str] | None:
     if _cookie_files_missing(src, dest / folder):
         log.warning(
             "cookie files could not be copied (Chrome is probably running). Close ALL Chrome "
-            "windows and run again, or log in once with: python run.py login --gemini"
+            "windows and run again, or log in once with: python run.py login"
         )
     return dest, folder
 
