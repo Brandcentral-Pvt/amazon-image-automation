@@ -1,7 +1,6 @@
-"""Pass every generated image through the Veo/Gemini watermark remover.
+"""Optional external Gemini watermark cleanup with strict, hash-bound provenance.
 
-Every image the pipeline finalises is handed to the removal engine
-(`wm_core.py` inside the user's local remover app) BEFORE it counts as done:
+When enabled, cleanup must succeed before a generated slot counts as done:
 
   output/<ASIN>/generated/01_hero_white.png   <- cleaned IN PLACE (related place)
   output/<ASIN>/generated/_with_watermark/    <- pre-clean pixels (provenance)
@@ -9,7 +8,7 @@ Every image the pipeline finalises is handed to the removal engine
 Statuses reported for the manifest:
   removed  - sparkle found + inpainted, file replaced with the clean image
   no-mark  - detector found nothing -> file left untouched (safe default)
-  error    - engine problem -> file kept as generated (never breaks the run)
+  error    - engine problem; the original is restored and the slot must fail
   skipped  - model/file/python missing
   disabled - watermark.enabled: false
 """
@@ -23,7 +22,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import Config
-from .utils import iter_real_files, log
+from .utils import (aspect_targets, atomic_write_bytes, image_fingerprint, iter_real_files,
+                    read_json, safe_child, sha256_file, utc_now,
+                    verify_generated_image, write_json)
 
 WORKER = Path(__file__).resolve().parent / "wm_worker.py"
 
@@ -38,13 +39,15 @@ def iter_generated_images(gen_dir: Path) -> list[Path]:
 
 
 def _engine_dir(cfg: Config) -> str:
-    return str(Path(str(cfg.get("watermark.engine_dir", ""))).expanduser())
+    return str(cfg.resolve(Path(str(cfg.get("watermark.engine_dir", ""))).expanduser()))
 
 
 def _resolve_python(cfg: Config, engine_dir: str) -> str:
     """Prefer the remover app's own venv (wm_core + onnxruntime live there)."""
     configured = (str(cfg.get("watermark.python") or "") or "").strip()
     if configured:
+        if "/" in configured or "\\" in configured:
+            return str(cfg.resolve(Path(configured).expanduser()))
         return configured
     candidates = [
         Path(engine_dir) / ".venv" / "Scripts" / "python.exe",   # Windows venv
@@ -59,116 +62,224 @@ def _resolve_python(cfg: Config, engine_dir: str) -> str:
 def _resolve_model(cfg: Config, engine_dir: str) -> Path:
     configured = (str(cfg.get("watermark.model") or "") or "").strip()
     if configured:
-        return Path(configured).expanduser()
+        return cfg.resolve(Path(configured).expanduser())
     return Path(engine_dir) / "models" / "lama_fp32.onnx"
 
 
+def bound_original(path: Path) -> Path | None:
+    """Return an original only when hashes bind it to this exact accepted output."""
+    backup = path.parent / "_with_watermark" / path.name
+    metadata = read_json(Path(str(backup) + ".provenance.json"), {}) or {}
+    if not isinstance(metadata, dict):
+        return None
+    try:
+        if (backup.is_file() and not backup.is_symlink()
+                and backup.resolve().is_relative_to(path.parent.resolve())
+                and metadata.get("output_sha256") == sha256_file(path)
+                and metadata.get("original_sha256") == sha256_file(backup)):
+            image_fingerprint(backup)  # full decode before treating it as a reference
+            return backup
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def clean_generated_image(path: Path, cfg: Config) -> dict[str, Any]:
-    """Run ONE generated image through the sparkle remover, in place."""
-    if not bool(cfg.get("watermark.enabled", False)):
+    """Run the optional external cleaner; never represent a failed worker as success."""
+    if not cfg.get("watermark.enabled", False):
         return {"status": "disabled"}
-
     path = Path(path)
-    if not path.exists():
-        return {"status": "skipped", "detail": "file missing"}
-
+    if not path.is_file() or path.is_symlink():
+        return {"status": "skipped", "detail": "Image file is missing or is a symlink"}
+    if (path.parent / "_with_watermark").is_symlink():
+        return {"status": "error", "detail": "Watermark provenance directory must not be a symlink"}
     engine_dir = _engine_dir(cfg)
-    python = _resolve_python(cfg, engine_dir)
     model = _resolve_model(cfg, engine_dir)
-    orig_dir = path.parent / "_with_watermark"
-    timeout = int(cfg.get("watermark.timeout_sec", 180))
-    device = str(cfg.get("watermark.device", "cpu") or "cpu")
-    threads = int(cfg.get("watermark.threads", 0))
-
-    if not model.exists():
-        log.warning("wm: model not found (%s) - image kept as generated", model)
-        return {"status": "skipped", "detail": f"model missing: {model}"}
-
-    cmd = [python, str(WORKER), str(path), engine_dir, str(model),
-           str(orig_dir), device, str(threads)]
-    t0 = time.time()
+    if not (Path(engine_dir) / "wm_core.py").is_file() or not model.is_file():
+        return {"status": "skipped", "detail": "Configured watermark engine or model is missing"}
+    original_bytes = path.read_bytes()
+    before = sha256_file(path)
     try:
-        proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
-                              errors="replace", timeout=timeout,
-                              cwd=str(WORKER.parent.parent))
+        before_fingerprint = image_fingerprint(original_bytes)
+    except (OSError, ValueError) as exc:
+        return {"status": "error", "detail": f"Input image cannot be decoded: {exc}"}
+    started = time.monotonic()
+    def failed(detail):
+        # A timeout, nonzero exit or invalid response must not leave an unverified edit.
+        try:
+            if not path.is_file() or sha256_file(path) != before:
+                atomic_write_bytes(path, original_bytes)
+        except OSError as exc:
+            detail += f"; restoring the original failed: {exc}"
+        return {"status": "error", "detail": str(detail)[:500],
+                "input_sha256": before, "seconds": round(time.monotonic() - started, 2)}
+    command = [_resolve_python(cfg, engine_dir), str(WORKER), str(path), engine_dir,
+               str(model), str(path.parent / "_with_watermark"),
+               str(cfg.get("watermark.device", "cpu")), str(int(cfg.get("watermark.threads", 0)))]
+    try:
+        process = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
+                                 errors="replace", timeout=int(cfg.get("watermark.timeout_sec", 180)),
+                                 cwd=str(WORKER.parent.parent))
     except subprocess.TimeoutExpired:
-        log.warning("wm: cleaner timed out after %ds - image kept as generated", timeout)
-        return {"status": "error", "detail": f"timeout after {timeout}s"}
+        return failed("Watermark worker timed out")
     except OSError as exc:
-        log.warning("wm: cleaner could not start (%s) - image kept as generated", exc)
-        return {"status": "error", "detail": f"start failed: {exc}"}
-
-    out = (proc.stdout or "").strip()
+        return failed(f"Watermark worker could not start: {exc}")
+    if process.returncode != 0:
+        return failed(f"Watermark worker exited with status {process.returncode}: "
+                      + (process.stderr or process.stdout or "No diagnostics")[-250:])
     try:
-        result = json.loads(out.splitlines()[-1]) if out else {}
+        result = json.loads((process.stdout or "").strip().splitlines()[-1])
     except (ValueError, IndexError):
-        result = {}
-    if not isinstance(result, dict) or not result:
-        log.warning("wm: cleaner produced no result (rc=%s) - image kept as generated",
-                    proc.returncode)
-        return {"status": "error",
-                "detail": ((proc.stderr or out or f"exit {proc.returncode}").strip()[:300])}
-
-    result.setdefault("seconds", round(time.time() - t0, 2))
-    status = result.get("status")
-    if status == "removed":
-        log.info("wm: sparkle removed from %s (%s, verdict: %s, %.1fs)", path.name,
-                 result.get("method", "?"), result.get("verdict", "?"),
-                 float(result.get("seconds", 0)))
-    elif status == "no-mark":
-        log.info("wm: no sparkle in %s (probe %.2f) - left untouched", path.name,
-                 float(result.get("probe", 0)))
-    else:
-        log.warning("wm: cleaner error for %s: %s - image kept as generated",
-                    path.name, result.get("detail", "?"))
+        return failed("Watermark worker returned no valid result")
+    if not isinstance(result, dict) or result.get("status") not in {"removed", "no-mark"} or result.get("ghost"):
+        return failed("Watermark worker did not confirm a clean result")
+    try:
+        image_fingerprint(path)
+        after = sha256_file(path)
+    except (OSError, ValueError) as exc:
+        return failed(f"Watermark output cannot be decoded: {exc}")
+    if result["status"] == "no-mark" and after != before:
+        return failed("No-mark result unexpectedly changed the image")
+    backup = bound_original(path)
+    if result["status"] == "removed" and backup is None:
+        return failed("Cleaned output has no matching original-image provenance")
+    result.update(input_sha256=before, input_image_fingerprint=before_fingerprint, output_sha256=after,
+                  original_sha256=sha256_file(backup) if backup else before,
+                  seconds=round(time.monotonic() - started, 2))
     return result
 
 
-def clean_existing(asin_dir: Path, cfg: Config) -> dict[str, int]:
-    """Retro-clean an already-generated bundle (run.py clean --asins ...)."""
-    stats: dict[str, int] = {}
-    for f in iter_generated_images(Path(asin_dir) / "generated"):
-        status = clean_generated_image(f, cfg).get("status", "error")
-        stats[status] = stats.get(status, 0) + 1
-    return stats
+def reconcile_cleaned_slot(slot: dict, path: Path, result: dict, cfg: Config, *,
+                           source_current: bool = False, expected_input: str | None = None,
+                           expected_generation: str | None = None) -> bool:
+    """Apply strict cleanup/format checks and invalidate approvals of changed bytes."""
+    prior_status = slot.get("status", "pending")
+    previous = slot.get("file_sha256") or (slot.get("review") or {}).get("file_sha256")
+    input_current = (bool(slot.get("file_sha256")) and result.get("input_sha256") == slot["file_sha256"]
+                     and bool(slot.get("image_fingerprint"))
+                     and result.get("input_image_fingerprint") == slot["image_fingerprint"])
+    check = cfg.get("gemini.image_check", {}) or {}
+    validation = verify_generated_image(
+        path, targets=aspect_targets(cfg),
+        min_long_side=int(check.get("min_long_side_px", 1000)),
+        aspect_tol=float(check.get("aspect_tolerance", 0.03)),
+        expected_size=(int(cfg.get("studio.panel_width", 1536)), int(cfg.get("studio.panel_height", 2048))),
+        expected_format="PNG")
+    success = (result.get("status") in {"removed", "no-mark"}
+               and not result.get("ghost") and validation["ok"])
+    generation_current = (input_current and source_current and bool(expected_input) and (
+        slot.get("input_digest") == expected_input
+        or (bool(expected_generation) and slot.get("generation_digest") == expected_generation)))
+    slot["watermark"] = slot["watermark_final"] = dict(result)
+    if path.is_file():
+        current = sha256_file(path)
+        slot["file_sha256"] = current
+        if previous != current:
+            slot.pop("review", None)
+            slot["review_status"] = "pending"
+        if validation["ok"]:
+            slot["image_fingerprint"] = image_fingerprint(path)
+    if success and prior_status != "ok":
+        # Cleanup establishes only its own result. It cannot reconstruct generation
+        # provenance or make an outdated, failed, or never-accepted panel current.
+        slot["status"] = prior_status
+        slot["error"] = slot.get("error") or "Cleanup cannot approve outdated or unaccepted generation; regenerate this slot"
+        slot.pop("review", None)
+        slot["review_status"] = "pending"
+        success = False
+    elif success and not generation_current:
+        slot["status"] = "stale"
+        slot["error"] = "Cleanup cannot verify the current generation provenance; regenerate this slot"
+        slot.pop("review", None)
+        slot["review_status"] = "pending"
+        success = False
+    elif not success:
+        slot["status"] = "failed"
+        slot["error"] = str(result.get("detail") or validation.get("reason") or "Watermark cleanup failed")
+        slot.pop("review", None)
+        slot["review_status"] = "pending"
+    else:
+        slot["status"] = "ok"
+        # Rebase only after source/generation proof and a confirmed clean result.
+        slot["input_digest"] = expected_input
+        slot.pop("error", None)
+    slot["updated_at"] = utc_now()
+    return success
+
+
+def clean_bundle(asin_dir: Path, cfg: Config) -> dict[str, Any]:
+    """Reconcile standalone cleanup with its manifest. Caller owns operation_lock."""
+    asin_dir = Path(asin_dir)
+    manifest = read_json(asin_dir / "manifest.json", {}) or {}
+    slots = manifest.get("slots", {})
+    totals: dict[str, Any] = {"ok": 0, "failed": 0, "slots_ok": 0, "slots_failed": 0, "images": []}
+    if not cfg.get("watermark.enabled", False):
+        return {**totals, "failed": 1, "error": "Watermark cleanup is disabled"}
+    if not slots:
+        return {**totals, "failed": 1, "error": "No recorded generated images to clean"}
+    from .provenance import current_proof
+    source_current, expected_inputs = current_proof(cfg, asin_dir.name, manifest)
+    generation_current, expected_generations = current_proof(cfg, asin_dir.name, manifest, include_watermark=False)
+    for slot_id, slot in slots.items():
+        if not slot.get("file"):
+            continue
+        try:
+            path = safe_child(asin_dir, str(slot["file"]))
+            if path.parent.resolve() != (asin_dir / "generated").resolve() or path.suffix.lower() not in IMAGE_EXTS:
+                raise ValueError("Slot image path is not in the generated directory")
+            result = clean_generated_image(path, cfg)
+            success = reconcile_cleaned_slot(slot, path, result, cfg,
+                                             source_current=source_current and generation_current,
+                                             expected_input=expected_inputs.get(slot_id),
+                                             expected_generation=expected_generations.get(slot_id))
+        except (OSError, ValueError) as exc:
+            result = {"status": "error", "detail": str(exc)}
+            slot.update(status="failed", error=str(exc), watermark_final=result, review_status="pending")
+            slot.pop("review", None)
+            success = False
+        totals["slots_ok" if success else "slots_failed"] += 1
+        totals["images"].append({"slot": slot_id, **result})
+    if not totals["images"]:
+        return {**totals, "failed": 1, "error": "No recorded generated images to clean"}
+    totals["failed"] = int(bool(totals["slots_failed"]))
+    totals["ok"] = int(not totals["failed"])
+    manifest["updated_at"] = utc_now()
+    manifest.setdefault("stages", {})["watermark"] = {
+        "status": "failed" if totals["failed"] else "done", "at": utc_now(),
+        "ok": totals["slots_ok"], "failed": totals["slots_failed"]}
+    from .prompt_gallery import SLOT_IDS
+    count = sum(slots.get(sid, {}).get("status") == "ok" for sid in SLOT_IDS)
+    manifest["stages"]["generate"] = {"status": "generated" if count == 8 else "partial" if count else "failed",
+                                         "ok": count, "failed": totals["slots_failed"], "at": utc_now()}
+    write_json(asin_dir / "manifest.json", manifest)
+    from .pipeline import write_bundle_index
+    write_bundle_index(cfg, asin_dir.name, manifest)
+    write_json(asin_dir / "generated" / "clean_report.json", {"at": utc_now(), **totals})
+    return totals
+
+
+def clean_existing(asin_dir: Path, cfg: Config) -> dict[str, Any]:
+    """Compatibility entry point for manifest-aware standalone cleanup."""
+    return clean_bundle(asin_dir, cfg)
 
 
 def sweep_generated(asin_dir: Path, cfg: Config, manifest: dict | None = None) -> dict[str, int]:
-    """Final verifying pass over EVERY image of a finished batch (per ASIN).
-
-    The per-slot clean runs right after each image; this second pass re-checks
-    all of them once the batch completes, because a retry/side-channel render
-    can still carry a sparkle the first detection missed. Any mark found in the
-    sweep is removed in place, and the outcome is recorded as `watermark_final`
-    on the slot (the original `watermark` record of the first pass is kept).
-
-    Returns counters (removed / no-mark / error / skipped / ghost / disabled).
-    """
-    stats = {"removed": 0, "no-mark": 0, "error": 0, "skipped": 0, "disabled": 0, "ghost": 0}
-    if not bool(cfg.get("watermark.enabled", False)):
-        return stats
-    asin_dir = Path(asin_dir)
-    files = iter_generated_images(asin_dir / "generated")
-    if not files:
-        return stats
-    log.info("wm: final sweep over %d image(s) of the finished batch", len(files))
-    by_file: dict[str, str] = {}
-    if manifest:
-        by_file = {str(d.get("file") or ""): sid
-                   for sid, d in manifest.get("slots", {}).items() if d.get("file")}
-    for f in files:
-        res = clean_generated_image(f, cfg)
-        status = res.get("status", "error")
-        stats[status] = stats.get(status, 0) + 1
-        if res.get("ghost"):
-            stats["ghost"] += 1
-        sid = by_file.get(f"generated/{f.name}") or by_file.get(f.name)
-        if sid is not None and manifest is not None:
-            manifest.setdefault("slots", {}).setdefault(sid, {})["watermark_final"] = res
-        if status == "removed":
-            log.info("wm (sweep): sparkle found + removed in %s", f.name)
-        elif status == "no-mark":
-            log.debug("wm (sweep): %s clean", f.name)
-        elif status != "disabled":
-            log.warning("wm (sweep): %s status %s - inspect %s", f.name, status, f.name)
+    """Explicit inspection helper; normal generation performs one strict cleanup per slot."""
+    stats: dict[str, int] = {}
+    from .provenance import current_proof
+    source_current, expected_inputs = current_proof(cfg, Path(asin_dir).name, manifest or {})
+    generation_current, expected_generations = current_proof(cfg, Path(asin_dir).name, manifest or {}, include_watermark=False)
+    for path in iter_generated_images(Path(asin_dir) / "generated"):
+        result = clean_generated_image(path, cfg)
+        state = result.get("status", "error")
+        stats[state] = stats.get(state, 0) + 1
+        if result.get("ghost"):
+            stats["ghost"] = stats.get("ghost", 0) + 1
+        if manifest:
+            for slot_id, slot in manifest.get("slots", {}).items():
+                if slot.get("file") == f"generated/{path.name}":
+                    reconcile_cleaned_slot(slot, path, result, cfg,
+                                           source_current=source_current and generation_current,
+                                           expected_input=expected_inputs.get(slot_id),
+                                           expected_generation=expected_generations.get(slot_id))
     return stats

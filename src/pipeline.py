@@ -1,334 +1,436 @@
-"""Orchestration: ASIN -> scrape -> base images -> prompts -> 8 images -> manifest."""
+"""Gemini-only orchestration with verified resume and durable per-slot state."""
 from __future__ import annotations
 
-import datetime as dt
+import hashlib
+import json
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import Config
+from .casting import CAST_VERSION, local_casting
 from .downloader import download_base_images
 from .models import ProductData
-from .prompts import build_bundle
+from .prompt_gallery import GALLERY_VERSION, SLOT_IDS
+from .prompts import PROMPT_VERSION, build_bundle
 from .tracker import build_tracker
-from .utils import (aspect_targets, ensure_dir, human_delay, iter_real_files, log,
-                    read_json, rel, verify_generated_image, write_json)
-from .wm_clean import clean_generated_image, sweep_generated
+from .utils import (aspect_targets, atomic_write_bytes, ensure_dir, human_delay,
+                    image_fingerprint, iter_real_files, log, operation_lock,
+                    read_json, safe_child, sha256_file, utc_now, validate_asin,
+                    verify_generated_image, write_json)
+from .wm_clean import clean_generated_image
+
+
+class PipelineCancelled(RuntimeError):
+    """A caller requested cancellation at an operation checkpoint."""
+
+
+def compute_source_digest(product: ProductData | dict, ref_hashes: list[str]) -> str:
+    """Bind current product facts and ordered source pixels, excluding scrape timestamps."""
+    raw = product.to_dict() if isinstance(product, ProductData) else ProductData.from_dict(product).to_dict()
+    data = {key: raw.get(key) for key in ("asin", "title", "brand", "category", "bullets", "attributes")}
+    data["references"] = ref_hashes
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def compute_input_digest(cfg: Config, item: dict, ref_hashes: list[str], *, include_watermark: bool = True) -> str:
+    """Pure contract check used by resume and API review without planning or network IO."""
+    template = cfg.resolve(cfg.get("studio.templates", "prompts/aiie_studio.yaml"))
+    gallery = cfg.resolve(cfg.get("gallery.path", "DOCUMENTATION/all_prompts_compilation.json"))
+    studio = {key: cfg.get(f"studio.{key}", default) for key, default in {
+        "panel_width": 1536, "panel_height": 2048, "panel_aspect": "3:4",
+        "model_policy": "fresh", "background_policy": "consistent"}.items()}
+    image_check = {key: cfg.get(f"gemini.image_check.{key}", default) for key, default in {
+        "enabled": True, "min_long_side_px": 1000, "aspect_tolerance": 0.03,
+        "reject_reference_echo": True, "reject_duplicate_panel": True}.items()}
+    data = {"version": PROMPT_VERSION, "cast_version": CAST_VERSION, "gallery_version": GALLERY_VERSION,
+            "provider": "gemini", "prompt": item["prompt"],
+            "references": ref_hashes, "studio": studio,
+            "casting": cfg.get("casting.overrides", {}),
+            "gallery": {"enabled": cfg.get("gallery.enabled", True),
+                        "exclude_categories": sorted({"SYSTEM TASK CODE", *cfg.get("gallery.exclude_categories", [])})},
+            "template_sha256": sha256_file(template) if template.is_file() else None,
+            "gallery_sha256": sha256_file(gallery) if cfg.get("gallery.enabled", True) and gallery.is_file() else None,
+            "dimensions": [cfg.get("studio.panel_width", 1536), cfg.get("studio.panel_height", 2048)],
+            "format": "PNG",
+            "image_check": image_check}
+    if include_watermark:
+        enabled = bool(cfg.get("watermark.enabled", False))
+        data["watermark"] = {"enabled": enabled}
+        if enabled:
+            data["watermark"].update({key: cfg.get(f"watermark.{key}", default) for key, default in {
+                "engine_dir": "", "python": "", "model": "", "device": "cpu",
+                "threads": 0, "timeout_sec": 180}.items()})
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def write_bundle_index(cfg: Config, asin: str, manifest: dict[str, Any]) -> None:
+    """Refresh the local operator checklist without initializing external tracking."""
+    lines = [f"# {asin}: image bundle", "", str(manifest.get("product", {}).get("title", "")), "",
+             "Technical success does not certify product fidelity or marketplace compliance. Review every image before use.", "",
+             "| Slot | File | Technical status | Human review |", "|---|---|---|---|"]
+    for sid in SLOT_IDS:
+        slot = manifest.get("slots", {}).get(sid, {})
+        review = slot.get("review_status", "pending")
+        record = slot.get("review", {})
+        if review in {"approved", "rejected"} and record.get("file_sha256") != slot.get("file_sha256"):
+            review = "pending"
+        lines.append(f"| {sid} | {slot.get('file', '')} | {slot.get('status', 'pending')} | {review} |")
+    atomic_write_bytes(safe_child(cfg.asin_dir(asin), "README.md"), ("\n".join(lines) + "\n").encode())
 
 
 class Pipeline:
-    def __init__(self, cfg: Config, dry_run: bool = False, force: bool = False):
-        self.cfg = cfg
-        self.dry_run = dry_run
-        self.force = force
+    def __init__(self, cfg: Config, dry_run: bool = False, force: bool = False,
+                 on_event: Callable[[dict], None] | None = None,
+                 check_control: Callable[[], None] | None = None):
+        cfg.validate()
+        self.cfg, self.dry_run, self.force = cfg, dry_run, force
+        self.on_event, self.check_control = on_event, check_control
         self.tracker = build_tracker(cfg)
 
-    # ------------------------------------------------------------- helpers
+    def _checkpoint(self) -> None:
+        if self.check_control:
+            self.check_control()
+
+    def _event(self, kind: str, **fields) -> None:
+        if self.on_event:
+            self.on_event({"type": kind, "at": utc_now(), **fields})
+
     def asin_dir(self, asin: str) -> Path:
         return ensure_dir(self.cfg.asin_dir(asin))
 
     def manifest_path(self, asin: str) -> Path:
-        return self.asin_dir(asin) / "manifest.json"
+        return safe_child(self.asin_dir(asin), "manifest.json")
 
     def load_manifest(self, asin: str) -> dict[str, Any]:
-        return read_json(self.manifest_path(asin), {}) or {
-            "asin": asin,
-            "created_at": dt.datetime.now().isoformat(timespec="seconds"),
-            "stages": {},
-            "slots": {},
-        }
+        manifest = read_json(self.manifest_path(asin), {}) or {}
+        manifest.update(asin=asin, provider="gemini", expected_slots=list(SLOT_IDS))
+        manifest.setdefault("created_at", utc_now())
+        manifest.setdefault("stages", {})
+        manifest.setdefault("slots", {})
+        return manifest
 
     def save_manifest(self, asin: str, manifest: dict[str, Any]) -> None:
-        manifest["updated_at"] = dt.datetime.now().isoformat(timespec="seconds")
+        manifest["updated_at"] = utc_now()
         write_json(self.manifest_path(asin), manifest)
 
     def report(self, asin: str, product: ProductData | None, manifest: dict[str, Any],
                status: str, error: str = "") -> None:
-        slots_done = sum(1 for s in manifest.get("slots", {}).values() if s.get("status") == "ok")
-        job = {
-            "asin": asin,
-            "status": status,
-            "product_title": (product.title if product else manifest.get("product", {}).get("title", ""))[:250],
-            "brand": (product.brand if product else manifest.get("product", {}).get("brand", "")),
-            "base_images_found": len(iter_real_files(self.asin_dir(asin) / "base_images",
-                                                     "*.[jJpP][pnN]*")),
-            "slots_done": f"{slots_done}/8",
-            "bundle_path": rel(self.asin_dir(asin)),
-            "error": error[:400],
-            "updated_at": dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-        }
+        manifest["status"] = status
+        slots_done = sum(manifest.get("slots", {}).get(s, {}).get("status") == "ok" for s in SLOT_IDS)
+        job = {"asin": asin, "status": status,
+               "product_title": (product.title if product else manifest.get("product", {}).get("title", ""))[:250],
+               "brand": product.brand if product else manifest.get("product", {}).get("brand", ""),
+               "base_images_found": len(self._reference_files(asin, validate=False)),
+               "slots_done": f"{slots_done}/8", "bundle_path": str(self.asin_dir(asin)),
+               "error": error[:400], "updated_at": utc_now()}
+        self.save_manifest(asin, manifest)
         try:
             self.tracker.upsert(job)
-        except Exception as exc:  # noqa: BLE001
-            log.warning("tracker update failed for %s: %s", asin, exc)
+        except Exception as exc:
+            log.warning("Tracker update failed for %s: %s", asin, exc)
 
-    # ------------------------------------------------------------- stage 1
+    def _reference_files(self, asin: str, validate: bool = True) -> list[Path]:
+        from PIL import Image
+        directory = safe_child(self.asin_dir(asin), "base_images")
+        paths = [p for p in iter_real_files(directory)
+                 if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}]
+        checked = []
+        for path in paths:
+            safe_child(directory, path.name)
+            if validate:
+                with Image.open(path) as image:
+                    image.load()
+                    if min(image.size) < int(self.cfg.get("amazon.min_image_px", 500)):
+                        raise ValueError(f"Reference image is too small: {path.name}")
+            checked.append(path)
+        if validate and not checked:
+            raise ValueError("No valid product reference images; scrape this ASIN successfully first")
+        return checked
+
+    def _failure(self, asin: str, product: ProductData | None, stage: str, error: Exception) -> None:
+        manifest = self.load_manifest(asin)
+        manifest["stages"][stage] = {"status": "failed", "error": str(error)[:600], "at": utc_now()}
+        self.report(asin, product, manifest, "failed", str(error))
+        self._event("asin_failed", asin=asin, status="failed", error=str(error)[:600])
+        log.error("%s: %s failed: %s", asin, stage, error)
+
+    @staticmethod
+    def _asins(asins: list[str]) -> list[str]:
+        values = list(dict.fromkeys(validate_asin(a) for a in asins))
+        if not values:
+            raise ValueError("At least one ASIN is required")
+        return values
+
     def scrape(self, asins: list[str]) -> dict[str, ProductData]:
         from .scraper import scrape_many
-
-        log.info("=== STAGE 1: scraping %d ASIN(s) ===", len(asins))
-        products = scrape_many(asins, self.cfg)
-
-        for asin, product in products.items():
-            adir = self.asin_dir(asin)
-            write_json(adir / "product.json", product.to_dict())
-            manifest = self.load_manifest(asin)
-            manifest["product"] = product.to_dict()
-            manifest["stages"]["scrape"] = {
-                "status": product.scrape_status,
-                "at": dt.datetime.now().isoformat(timespec="seconds"),
-                "error": product.scrape_error,
-            }
-            if product.scrape_status == "ok":
-                bases = download_base_images(product, adir, self.cfg)
-                manifest["stages"]["base_images"] = {
-                    "status": "ok" if bases else "empty",
-                    "count": len(bases),
-                    "files": [rel(p, adir) for p in bases],
-                }
-                self.save_manifest(asin, manifest)
-                self.report(asin, product, manifest, "scraped")
-            else:
-                self.save_manifest(asin, manifest)
-                self.report(asin, product, manifest, "failed", product.scrape_error)
+        asins = self._asins(asins)
+        products = {}
+        with operation_lock(self.cfg):
+            for asin in asins:
+                self._checkpoint()
+                self._event("asin_start", asin=asin, stage="scrape")
+                product = None
+                try:
+                    product = scrape_many([asin], self.cfg).get(asin)
+                    if product is None:
+                        raise ValueError("Scraper returned no product for the requested ASIN")
+                    if product.scrape_status != "ok":
+                        raise ValueError(product.scrape_error or "Product scrape failed")
+                    references = download_base_images(product, self.asin_dir(asin), self.cfg)
+                    if not references:
+                        raise ValueError("Current source-image refresh failed; previous references were not reused")
+                    manifest = self.load_manifest(asin)
+                    source_digest = compute_source_digest(product, [image_fingerprint(p) for p in references])
+                    changed = manifest.get("source_digest") != source_digest
+                    manifest["source_digest"] = source_digest
+                    manifest["product"] = product.to_dict()
+                    manifest["stages"]["scrape"] = {"status": "ok", "at": utc_now()}
+                    manifest["stages"]["base_images"] = {
+                        "status": "ok", "count": len(references),
+                        "files": [p.relative_to(self.asin_dir(asin)).as_posix() for p in references]}
+                    # Until prompts and all reference digests are revalidated, a new scrape
+                    # must not leave previous assets marked current or approved.
+                    if changed:
+                        for previous in manifest["slots"].values():
+                            previous["status"] = "stale"
+                            previous["review_status"] = "pending"
+                            previous.pop("review", None)
+                    write_json(safe_child(self.asin_dir(asin), "product.json"), product.to_dict())
+                    self.report(asin, product, manifest, "scraped")
+                    self._event("asin_complete", asin=asin, stage="scrape", status="scraped")
+                except PipelineCancelled:
+                    raise
+                except Exception as exc:
+                    product = product or ProductData(asin=asin, domain=self.cfg.get("amazon.domain"))
+                    product.scrape_status, product.scrape_error = "failed", str(exc)[:600]
+                    write_json(safe_child(self.asin_dir(asin), "product.json"), product.to_dict())
+                    self._failure(asin, product, "scrape", exc)
+                products[asin] = product
         return products
 
-    # ------------------------------------------------------------- stage 2
+    def _gate(self, path: Path, refs: set[str], seen: set[str]) -> dict:
+        return verify_generated_image(
+            path, targets=aspect_targets(self.cfg),
+            min_long_side=max(1000, int(self.cfg.get("gemini.image_check.min_long_side_px", 1000))),
+            aspect_tol=float(self.cfg.get("gemini.image_check.aspect_tolerance", 0.03)),
+            ref_hashes=refs, seen_hashes=seen,
+            expected_size=(int(self.cfg.get("studio.panel_width", 1536)),
+                           int(self.cfg.get("studio.panel_height", 2048))),
+            expected_format="PNG")
+
+    def _input_digest(self, item: dict, ref_hashes: list[str]) -> str:
+        return compute_input_digest(self.cfg, item, ref_hashes)
+
     def generate(self, asins: list[str], only_slots: list[str] | None = None,
                  extra_notes: str = "") -> dict[str, Any]:
-        log.info("=== STAGE 2: generating image bundles for %d ASIN(s) ===", len(asins))
-
-        prepared: dict[str, tuple[ProductData, list[dict], list[Path], str]] = {}
-        for asin in asins:
-            adir = self.asin_dir(asin)
-            pdata = read_json(adir / "product.json")
-            if not pdata:
-                log.error("%s: no product.json - run scrape first", asin)
-                self.report(asin, None, self.load_manifest(asin), "failed", "missing product.json")
-                continue
-            product = ProductData.from_dict(pdata)
-            if product.scrape_status != "ok":
-                log.error("%s: scrape was not successful - skipping", asin)
-                continue
-            bundle, master = build_bundle(product, adir, self.cfg, extra_notes=extra_notes)
-            refs = iter_real_files(adir / "base_images")
-            if not refs:
-                log.warning("%s: no base images found; prompts will run text-only", asin)
-            prepared[asin] = (product, bundle, refs, master)
-
-        if not prepared:
-            return {"ok": 0, "failed": len(asins)}
-
-        if self.dry_run:
-            for asin, (_p, bundle, _r, _m) in prepared.items():
-                log.info("%s: [dry-run] %d prompts prepared", asin, len(bundle))
-            return {"ok": len(prepared), "failed": 0, "dry_run": True}
-
-        provider = str(self.cfg.get("generation.provider", "gemini")).strip().lower()
-        if provider == "chatgpt":
-            from .chatgpt_web import ChatGPTWeb as Generator
-        elif provider == "gemini":
-            from .gemini_web import GeminiWeb as Generator
-        else:
-            raise ValueError(f"unsupported image generation provider: {provider}")
-
+        asins = self._asins(asins)
+        selected = list(SLOT_IDS) if only_slots is None else list(dict.fromkeys(only_slots))
+        if not selected or any(s not in SLOT_IDS for s in selected):
+            raise ValueError("only_slots must contain one or more canonical slot IDs")
         stats = {"ok": 0, "failed": 0, "slots_ok": 0, "slots_failed": 0}
-        headless = self.cfg.get("browser.headless", True)
-        with Generator(self.cfg, headless=headless) as client:
-            for asin, (product, bundle, refs, master) in prepared.items():
+        self._event("plan", asins=asins, slots_total=len(selected) * len(asins))
+        with operation_lock(self.cfg):
+            for asin in asins:
+                self._checkpoint()
+                self._event("asin_start", asin=asin, stage="generate")
+                product = None
+                prepared = False
                 try:
-                    if provider == "chatgpt" and not refs:
-                        raise ValueError("ChatGPT requires reference images for product-faithful generation")
-                    result = self._generate_one(client, asin, product, bundle, refs, master)
-                except Exception as exc:  # noqa: BLE001
-                    log.exception("%s: generation aborted: %s", asin, exc)
+                    data = read_json(safe_child(self.asin_dir(asin), "product.json"))
+                    if not data:
+                        raise ValueError("Missing or corrupt product.json; scrape this ASIN first")
+                    product = ProductData.from_dict(data)
+                    if validate_asin(product.asin) != asin:
+                        raise ValueError("Stored product ASIN does not match its directory")
+                    if product.scrape_status != "ok":
+                        raise ValueError(product.scrape_error or "The current product scrape was unsuccessful")
+                    refs = self._reference_files(asin)
+                    bundle, _ = build_bundle(product, self.asin_dir(asin), self.cfg, extra_notes=extra_notes)
+                    prepared = True
+                    if self.dry_run:
+                        manifest = self.load_manifest(asin)
+                        manifest["product"] = product.to_dict()
+                        manifest["stages"]["prompts"] = {"status": "prepared", "at": utc_now()}
+                        self.save_manifest(asin, manifest)
+                        result = {"ok": 1}
+                        self._event("asin_complete", asin=asin, status="prepared")
+                    else:
+                        result = self._generate_one(None, asin, product, bundle, refs, only_slots=selected)
+                except PipelineCancelled:
+                    raise
+                except Exception as exc:
                     manifest = self.load_manifest(asin)
-                    manifest.setdefault("stages", {})["generate"] = {
-                        "status": "failed", "error": str(exc)[:400],
-                        "at": dt.datetime.now().isoformat(timespec="seconds"),
-                    }
+                    if not prepared:
+                        for slot in manifest["slots"].values():
+                            slot.update(status="stale", review_status="pending")
+                            slot.pop("review", None)
+                    completed = sum(manifest["slots"].get(sid, {}).get("status") == "ok" for sid in selected)
+                    for sid in selected:
+                        slot = manifest["slots"].setdefault(sid, {})
+                        if slot.get("status") != "ok":
+                            slot.update(status="failed", error=str(exc)[:600], review_status="pending")
+                            slot.pop("review", None)
                     self.save_manifest(asin, manifest)
-                    self.report(asin, product, manifest, "failed", str(exc))
-                    result = {"failed": 1}
+                    self._failure(asin, product, "generate", exc)
+                    result = {"failed": 1, "slots_ok": completed, "slots_failed": len(selected) - completed}
                 for key in stats:
                     stats[key] += result.get(key, 0)
-                human_delay([5, 10], "between asins")
+        if self.dry_run:
+            stats["dry_run"] = True
         return stats
 
-    def _generate_one(self, client, asin: str, product: ProductData,
-                      bundle: list[dict], refs: list[Path], master: str = ""
-                      ) -> dict[str, int]:
+    def _generate_one(self, client, asin: str, product: ProductData, bundle: list[dict],
+                      refs: list[Path], master: str = "", only_slots: list[str] | None = None) -> dict[str, int]:
+        """Prepare cache state before opening a browser; fake clients support offline tests."""
+        if not refs:
+            raise ValueError("Product reference images are mandatory")
         adir = self.asin_dir(asin)
-        gen_dir = ensure_dir(adir / "generated")
+        gen_dir = ensure_dir(safe_child(adir, "generated"))
+        selected = set(SLOT_IDS if only_slots is None else only_slots)
         manifest = self.load_manifest(asin)
-        manifest.setdefault("slots", {})
-        ok = failed = 0
-
-        # slots that still need work (the rest is already cached)
-        pending: list[dict] = []
+        manifest["product"] = product.to_dict()
+        fingerprints = [image_fingerprint(p) for p in refs]
+        manifest["source_digest"] = compute_source_digest(product, fingerprints)
+        reference_hashes, seen = set(fingerprints), set()
+        accepted, pending = [], []
+        cached = 0
         for item in bundle:
-            slot = item["slot_id"]
-            dest = gen_dir / item["target_file"]
-            prev = manifest["slots"].get(slot, {})
-            if prev.get("status") == "ok" and not self.force:
-                # a browser download may land with the server's own extension
-                # (.jpg/.webp), so trust the manifest-recorded file, then the
-                # nominal target name
-                recorded = adir / prev["file"] if prev.get("file") else None
-                if (recorded and recorded.exists()) or dest.exists():
-                    log.info("%s %s: already done, skipping", asin, slot)
-                    ok += 1
-                    continue
-            pending.append(item)
-
-        if not pending:
-            # nothing to generate - do not even open a Gemini chat
-            return {"ok": 1 if ok else 0, "failed": 0,
-                    "slots_ok": ok, "slots_failed": 0}
-
-        # ONE continuous chat for this ASIN batch
-        # STRICT SEQUENCE: upload refs -> select Create image -> set 3:4
-        client.begin_batch(reference_images=refs)
-
-        provider = str(self.cfg.get("generation.provider", "gemini")).strip().lower()
-        retries = int(self.cfg.get(f"{provider}.slot_retries", 2))
-        retry_delay = self.cfg.get(f"{provider}.slot_retry_delay_sec", [10, 20])
-
-        for item in pending:
-            slot = item["slot_id"]
-            dest = gen_dir / item["target_file"]
-            log.info("%s | slot %s/%d: %s", asin, item["order"], len(bundle), item["title"])
-
-            last_error: Exception | None = None
-            for attempt in range(1, retries + 2):
-                if attempt > 1:
-                    log.warning("%s %s: retry %d/%d after the previous attempt failed",
-                                asin, slot, attempt - 1, retries)
-                    human_delay(retry_delay, "slot retry")
-                    try:
-                        # clean session: the old chat already holds a broken reply
-                        # STRICT SEQUENCE: refs -> Create image -> 3:4 -> master
-                        client.restart_batch(reference_images=refs)
-                    except Exception as exc:  # noqa: BLE001
-                        log.error("%s %s: batch restart failed: %s", asin, slot, exc)
-                        last_error = exc
-                        continue
-                try:
-                    result = client.generate_image(
-                        prompt=item["prompt"],
-                        reference_images=refs,
-                        dest=dest,
-                        dry_run=False,
-                    )
-                    saved = Path(result["path"])
-                    # the image is only "done" once the sparkle remover has
-                    # passed over it - cleaned in place, original kept for provenance
-                    wm = clean_generated_image(saved, self.cfg)
-                    # final gate: the cleaned file must still decode and satisfy the
-                    # image spec (portrait, aspect, >= min long side) - otherwise the
-                    # slot is NOT ok and the retry loop regenerates it
-                    from .backends import image_check_cfg
-
-                    vcheck = image_check_cfg(self.cfg)
-                    if vcheck.get("enabled", True):
-                        vres = verify_generated_image(
-                            saved,
-                            targets=aspect_targets(self.cfg),
-                            min_long_side=int(vcheck.get("min_long_side_px", 1000)),
-                            aspect_tol=float(vcheck.get("aspect_tolerance", 0.06)),
-                        )
-                        if not vres["ok"]:
-                            raise RuntimeError(
-                                f"final image check failed: {vres['reason']} "
-                                f"({vres['w']}x{vres['h']})")
-                    manifest["slots"][slot] = {
-                        "status": "ok",
-                        "file": rel(saved, adir),
-                        "watermark": wm,
-                        "attempts": attempt,
-                        "at": dt.datetime.now().isoformat(timespec="seconds"),
-                    }
-                    ok += 1
-                    last_error = None
-                    break
-                except Exception as exc:  # noqa: BLE001
-                    last_error = exc
-                    log.error("%s %s attempt %d/%d failed: %s", asin, slot,
-                              attempt, retries + 1, exc)
-                    if getattr(exc, "unsafe_to_retry", False):
-                        log.error("%s %s: ambiguous prompt submission; stop retries", asin, slot)
-                        break
-                    continue
-
-            if last_error is None:
-                self.save_manifest(asin, manifest)
-                continue
-
-            manifest["slots"][slot] = {
-                "status": "failed",
-                "error": str(last_error)[:400],
-                "at": dt.datetime.now().isoformat(timespec="seconds"),
-                "attempts": retries + 1,
-            }
-            failed += 1
-            self.save_manifest(asin, manifest)
-
-        status = "generated" if failed == 0 else ("partial" if ok else "failed")
-        manifest["stages"]["generate"] = {"status": status, "ok": ok, "failed": failed,
-                                          "at": dt.datetime.now().isoformat(timespec="seconds")}
-
-        # FINAL SAFETY SWEEP (stage 3 of image production): after the batch
-        # completes, verify EVERY image of this ASIN once more through the
-        # sparkle remover - upstream cleans can miss a mark, and this stops
-        # a watermarked panel from ever reaching the manifest as done.
-        wm_enabled = bool(self.cfg.get("watermark.enabled", False))
-        sweep = sweep_generated(adir, self.cfg, manifest) if wm_enabled else {}
-        manifest["stages"]["watermark_sweep"] = {
-            "status": "done" if wm_enabled else "disabled",
-            "removed": sweep.get("removed", 0),
-            "no_mark": sweep.get("no-mark", 0),
-            "ghosts": sweep.get("ghost", 0),
-            "errors": sweep.get("error", 0),
-            "at": dt.datetime.now().isoformat(timespec="seconds"),
-        }
+            sid = item["slot_id"]
+            item = {**item, "input_digest": self._input_digest(item, fingerprints),
+                    "generation_digest": compute_input_digest(self.cfg, item, fingerprints, include_watermark=False)}
+            destination = safe_child(gen_dir, item["target_file"])
+            previous = manifest["slots"].get(sid, {})
+            valid = False
+            if (previous.get("status") == "ok" and previous.get("input_digest") == item["input_digest"]
+                    and previous.get("file") == f"generated/{item['target_file']}"
+                    and not (self.force and sid in selected)):
+                result = self._gate(destination, reference_hashes, seen)
+                valid = result["ok"] and previous.get("file_sha256") == result["sha256"]
+                if valid:
+                    accepted.append(destination)
+                    seen.add(result["fingerprint"])
+            if not valid:
+                # Failed/corrupt/changed inputs must never retain an old human approval.
+                manifest["slots"][sid] = {"status": "pending" if sid in selected else "stale",
+                                         "review_status": "pending", "input_digest": item["input_digest"],
+                                         "generation_digest": item["generation_digest"],
+                                         "file": f"generated/{item['target_file']}"}
+                if sid in selected:
+                    pending.append(item)
+            elif sid in selected:
+                cached += 1
+                self._event("slot_complete", asin=asin, slot_id=sid, status="ok", cached=True)
         self.save_manifest(asin, manifest)
+        if not pending:
+            return self._finish(asin, product, manifest, cached, 0)
+        if client is None:
+            from .gemini_web import GeminiWeb
+            with GeminiWeb(self.cfg, headless=self.cfg.get("browser.headless", False)) as generator:
+                return self._run_pending(generator, asin, product, pending, refs, manifest,
+                                         accepted, reference_hashes, seen, cached)
+        return self._run_pending(client, asin, product, pending, refs, manifest,
+                                 accepted, reference_hashes, seen, cached)
+
+    def _batch_refs(self, refs: list[Path], accepted: list[Path], product: ProductData) -> list[Path]:
+        limit = int(self.cfg.get("gemini.max_reference_images", 6))
+        # A successful earlier panel anchors identity after resume/restart. At least
+        # one original photograph is always retained as product ground truth.
+        if accepted and limit >= 2:
+            return [*refs[:limit - 1], accepted[0]]
+        if accepted and local_casting(product, self.cfg)["model_required"]:
+            raise ValueError("At least two reference attachments are required to preserve the established model across a fresh chat")
+        return refs[:limit]
+
+    def _run_pending(self, client, asin, product, pending, refs, manifest,
+                     accepted, reference_hashes, seen, cached) -> dict[str, int]:
+        self._checkpoint()
+        batch_refs = self._batch_refs(refs, accepted, product)
+        client.begin_batch(reference_images=batch_refs)
+        client.set_completed_images(accepted)
+        retries = int(self.cfg.get("gemini.slot_retries", 2))
+        ok, failed, unsafe = cached, 0, False
+        for index, item in enumerate(pending):
+            self._checkpoint()
+            sid = item["slot_id"]
+            destination = safe_child(self.asin_dir(asin), "generated", item["target_file"])
+            record = manifest["slots"][sid]
+            record.update(status="generating", at=utc_now())
+            self.save_manifest(asin, manifest)
+            self._event("slot_start", asin=asin, slot_id=sid)
+            last_error, attempt = None, 0
+            if unsafe:
+                last_error = RuntimeError("Batch stopped after ambiguous Gemini submission; inspect the live chat before retrying")
+            else:
+                for attempt in range(1, retries + 2):
+                    try:
+                        self._checkpoint()
+                        if attempt == 1 and index > 0 and self.cfg.get("gemini.new_chat_per_slot", False):
+                            batch_refs = self._batch_refs(refs, accepted, product)
+                            client.restart_batch(reference_images=batch_refs)
+                            client.set_completed_images(accepted)
+                        if attempt > 1:
+                            human_delay(self.cfg.get("gemini.slot_retry_delay_sec", [10, 20]), "slot retry")
+                            self._checkpoint()
+                            batch_refs = self._batch_refs(refs, accepted, product)
+                            client.restart_batch(reference_images=batch_refs)
+                            client.set_completed_images(accepted)
+                        result = client.generate_image(prompt=item["prompt"], reference_images=batch_refs,
+                                                       dest=destination, dry_run=False)
+                        saved = Path(result["path"]).resolve()
+                        if saved != destination or not result.get("ok", True):
+                            raise ValueError("Gemini did not return the canonical output file")
+                        watermark = clean_generated_image(saved, self.cfg)
+                        if self.cfg.get("watermark.enabled", False) and (
+                                watermark.get("status") not in {"removed", "no-mark"} or watermark.get("ghost")):
+                            raise RuntimeError(f"Watermark cleaning/check failed: {watermark.get('detail') or watermark.get('status')}")
+                        check = self._gate(saved, reference_hashes, seen)
+                        if not check["ok"]:
+                            raise ValueError(f"Final image check failed: {check['reason']}")
+                        record.update(status="ok", file=f"generated/{item['target_file']}",
+                                      file_sha256=check["sha256"], image_fingerprint=check["fingerprint"],
+                                      watermark=watermark, attempts=attempt, at=utc_now(), review_status="pending")
+                        record.pop("error", None)
+                        record.pop("review", None)
+                        seen.add(check["fingerprint"])
+                        accepted.append(saved)
+                        self.save_manifest(asin, manifest)
+                        client.set_completed_images(accepted)
+                        ok += 1
+                        last_error = None
+                        break
+                    except PipelineCancelled:
+                        record.update(status="pending", error="Cancelled at a checkpoint", at=utc_now())
+                        self.save_manifest(asin, manifest)
+                        raise
+                    except Exception as exc:
+                        last_error = exc
+                        log.error("%s %s attempt %s: %s", asin, sid, attempt, exc)
+                        if getattr(exc, "unsafe_to_retry", False):
+                            unsafe = True
+                            break
+            if last_error is not None:
+                record.update(status="failed", error=str(last_error)[:600], attempts=attempt, at=utc_now())
+                failed += 1
+            self.save_manifest(asin, manifest)
+            self._event("slot_complete", asin=asin, slot_id=sid, status=record["status"],
+                        error=record.get("error", ""))
+        return self._finish(asin, product, manifest, ok, failed)
+
+    def _finish(self, asin, product, manifest, ok, failed) -> dict[str, int]:
+        complete = sum(manifest["slots"].get(s, {}).get("status") == "ok" for s in SLOT_IDS)
+        status = "generated" if complete == 8 else "partial" if complete else "failed"
+        manifest["stages"]["generate"] = {"status": status, "ok": complete, "failed": failed, "at": utc_now()}
+        self.report(asin, product, manifest, status, f"{failed} requested slot(s) failed" if failed else "")
         self._write_index(asin, manifest)
-        self.report(asin, product, manifest, status, "" if failed == 0 else f"{failed} slot(s) failed")
-        return {"ok": 1 if failed == 0 and ok else 0, "failed": 1 if failed else 0,
+        self._event("asin_failed" if failed else "asin_complete", asin=asin, status=status,
+                    slots_ok=ok, slots_failed=failed)
+        return {"ok": int(failed == 0 and ok > 0), "failed": int(failed > 0),
                 "slots_ok": ok, "slots_failed": failed}
 
-    # ------------------------------------------------------------- extras
     def _write_index(self, asin: str, manifest: dict[str, Any]) -> None:
-        """Small human-readable upload checklist for the operator."""
-        adir = self.asin_dir(asin)
-        product = manifest.get("product", {})
-        lines = [
-            f"# {asin} - image bundle",
-            "",
-            f"**{product.get('title', '')}**",
-            f"Brand: {product.get('brand', '')} | Source: {product.get('url', '')}",
-            "",
-            "| # | Slot | File | Attempts | Watermark | Status |",
-            "|---|------|------|----------|-----------|--------|",
-        ]
-        for slot_id, data in sorted(manifest.get("slots", {}).items(), key=lambda kv: kv[0]):
-            file_rel = str(data.get("file", "-"))
-            if not file_rel.startswith("generated/"):
-                file_rel = f"generated/{file_rel}"
-            first_pass = (data.get("watermark") or {}).get("status", "-")
-            final_pass = (data.get("watermark_final") or {}).get("status", "")
-            if final_pass and final_pass != first_pass:
-                wm = f"{final_pass} (sweep; first: {first_pass})"
-            else:
-                wm = final_pass or first_pass
-            lines.append(f"| | {slot_id} | `{file_rel}` | {data.get('attempts', 1)} | "
-                         f"{wm} | {data.get('status')} |")
-        lines += ["", "## Base images used as references", ""]
-        for p in iter_real_files(adir / "base_images"):
-            lines.append(f"- `base_images/{p.name}`")
-        (adir / "README.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        write_bundle_index(self.cfg, asin, manifest)
 
-    # ------------------------------------------------------------- entry
     def run(self, asins: list[str], extra_notes: str = "") -> dict[str, Any]:
         self.scrape(asins)
-        good = [a for a in asins if (self.asin_dir(a) / "product.json").exists()]
-        return self.generate(good, extra_notes=extra_notes)
+        # Include every requested ASIN so failed scrapes cannot disappear from totals.
+        return self.generate(asins, extra_notes=extra_notes)

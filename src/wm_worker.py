@@ -26,6 +26,7 @@ the whole box lit up) the image is left untouched, so a clean photo can never be
 damaged by the fallback.
 """
 import json
+import hashlib
 import os
 import shutil
 import sys
@@ -35,6 +36,38 @@ import time
 NEAR_GATE = 0.55    # GUI guidance: 0.55-0.70 => mark present but degraded
 
 
+def _sha256(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as stream:
+        for chunk in iter(lambda: stream.read(65536), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _atomic_copy(source, destination):
+    descriptor, temporary = tempfile.mkstemp(prefix=".tmp_", dir=os.path.dirname(destination))
+    os.close(descriptor)
+    try:
+        shutil.copy2(source, temporary)
+        os.replace(temporary, destination)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def _atomic_json(path, value):
+    descriptor, temporary = tempfile.mkstemp(prefix=".tmp_", dir=os.path.dirname(path))
+    try:
+        with os.fdopen(descriptor, "w", encoding="utf-8") as stream:
+            json.dump(value, stream)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
 def main(argv: list[str]) -> int:
     if len(argv) < 7:
         print(json.dumps({"status": "error", "detail": "worker: wrong arguments"}))
@@ -42,6 +75,7 @@ def main(argv: list[str]) -> int:
     image_path, engine_dir, model_path = argv[1], argv[2], argv[3]
     orig_dir, device, threads = argv[4], argv[5], int(argv[6])
     t0 = time.time()
+    input_hash = _sha256(image_path)
 
     sys.path.insert(0, engine_dir)
     try:
@@ -73,11 +107,14 @@ def main(argv: list[str]) -> int:
             else:
                 detail = "no sparkle found - image left untouched"
             print(json.dumps({
-                "status": "no-mark",
+                "status": "error" if probe >= NEAR_GATE else "no-mark",
+                "input_sha256": input_hash,
+                "original_sha256": input_hash,
+                "output_sha256": input_hash,
                 "probe": float(round(probe, 3)),
                 "detail": detail,
             }))
-            return 0
+            return 2 if probe >= NEAR_GATE else 0
 
     # onnx provider selection (mirrors the GUI app's load_inpainter)
     try:
@@ -115,26 +152,58 @@ def main(argv: list[str]) -> int:
             ghost = True
             verdict = f"possible faint ghost ({bounce:.1f} grey levels) - inspect the output"
 
-    # write to a temp file first, then swap in - the slot file is never half-written
+    # A detected residual is a failed cleanup. Keep the original image unchanged.
+    if ghost:
+        print(json.dumps({"status": "error", "ghost": True, "verdict": verdict,
+                          "detail": "Residual watermark remains; image was not replaced"}))
+        return 2
+
+    before_hash = _sha256(image_path)
+    os.makedirs(orig_dir, exist_ok=True)
+    backup = os.path.join(orig_dir, os.path.basename(image_path))
+    provenance_path = backup + ".provenance.json"
+    previous = {}
+    try:
+        with open(provenance_path, encoding="utf-8") as stream:
+            previous = json.load(stream)
+    except (OSError, ValueError):
+        pass
+    if not isinstance(previous, dict):
+        previous = {}
+    retain_original = (previous.get("output_sha256") == before_hash
+                       and os.path.isfile(backup)
+                       and _sha256(backup) == previous.get("original_sha256"))
+    original_hash = previous["original_sha256"] if retain_original else before_hash
+
     tmp_fd, tmp_path = tempfile.mkstemp(suffix=os.path.splitext(image_path)[1].lower() or ".png",
                                         dir=os.path.dirname(image_path))
     os.close(tmp_fd)
-    ext = os.path.splitext(image_path)[1].lower()
-    params = [cv2.IMWRITE_JPEG_QUALITY, 97] if ext in (".jpg", ".jpeg") else []
-    cv2.imwrite(tmp_path, res, params)
-
-    # provenance: keep the pre-clean pixels next to the slot (only when a mark
-    # is actually being removed - untouched images are never copied here)
     try:
-        os.makedirs(orig_dir, exist_ok=True)
-        shutil.copy2(image_path, os.path.join(orig_dir, os.path.basename(image_path)))
-    except OSError:
-        pass
-
-    os.replace(tmp_path, image_path)
+        ext = os.path.splitext(image_path)[1].lower()
+        params = [cv2.IMWRITE_JPEG_QUALITY, 97] if ext in (".jpg", ".jpeg") else []
+        if not cv2.imwrite(tmp_path, res, params):
+            raise OSError("Image encoder refused the cleaned output")
+        decoded = wc.imread_color(tmp_path)
+        if decoded is None or decoded.shape[:2] != img.shape[:2]:
+            raise ValueError("Cleaned output could not be decoded at its original dimensions")
+        output_hash = _sha256(tmp_path)
+        if not retain_original:
+            _atomic_copy(image_path, backup)
+        # Write provenance before replacement. A failed replacement leaves a hash
+        # mismatch, so consumers will refuse to associate this backup with the slot.
+        _atomic_json(provenance_path, {"original_sha256": original_hash,
+                                      "input_sha256": before_hash,
+                                      "output_sha256": output_hash})
+        os.replace(tmp_path, image_path)
+    finally:
+        if os.path.exists(tmp_path):
+            os.unlink(tmp_path)
 
     out = {
         "status": "removed",
+        "input_sha256": before_hash,
+        "original_sha256": original_hash,
+        "output_sha256": output_hash,
         "method": method,
         "near_match": bool(near_match),
         "mask_px": int((np.asarray(mask) > 0).sum()),

@@ -1,177 +1,72 @@
-# Amazon Image Automation - Frontend Dashboard
+# Image Studio frontend
 
-A modern, production-ready React/Next.js dashboard for monitoring and managing the Amazon Image Automation pipeline.
+Requires Node.js 22.12 or newer and the repository Python environment.
 
-## Features
+A Vite, React and TypeScript dashboard for the local Gemini image pipeline. All
+operational data and mutations use the authenticated Python REST API. There are
+no seeded products, simulated jobs, fake notifications, or client-only settings.
 
-- **Real-time Dashboard**: Live metrics, pipeline status, and system health
-- **ASIN Management**: Browse, filter, and manage ASINs with bulk actions
-- **Generation Queue**: Monitor active jobs, history, and failed jobs
-- **Image Gallery**: Browse generated images with watermark status
-- **Watermark Monitoring**: Track Veo/Gemini sparkle removal performance
-- **Settings Management**: Full configuration UI for all pipeline components
-- **Documentation**: Built-in help with search, CLI reference, and troubleshooting
+## Run locally
 
-## Tech Stack
+From the repository root, install the Python requirements and start the API:
 
-- **Framework**: Next.js 15 (App Router)
-- **Language**: TypeScript (strict mode)
-- **Styling**: Tailwind CSS v4 with custom design system
-- **State**: Zustand + TanStack Query
-- **UI Components**: Custom accessible components (Radix-inspired)
-- **Charts**: Recharts for metrics visualization
-- **Real-time**: Socket.io client for live updates
+```sh
+python -m src.api_server
+```
 
-## Design System
+In this directory:
 
-### Colors
-- **Brand**: Orange scale (`#f1820e` primary)
-- **Surface**: Neutral grays (50-950)
-- **Semantic**: Success (green), Warning (amber), Error (red), Info (blue)
-
-### Typography
-- **Sans**: Inter (UI text)
-- **Mono**: JetBrains Mono (code, data)
-- **Display**: Cal Sans (headings)
-
-### Spacing & Layout
-- 4px base unit
-- Consistent spacing scale (0-96)
-- 8px grid alignment
-
-### Components
-All components follow:
-- Compound component pattern
-- Full TypeScript types
-- ARIA accessibility
-- Dark mode support
-- Framer Motion animations
-
-## Getting Started
-
-```bash
-cd frontend
-npm install
+```sh
+npm ci
 npm run dev
 ```
 
-Open http://localhost:3000 - redirects to `/dashboard`
+Open the printed Vite URL, normally http://127.0.0.1:5173. Connect to
+http://127.0.0.1:8000 with the token from the repository's local `.api-token` file,
+or the value configured in `API_TOKEN`. Never commit or share the token. The
+frontend retains it only in this tab's sessionStorage, sends it in an
+Authorization header, and clears cached server data on disconnect.
 
-## Project Structure
-
-```
-frontend/
-├── src/
-│   ├── app/                    # Next.js App Router pages
-│   │   ├── dashboard/          # Main dashboard
-│   │   ├── asins/              # ASIN management
-│   │   ├── generation/         # Generation queue & history
-│   │   ├── images/             # Image gallery
-│   │   ├── watermark/          # Watermark monitoring
-│   │   ├── settings/           # Configuration
-│   │   └── help/               # Documentation
-│   ├── components/
-│   │   ├── ui/                 # Base UI components
-│   │   ├── charts/             # Data visualization
-│   │   └── layout/             # Layout components
-│   ├── lib/                    # Utilities, API client
-│   ├── types/                  # TypeScript definitions
-│   └── hooks/                  # Custom React hooks
-├── public/                     # Static assets
-└── tailwind.config.ts          # Design tokens
-```
+`VITE_API_URL` can set the initial API address. Users can also enter the address
+on the connection screen. The backend must allow the dashboard origin. Vite has
+an `/api` development proxy for same-origin deployments; the default connection
+uses the explicit local API address. API image routes are fetched as authenticated
+blobs and object URLs are revoked when previews unmount.
 
 ## Pages
 
-| Route | Description |
-|-------|-------------|
-| `/dashboard` | Overview with metrics, pipeline, recent ASINs |
-| `/asins` | ASIN list with search, filters, bulk actions |
-| `/generation` | Queue, active jobs, history, failed jobs |
-| `/images` | Grid gallery with watermark status, download |
-| `/watermark` | Engine status, job log, statistics |
-| `/settings` | 7-tab configuration (General, Gemini, Watermark, Scraper, Output, Notifications, Account) |
-| `/help` | Searchable docs: Getting Started, CLI, Architecture, FAQ, Troubleshooting |
+- Overview: recorded output metrics, system observations, recent durable jobs.
+- ASIN workspace: validated ASIN or Amazon URL input, queued scrape jobs, product
+  search and status filter, individual product references and generated slots.
+- Generation: slot selection, creative notes, explicit replacement option, job
+  history and real checkpoint pause/resume/cancel/retry controls.
+- Image library: authenticated preview and download, separate human approval or
+  rejection with notes, and individual-slot regeneration.
+- Watermark checks: queued cleanup and actual per-image engine results.
+- Settings: current server configuration with validated persisted changes.
+- Operator guide: current Gemini session, job and review behavior.
 
-## API Integration
+All mutations display API errors. Empty or failed data is never replaced with
+invented success. Browser CDP reachability does not establish login or successful
+generation. Image review is distinct from technical completion.
 
-The dashboard connects to a Python backend via REST API (proxied via Next.js rewrites):
+## Verify and build
 
-```typescript
-// Example API call
-const response = await fetch('/api/asins', {
-  headers: { 'Content-Type': 'application/json' }
-});
-const data = await response.json();
+```sh
+npm ci
+npm run typecheck
+npm test
+# With the repository Python environment active:
+npm run test:api
+npm run build
+npm run preview
 ```
 
-## Environment Variables
-
-Create `.env.local`:
-
-```env
-NEXT_PUBLIC_API_URL=http://localhost:8000
-NEXT_PUBLIC_WS_URL=ws://localhost:8000/ws
-```
-
-## Scripts
-
-```bash
-npm run dev       # Development server
-npm run build     # Production build
-npm run start     # Production server
-npm run lint      # ESLint
-npm run test      # Vitest
-```
-
-## Accessibility
-
-- WCAG 2.1 AA compliant
-- Full keyboard navigation
-- ARIA labels and roles
-- Focus management
-- Screen reader support
-- Color contrast ratios
-
-## Dark Mode
-
-System preference detected automatically. Toggle in header.
-
-## Testing
-
-```bash
-npm run test        # Unit tests
-npm run test:watch  # Watch mode
-npm run test:ui     # Vitest UI
-```
-
-## Deployment
-
-### Docker
-
-```dockerfile
-FROM node:20-alpine
-WORKDIR /app
-COPY package*.json ./
-RUN npm ci
-COPY . .
-RUN npm run build
-EXPOSE 3000
-CMD ["npm", "start"]
-```
-
-### Vercel
-
-Connect GitHub repo, Vercel auto-detects Next.js.
-
-## Contributing
-
-1. Follow existing code style
-2. Add TypeScript types for new features
-3. Write tests for new components
-4. Update documentation in `/help`
-5. Follow conventional commits
-
-## License
-
-Proprietary - Brandcentral
+Tests cover authenticated calls, error propagation, ASIN validation, job actions,
+connection behavior, generation request payloads, settings persistence, manual
+review, every application route, and keyboard/mobile navigation. The separate
+HTTP integration suite starts the actual Python API with temporary fixture files
+and a temporary SQLite database, then uses the TypeScript client over HTTP. Its
+worker stays disabled, so no external scraping or image generation occurs. The build emits `dist/`. A static server
+serving this app must fall back to `index.html` for React Router paths. Deploy
+behind authenticated/local access with the API's origin restrictions preserved.

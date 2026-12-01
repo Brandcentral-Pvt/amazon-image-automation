@@ -1,296 +1,244 @@
-## Existing Chrome connection for Gemini
+# Amazon Image Automation
 
-The default Gemini browser mode is `existing`. It **only attaches** to a running
-Chrome instance exposing a local Chrome DevTools Protocol endpoint. It does not
-launch a new Chrome process, copy browser profiles, or prompt for a new login.
+A local pipeline for turning Amazon product references into eight image panels using the Gemini website. It scrapes product facts and images, builds prompts locally, controls an authenticated Gemini browser session, saves verified PNG files, and records a separate manual review decision. The dashboard uses the same Python pipeline through an authenticated local API.
 
-Relevant settings in `config.yaml`:
+**Gemini is the only image generation provider.** Product classification and model casting run locally. No generation API key, external planning model, or Redis server is required.
+
+The code verifies file decoding, output geometry, reference echoes, exact pixel duplicates, recorded provenance, and resume state. Those checks do not establish product fidelity, text accuracy, model identity, or marketplace compliance. Inspect every panel before using it in a listing. This repository has offline regression tests; a successful live generation run in your Google account is a separate prerequisite for operational use.
+
+## What it produces
+
+Each ASIN has eight canonical slots. The defaults are **1536 × 2048 pixels, 3:4 portrait, actual PNG encoding**. The source must already have an acceptable portrait aspect and minimum resolution. Final normalization preserves the full image with proportional resizing and white padding; it does not crop away product details.
+
+| Slot ID | Purpose |
+|---|---|
+| `01_hero_white` | Main product image with a pure white background |
+| `02_back_view` | Back view |
+| `03_side_view` | Side view |
+| `04_craft_story` | Material, construction, or product detail |
+| `05_lifestyle` | Appropriate use setting |
+| `06_styling_lookbook` | Styling or a complementary product presentation |
+| `07_usp_infographic` | Supported product benefits |
+| `08_product_guide` | Product guidance grounded in supplied facts |
+
+With `studio.model_policy: fresh`, apparel prompts request a newly cast, age-appropriate model and maintain that identity across the bundle. `preserve_reference` requests the person already visible in the references. Product-only categories request no people. Seller corrections can be supplied under `casting.overrides.<ASIN>` for `audience`, `age_group`, `model_required`, and `background_family`. These are prompt instructions, not a face-recognition or product-fidelity guarantee.
+
+The historic prompt gallery contributes bounded pose suggestions for adult apparel slots 05 and 06. Its raw persona and product instructions are not inserted into prompts. The main image always retains the white-background requirement.
+
+## Install
+
+Use Python **3.12** and, for the dashboard, Node.js **22.12 or newer**. Run commands from the repository root unless stated otherwise.
+
+```sh
+python -m venv .venv
+# Windows PowerShell:
+.venv\Scripts\Activate.ps1
+# macOS / Linux:
+# source .venv/bin/activate
+
+python -m pip install -r requirements.txt
+python -m playwright install chromium
+```
+
+Copy `config.example.yaml` to `config.yaml` and adjust paths and marketplace settings. The example is portable and contains no personal Chrome paths or credentials. If `config.yaml` is absent, the loader uses the example. `--config other.yaml` selects another file. Relative configured paths resolve from the repository root.
+
+On Windows, use `Copy-Item config.example.yaml config.yaml`. On macOS or Linux, use `cp config.example.yaml config.yaml`.
+
+`requirements.txt` includes the API dependencies. Development tools are in `requirements-dev.txt`. An optional `.env` can supply `API_TOKEN` or Google Sheets credential environment variables. Generation uses your Google browser session.
+
+## Prepare the Gemini browser
+
+### Default: attach to an existing local Chrome session
+
+The default is:
 
 ```yaml
-generation:
-  provider: gemini
 gemini:
   browser_mode: existing
-  cdp_url: "http://127.0.0.1:9222"
+  cdp_url: http://127.0.0.1:9222
 ```
 
-Test that your *existing* Chrome instance actually exposes that endpoint:
+Chrome must already expose that loopback debugging endpoint. Running an ordinary Chrome window without remote debugging is insufficient. The application attaches to the configured endpoint and reports an error if it is unavailable. It never silently launches a replacement browser in this mode, and it leaves the attached Chrome running when a command finishes.
+
+Start a dedicated Chrome debugging profile yourself, for example in Windows PowerShell:
 
 ```powershell
-Invoke-RestMethod http://127.0.0.1:9222/json/version
+& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" `
+  --remote-debugging-address=127.0.0.1 `
+  --remote-debugging-port=9222 `
+  --user-data-dir="$env:LOCALAPPDATA\AmazonImageAutomationChrome"
 ```
 
-If this command fails, the automation will fail clearly without launching Chrome.
-A normally launched Chrome window does **not** automatically expose this endpoint.
-Since Chrome 136, Chrome ignores remote-debugging-port options targeting its
-standard default User Data directory. The default signed-in `Profile 2` cannot
-simply be attached this way after launch. An authorized Chrome session started
-with a nonstandard user-data directory and CDP enabled is needed for this
-Playwright attachment method. Keep the debugging service bound to loopback
-and never expose it on a public network.
+Use the path to your installed Chrome if it differs. Sign in to Google in that window and open `https://gemini.google.com/images`. The dedicated user data directory is deliberate: Chrome's default-profile debugging restrictions mean an ordinary signed-in profile cannot be assumed to expose CDP. Keep the debugging endpoint on loopback; it grants control of that browser session.
 
-If you explicitly opt into a **separate** automation Chrome profile instead,
-set `gemini.browser_mode: isolated`. This launches a separate Chrome window
-and is *not* equivalent to attaching to an already-running personal session.
-
-
-# Amazon ASIN → 8-Image Compliant Bundle (Playwright + Gemini web)
-
-Give it ASINs. Get back, per ASIN: scraped product data, every base image from the
-listing, 8 Amazon-compliant generated images, organised in folders and tracked in a sheet.
-
-**No paid APIs required** — Amazon and the image model (Gemini web **or Arena.ai Image
-Arena**) are both driven through a real browser. Pick the engine with
-`image.backend: gemini_web | arena_web` in `config.yaml`.
-
-```
-ASIN list ──► Playwright ──► product.json + base_images/ ──► prompt builder (8 slots)
-                                                                     │
-               output/<ASIN>/generated/   ◄── auto-download ◄── Playwright drives
-               01_hero_white.png ... 08_product_guide.png        gemini.google.com
-                                                                     │
-                                               tracking.csv / Google Sheet (status per ASIN)
-```
-
-**Key features:**
-- 🎯 **Fully local prompt gallery** (~280 curated prompts) — no external API keys needed
-- 🎨 **Fresh model casting per ASIN** — gallery model-variation prompts select personas
-- 🧹 **Automatic watermark removal** — Veo/Gemini sparkle detector + inpainting
-- 🔄 **Resumable pipeline** — manifest tracks every slot; re-runs skip completed work
-- 📊 **CSV / Google Sheets tracking** — zero-setup CSV backend, optional Sheets
-- 🛡️ **Amazon policy compliance baked in** — white background, no text, product fidelity
-
----
-
-## 1. Install
-
-```bash
-cd amazon-image-automation
-python -m venv .venv && source .venv/bin/activate     # Windows: .venv\Scripts\activate
-pip install -r requirements.txt
-python -m playwright install chromium
-
-cp config.example.yaml config.yaml                    # edit to taste
-```
-
-## 2. One-time login (important)
-
-Gemini's web UI needs a signed-in Google session. That session is stored in a
-persistent Chrome profile (`.browser-profile/`), so you only do this once:
-
-```bash
+```sh
 python run.py login
 ```
 
-A browser opens → sign in to Google (and Amazon, if you want logged-in pricing/variants)
-→ come back to the terminal and press **Enter**. Everything after that runs headless.
+`login` opens a Gemini tab in the configured browser, waits for you to complete sign-in, and verifies that the prompt box is visible. It requires an interactive terminal and does not generate an image. CDP reachability or a visible prompt box does not prove that your account has image generation access or remaining quota.
 
-## 3. Run
+### Explicit alternative: an isolated automation profile
 
-```bash
-# dry run first: scrape nothing yet, just prove prompt generation on existing data
-python run.py generate --asins data/asins.sample.txt --dry-run
+Set `gemini.browser_mode: isolated` to permit the application to launch its own browser. With the default `use_own_chrome_profile: false`, this uses `gemini.user_data_dir` and the Gemini Chrome channel or executable setting. It is separate from the Amazon scraper profile. Run `login` in this mode to sign in once.
 
-# full pipeline over a whole list
+Copying an existing Chrome profile is optional and requires `use_own_chrome_profile: true`, a valid source `chrome_user_data_dir`, and a matching profile folder or display name. Close the source Chrome before a copy or refresh. Locked essential files cause an explicit failure. Cookie encryption and Google account policies can require a new sign-in even after a successful copy. Do not point the destination at the source Chrome User Data directory.
+
+## CLI workflow
+
+Supply an ASIN with `--asin`, a comma-separated list with `--asins`, or a file with one ASIN or Amazon product URL per line. Blank lines and `#` comments are allowed. ASINs must contain exactly ten letters or digits. Invalid tokens and missing files fail instead of silently shrinking the requested batch.
+
+```sh
+python run.py scrape --asin B0DEMO1234
+python run.py generate --asin B0DEMO1234
+python run.py status --asin B0DEMO1234
+
 python run.py all --asins data/asins.txt
-
-# single ASIN, watch the browser
-python run.py one --asin B0DEMO1234 --headed
-
-# stage by stage
-python run.py scrape   --asins data/asins.txt
-python run.py generate --asins data/asins.txt
-
-# pass already-generated images through the watermark remover again
-python run.py clean --asins data/asins.txt
+python run.py one --asin B0DEMO1234
+python run.py generate --asins "B0DEMO1234,B0DEMO5678" --limit 2
 ```
 
-`data/asins.txt` accepts bare ASINs, comma/newline lists, or full Amazon URLs
-(`/dp/`, `/gp/product/`), `#` comments ignored.
+The ASINs shown here are examples. Replace them with real product ASINs.
 
-Useful flags: `--limit 5`, `--force` (regenerate slots already marked ok),
-`--notes "keep the brand colour #0B5FFF in callouts"` (appended to every prompt),
-`--config other.yaml`.
+`scrape` collects product facts and the currently selected gallery, validates downloaded image contents, and atomically refreshes the base image set. It stops a CAPTCHA attempt with an explicit failure. Scraping uses the `browser` profile settings, while generation uses the `gemini` settings. Marketplace localization follows the page and browser session; postal-code selection is not automated.
 
-## 3b. Watermark cleanup (automatic)
+`generate` requires a successful `product.json` and valid product references. `all` and `one` scrape first, then generate. Failures remain in batch totals. Exit status is `0` for the requested operation succeeding, `1` for operational or partial failure, `2` for invalid input or setup, and `130` for interruption. A generated bundle still requires manual review.
 
-Every generated image passes through the local Veo/Gemini watermark remover
-(`G:\veo-watermark-remover\...\local_app`, configured in `config.yaml` under
-`watermark:`) **before** it counts as final:
+### Resume, selected slots, and prompt preparation
 
-- the sparkle mark is detected and inpainted, and the cleaned image **replaces
-  the slot file in place** (same path — the download location stays canonical);
-- the pre-clean pixels are kept next to it in `generated/_with_watermark/`;
-- if no mark is found the image is left untouched (`no-mark`), and any engine
-  error never breaks a run — the image is simply kept as generated;
-- `run.py clean` retro-cleans existing bundles and writes `clean_report.json`
-  plus the per-slot `watermark` record in the manifest.
+```sh
+# Prepare prompts from already-scraped local inputs without contacting Gemini:
+python run.py generate --asin B0DEMO1234 --dry-run
 
-The remnant QA is two-level: the detector's own gate (IoU ≥ 0.70) re-checks the
-output and a wider re-fill runs if the mark still re-detects; the engine's
-faint-family verifier only raises a "possible ghost" advisory when the residual
-is genuinely visible (> 3 grey levels above the surroundings), so featureless
-white hero shots don't produce false alarms.
+# Regenerate a selected panel:
+python run.py generate --asin B0DEMO1234 --slots 01_hero_white --force
 
-## 4. What you get
+# Select multiple canonical slot IDs:
+python run.py generate --asin B0DEMO1234 --slots 02_back_view,03_side_view
 
-```
-output/
-└── B0DEMO1234/
-    ├── product.json          # title, brand, price, rating, bullets, attributes, variants
-    ├── base_images/          # 01.jpg 02.jpg ... hi-res (≥1500px) gallery images, deduped
-    ├── prompts/
-    │   ├── prompts.json      # all 8 prompts, machine readable
-    │   └── prompts.md        # same, readable/reviewable
-    ├── generated/            # 01_hero_white.png ... 08_product_guide.png
-    ├── manifest.json         # per-slot status → resumable
-    └── README.md             # upload checklist for the operator
-data/tracking.csv             # one row per ASIN: status, slot count, folder, error
+# Add product-specific creative notes:
+python run.py generate --asin B0DEMO1234 --notes "Keep the supplied trim pattern visible"
 ```
 
-## 5. The 8 slots (AIIE studio pack)
+Resume requires current, decodable files with the recorded hashes, exact configured output format and dimensions, and matching input/prompt provenance. A manifest entry alone is insufficient. `--force` replaces selected completed slots and invalidates their prior review. `--dry-run` suppresses Gemini generation; `all --dry-run` can still scrape Amazon because prompt planning needs product inputs.
 
-| # | File | Purpose |
-|---|------|---------|
-| 1 | `01_hero_white.png` | Amazon MAIN image — fresh-cast model on pure white, no text (policy-critical, always the built-in AIIE template) |
-| 2 | `02_back_view.png` | Complete back view on a styled commercial background |
-| 3 | `03_side_view.png` | 45° profile / drape view |
-| 4 | `04_craft_story.png` | ONE wide crafted-work/fabric story scene — **never close-up crops** |
-| 5 | `05_lifestyle.png` | Aspirational real-world lifestyle scene |
-| 6 | `06_styling_lookbook.png` | One premium styling scenario |
-| 7 | `07_usp_infographic.png` | USP showcase (text only where the template allows) |
-| 8 | `08_product_guide.png` | Size/fit/care guide — this is the one slot that may use a macro detail prompt |
+Generation starts a verified empty chat for each ASIN batch. References are validated before upload, and the exact completed attachment count must match. Per-slot reference, model, and new-chat settings are honored. Prompts are sent once; an ambiguous submission outcome fails that attempt without an automatic resend. Subsequent retry or resume seeds the identity context from an accepted panel when available. The configured spacing between requests is applied even after a submitted request fails.
 
-## 5b. Prompt gallery (default ON — fully local, no NIM)
+### Browser diagnostics
 
-Panel bodies come from the compiled prompt library
-`DOCUMENTATION/all_prompts_compilation.json` (~280 curated prompts) instead of the
-fixed template text, for richer posing/scenes:
+```sh
+python run.py probe
+python run.py probe --interactive --steps
+```
 
-- **Local model selection**: picks persona from gallery's `FEMALE MODEL` / `MALE MODEL`
-  variation prompts based on audience (Indian/South Asian for amazon.in)
-- **Heuristic slot picking**: scores gallery scene prompts (MEN, WOMEN, GIRL, S-series)
-  against slot rules — no external API calls
-- **Local adapter**: swaps garment references → this product, injects selected model
-  persona, normalizes 1600x2100→1600x1920, strips reference-lock clauses
-  ("same person as reference", "background identical")
-- **Sanitized**: clauses that pin "same person as the reference" or "background:
-  identical" are rewritten/removed — the FRESH-CASTING rule (never copy the humans
-  in the base images) and premium-background rules always win
-- **Compliance wrapper unchanged**: product ground truth, reference rules, identity
-  lock and the locked 3:4 output spec wrap every gallery body
-- **Guardrails**: SYSTEM TASK CODE (utility scripts) excluded; craft-story
-  slot can never take a close-up prompt; at most ONE panel (`08_product_guide`)
-  may be macro; `01_hero_white` falls back to AIIE pure-white template
-- **Fail-safe**: any failure returns that slot to its classic AIIE body —
-  a run is never blocked by the gallery
-- **Plans cached** per ASIN in `data/nim/<ASIN>.gallery.json`
+The probe writes local DOM inventories, HTML, screenshots, and suggested selectors under `logs/gemini/`. These files can contain account and conversation information. Review them locally before sharing. Suggested selectors are candidates for `gemini.selectors`; they are not automatically trusted or installed. Gemini's changing interface may require updated selectors. Probe steps inspect controls; they do not submit an image prompt automatically.
 
-Disable or re-balance in `config.yaml → gallery:` (`enabled: false` restores the
-pure AIIE template everywhere).
+### Windows wrappers and JSON commands
 
-## 6. Google Sheets tracking
+`run.bat` forwards its arguments directly to `run.py`. `login.bat`, `scrape.bat`, `generate.bat`, and `clean.bat` select their corresponding command. All require `.venv\Scripts\python.exe` and preserve Python's exit code.
 
-Default backend is CSV (`data/tracking.csv`) so it runs with zero setup. To use a Sheet:
+```bat
+run.bat generate --asin B0DEMO1234
+scrape.bat --asins data\asins.txt
+```
 
-1. Create a Google Cloud service account, enable the **Google Sheets API**, download the JSON key
-   → save as `service-account.json` in the project root.
-2. Create a sheet, share it with the service-account email (`...iam.gserviceaccount.com`) as **Editor**.
-3. In `config.yaml`:
+For a local script integration:
+
+```sh
+python bot.py status B0DEMO1234
+python bot.py generate B0DEMO1234 --force
+python bot.py clean B0DEMO1234
+```
+
+`bot.py` emits a single JSON result on stdout and logs on stderr. It does not connect to a messaging platform or send messages. Status always reports eight expected slots and shares the API's read-only source, prompt, template, and settings provenance checks. It validates the recorded files and distinguishes generated panels from approved panels.
+
+## Dashboard and authenticated API
+
+Start the backend in the Python environment:
+
+```sh
+python -m src.api_server
+```
+
+It listens on `http://127.0.0.1:8000` by default. All `/api` routes, including images, require a bearer token. Token precedence is `API_TOKEN`, then `api.auth_token`, then a locally generated `.api-token` file. A configured token must be at least 24 characters with no whitespace. Read your local token file and paste the value into the dashboard connection form. Do not commit or share the token.
+
+Start the frontend in another terminal:
+
+```sh
+cd frontend
+npm ci
+npm run dev
+```
+
+Open `http://127.0.0.1:5173` and connect to the local API URL. The token stays in that tab's `sessionStorage` and is sent as an Authorization header. Image previews and downloads use authenticated fetches. `VITE_API_URL` can set the initial API address. Configure exact dashboard origins in `api.allowed_origins` if you change the frontend URL.
+
+The dashboard provides product scraping, slot selection, generation jobs, image review, optional cleanup, settings, and real job controls. SQLite stores jobs in `data/jobs.sqlite3` by default, configurable with `api.jobs_db`. Use one API worker process; a process lock prevents conflicting workers from sharing its job database. CLI/API file mutations also share an output-directory operation lock.
+
+Pause and cancel take effect at safe checkpoints. They do not interrupt an external browser call already in progress. After a process shutdown, interrupted jobs remain visible; the operator chooses Retry, which resumes from validated outputs. Settings persist atomically, preserve private values, and cannot be changed while jobs are queued or active.
+
+A slot becomes technically complete after its file checks pass. Approval or rejection is a separate explicit decision bound to the current file hash. Regeneration or cleanup that changes the file invalidates that decision. Health reports browser endpoint observations; it does not claim verified Google authentication or live generation success.
+
+The shipped configuration is for local operation. Public hosting requires a separate deployment design covering authentication, TLS, browser access, and filesystem isolation. Do not run multiple Uvicorn workers against this local worker design.
+
+## Optional watermark cleanup
+
+Cleanup is **disabled by default**. The remover engine, ONNX model, and its Python dependencies are external and are not bundled with this repository. To enable it, configure:
 
 ```yaml
-sheet:
-  backend: "gspread"
-  spreadsheet_id: "1AbC...yourSheetId"
-  worksheet_name: "ASIN Jobs"
+watermark:
+  enabled: true
+  engine_dir: /absolute/path/to/remover
+  python: /absolute/path/to/remover/.venv/bin/python
+  model: /absolute/path/to/remover/models/lama_fp32.onnx
+  device: cpu
+  threads: 0
+  timeout_sec: 180
 ```
 
-Rows are upserted by ASIN (status, title, brand, base image count, `n/8` slots done,
-folder path, error). Safe to re-run: rows update instead of duplicating.
+On Windows, use the remover's `.venv\Scripts\python.exe` path. If `python` is omitted, the wrapper looks for the remover's local virtual environment and then the current Python interpreter. `wm_core.py`, its dependencies, and the model must be available.
 
-## 7. How it survives the messy parts
+When enabled, each generated panel must return `removed` or `no-mark`, without a residual-mark failure, before it can count as complete. A missing engine, timeout, nonzero worker exit, encoder failure, invalid output, or unconfirmed cleanup fails the slot. Replacement is atomic. Pre-clean originals under `generated/_with_watermark/` are bound to the accepted output by original and output SHA-256 hashes; stale backups are not treated as current references.
 
-- **Amazon blocks**: captcha/interstitial detection (`scrape.captcha_markers`) → raises,
-  retries with exponential backoff + jitter, human-like pacing between ASINs.
-  For volume, add residential proxies in `browser.proxy`.
-- **Hi-res images**: thumbnails are rewritten to `_AC_SL2000_` → `_SL1500_` → `_SL1200_` →
-  original ladder; each download is validated (content-type, min pixels, size) and
-  deduplicated by SHA-256 so you never store the same photo twice.
-- **Resumable**: `manifest.json` records each slot. Re-running skips finished slots
-  (`--force` overrides). A failed slot doesn't kill the ASIN.
-- **Gemini UI changes**: every selector lives in `config.yaml → gemini.selectors`.
-  The default page is now `https://gemini.google.com/images` (dedicated image-generation
-  surface; override with `gemini.url` / `GEMINI_URL`). To capture selectors for the
-  current page, run headed and walk each action:
-  `python run.py probe --url https://gemini.google.com/images --steps --interactive --headed`
-  — this dumps one tagged report per UI action (`step_1_home`, `step_2_attach`,
-  `step_3_model_picker`, `step_4_aspect`, `step_5_image`) plus a merged
-  `logs/gemini/selectors.suggested.yaml` mapping every `gemini.selectors.*` key to
-  concrete candidates (each button dump includes a truncated `outerHTML` for deriving
-  exact XPaths). Paste the winners into `config.yaml`. If `create_image_option` breaks,
-  the code automatically falls back to clicking the `div.gem-menu-item-label` matching
-  `gemini.image_model_hints`. Two download strategies (`dom_fetch` default, `button`
-  fallback via `selectors.download_button`) because Google reworks that DOM regularly.
-  A fresh chat is started explicitly via `selectors.new_chat_button` so a batch never
-  lands on the previous chat.
-- **Generated-image accuracy gate** (`gemini.image_check`): every captured image is
-  verified before its slot counts as ok — decodable, portrait, aspect within
-  tolerance of 3:4 (UI) or 1600×1920 (panel spec), longest side ≥ 1000 px (Amazon
-  minimum), not an unchanged echo of an uploaded reference, not a duplicate of an
-  earlier panel in the same chat. Rejections raise and go through the normal slot
-  retry path (fresh chat + re-upload). The composer is also checked to have actually
-  received the prompt text before sending, and uploads report the *verified* preview
-  count (zero attachments = hard error, never a silent text-only send).
-- **No key, no cost**: uses your own Gemini session. Trade-off: slower and
-  UI-dependent — if you later get an API key, the pipeline is structured so
-  `src/gemini_web.py` is the only file that has to change to a `generateContent` call.
+To clean an existing bundle explicitly:
 
-## 8. Before you scale — read this
-
-- Scraping Amazon is against their **Conditions of Use**; use conservative volumes,
-  your own proxy/rate strategy, and check Amazon's image/listing policies before uploading.
-- Google may flag abnormal automated usage of the Gemini web UI. Keep pacing humane
-  (`gemini.between_slots_sec`), run modest batches, and prefer a real API key for
-  production volume.
-- **Always human-review slot 1** against Amazon's main-image policy, and check
-  infographic text and dimension numbers — AI text can still hallucinate.
-  Slot 1–2 are policy-critical; 3–8 are creative.
-- Generated files are 1:1; Amazon wants ≥1600px on the longest side (we ask for 3000×3000).
-
-## 9. Layout of the code
-
-```
-run.py                  CLI (login | scrape | generate | all | one | clean)
-src/config.py           YAML config + ${ENV} expansion + .env
-src/scraper.py          Playwright Amazon scraper, hi-res URL rewriting
-src/downloader.py       base image download, validation, dedupe
-src/prompts.py          slot loader + prompt builder (compliance baked in)
-src/prompt_gallery.py   gallery sourcing: local model pick + heuristic adapt + cache
-src/nim_client.py       NVIDIA NIM client (optional via nim.enabled + NIM_API_KEY; local heuristic fallback otherwise)
-src/backends.py         image-backend selection (image.backend: gemini_web | arena_web)
-src/gemini_web.py       Gemini web driver (/images): upload, prompt, wait, auto-download
-src/arena_web.py        Arena.ai Image Arena driver (/image): battle-pick, panel fit, upload
-src/pipeline.py         orchestration, manifest, resume, per-ASIN reports
-src/wm_worker.py        watermark remover worker (near-match fallback included)
-src/wm_clean.py         clean/sweep wrappers for generated images
-src/tracker.py          CSV / Google Sheets upsert
-prompts/aiie_studio.yaml  AIIE 8P master + 8 slot templates (fallback bodies)
-prompts/slots.yaml        legacy generic pack
-tests/test_offline.py   no-network test: parsing, prompts, gallery, manifest, tracking
+```sh
+python run.py clean --asin B0DEMO1234
 ```
 
-## 10. Testing
+Standalone cleanup operates on manifest-recorded images, updates their technical state and fingerprints, invalidates approvals of changed bytes, and refreshes the bundle index. If cleanup settings change, a recorded generation digest can establish that the product, references, prompt, and generation settings are unchanged. Only successful cleanup of the accepted original bytes can then update the full settings provenance. A stale source, changed image, missing proof, or previously unaccepted slot cannot become current through cleanup. Legacy outputs without sufficient proof require regeneration. Disabled cleanup or missing generated inputs produces a nonzero command result. Inspect cleaned product edges and text manually; a detector result does not certify visual quality.
 
-Offline check (no network, no browser needed):
+## Output and tracking
 
-```bash
-python tests/test_offline.py
+Each `output/<ASIN>/` directory contains:
+
+| Path | Content |
+|---|---|
+| `product.json` | Scraped product facts and scrape status |
+| `base_images/` | Validated product references from the current successful scrape |
+| `prompts/` | Generated prompt files and local planning artifacts |
+| `generated/<slot_id>.png` | Canonical panel outputs |
+| `generated/_with_watermark/` | Optional originals and hash-bound cleanup provenance |
+| `generated/clean_report.json` | Explicit standalone cleanup results |
+| `manifest.json` | Stage state, slot attempts, input/output hashes, and review decisions |
+| `README.md` | Technical and human-review checklist for the bundle |
+
+The default tracker is a locked CSV at `data/tracking.csv`. Optional Google Sheets tracking uses `sheet.backend: gspread`, a spreadsheet ID, worksheet name, and service-account credentials. Share the target spreadsheet with that service account. The sheet is a tracker; the bundle files and manifest remain the output record. Keep browser profiles, credentials, tokens, diagnostics, and generated product data private.
+
+## Verification
+
+```sh
+python -m pip install -r requirements-dev.txt
+python -m pytest -q
+python -m pyflakes src run.py bot.py
+
+cd frontend
+npm ci
+npm run typecheck
+npm test
+# Run with the repository Python environment active:
+npm run test:api
+npm run build
 ```
 
-## 11. Next steps available
+The Python suite exercises orchestration, reference and duplicate rejection, atomic writes, browser ownership, upload confirmation, uncertain submissions, resume invalidation, provenance, tracking, API authentication, persistent jobs, review, and CLI failure reporting. Frontend tests exercise real request shapes and UI behavior; the separate HTTP integration suite starts a temporary Python API with fixture files and its external worker disabled. These tests do not scrape Amazon, authenticate to Google, or generate a live image.
 
-- Swap the Gemini web driver for the official API (`gemini-2.5-flash-image`) for speed/reliability
-- Post-process generated images: verify white-background compliance, resize to 2000×2000,
-  auto-reject text on slot 1
-- Add a comparison-chart slot or a variant-swap loop
-- Optional local dashboard (Flask) to review bundles before upload
+Before using the pipeline for a production batch, complete one real ASIN end to end in your configured browser and inspect all eight panels, retry behavior, product details, source/model consistency, text, and review decisions. Account availability and a changing web interface remain external dependencies.

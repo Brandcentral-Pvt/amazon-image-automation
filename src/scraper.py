@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import datetime as dt
 import re
+import time
 from typing import Any
 
 from .config import Config
 from .models import ProductData
-from .utils import human_delay, log, retry
+from .utils import human_delay, log
+from .browser import launch_context
 
 HIRES_SIZE = 2000          # try _SL2000_ first, then standard ladder
 HIRES_LADDER = [2000, 1500, 1200, 1000]
@@ -130,9 +132,8 @@ _JS_EXTRACT = r"""
     const dyn = img.getAttribute('data-a-dynamic-image');
     if (dyn) { try { Object.keys(JSON.parse(dyn)).forEach(push); } catch (e) {} }
   });
-  // colour variations sometimes expose their own gallery in scripts
-  const m = document.documentElement.innerHTML.match(/"hiRes":"(https:[^"]+)"/g) || [];
-  m.slice(0, 20).forEach(s => push(s.replace(/"hiRes":"/, '').replace(/"$/, '')));
+  // Keep references scoped to the currently selected product gallery.
+  // Page-wide hiRes scans can include other colours, variants and recommendations.
 
   out.images = Array.from(new Set(urls));
   out.canonical = document.querySelector('link[rel="canonical"]')?.href || location.href;
@@ -160,8 +161,7 @@ def _url_for(cfg: Config, asin: str) -> str:
     return f"https://www.{domain}/dp/{asin}?language={locale}"
 
 
-@retry(times=3, backoff=10, exceptions=(Exception,), on_error=lambda a, e: log.warning("scrape retry %d: %s", a, e))
-def scrape_asin(page, asin: str, cfg: Config) -> ProductData:
+def _scrape_asin_once(page, asin: str, cfg: Config) -> ProductData:
     """Scrape a single ASIN using an already-open Playwright page."""
     url = _url_for(cfg, asin)
     timeout = int(cfg.get("amazon.page_timeout_ms", 45000))
@@ -199,6 +199,24 @@ def scrape_asin(page, asin: str, cfg: Config) -> ProductData:
     product.scrape_status = "ok"
     log.info("%s | %s | %d bullets | %d images", asin, product.title[:60], len(product.bullets), len(product.image_urls))
     return product
+
+
+def scrape_asin(page, asin: str, cfg: Config) -> ProductData:
+    """Apply configured bounded retries; a CAPTCHA requires operator attention."""
+    asin = validate_asin(asin)
+    attempts = max(1, int(cfg.get("scrape.retries", 3)))
+    delay = max(0.0, float(cfg.get("scrape.retry_backoff_sec", 12)))
+    for attempt in range(attempts):
+        try:
+            return _scrape_asin_once(page, asin, cfg)
+        except BlockedError:
+            raise
+        except Exception as exc:
+            if attempt + 1 >= attempts:
+                raise
+            log.warning("%s scrape attempt %d/%d failed: %s", asin, attempt + 1, attempts, exc)
+            time.sleep(delay)
+    raise RuntimeError("Scrape did not run")
 
 
 def product_from_raw(raw: dict[str, Any], asin: str, cfg: Config, fallback_url: str = "") -> ProductData:
@@ -241,48 +259,32 @@ def scrape_many(asins: list[str], cfg: Config) -> dict[str, ProductData]:
     results: dict[str, ProductData] = {}
     with sync_playwright() as pw:
         ctx, _browser = launch_context(pw, cfg, headless=cfg.get("browser.headless", True))
-        page = ctx.new_page()
-        for idx, raw_asin in enumerate(asins, 1):
-            try:
-                asin = validate_asin(raw_asin)
-            except ValueError as exc:
-                log.error("invalid ASIN %r: %s", raw_asin, exc)
-                results[raw_asin] = ProductData(
-                    asin=raw_asin, scrape_status="failed", scrape_error=str(exc)
-                )
+        page = None
+        try:
+            page = ctx.new_page()
+            for idx, raw_asin in enumerate(asins, 1):
+                try:
+                    asin = validate_asin(raw_asin)
+                except ValueError as exc:
+                    log.error("invalid ASIN %r: %s", raw_asin, exc)
+                    results[raw_asin] = ProductData(
+                        asin=raw_asin, scrape_status="failed", scrape_error=str(exc)
+                    )
+                    if idx < len(asins):
+                        human_delay(cfg.get("amazon.delay_between_asins", [4, 9]), "between asins")
+                    continue
+                log.info("[%d/%d] %s", idx, len(asins), asin)
+                try:
+                    results[asin] = scrape_asin(page, asin, cfg)
+                except Exception as exc:  # noqa: BLE001
+                    log.error("%s failed: %s", asin, exc)
+                    results[asin] = ProductData(asin=asin, scrape_status="failed", scrape_error=str(exc)[:500])
                 if idx < len(asins):
                     human_delay(cfg.get("amazon.delay_between_asins", [4, 9]), "between asins")
-                continue
-            log.info("[%d/%d] %s", idx, len(asins), asin)
-            try:
-                results[asin] = scrape_asin(page, asin, cfg)
-            except Exception as exc:  # noqa: BLE001
-                log.error("%s failed: %s", asin, exc)
-                results[asin] = ProductData(asin=asin, scrape_status="failed", scrape_error=str(exc)[:500])
-            if idx < len(asins):
-                human_delay(cfg.get("amazon.delay_between_asins", [4, 9]), "between asins")
-        ctx.close()
+        finally:
+            if _browser:
+                if page is not None:
+                    page.close()
+            else:
+                ctx.close()
     return results
-
-
-def launch_context(pw, cfg: Config, headless: bool = True):
-    """Persistent context shared by the scraper and the Gemini driver (keeps logins)."""
-    profile = cfg.resolve(cfg.get("browser.user_data_dir", ".browser-profile"))
-    profile.mkdir(parents=True, exist_ok=True)
-    kwargs: dict[str, Any] = {
-        "headless": headless,
-        "viewport": cfg.get("browser.viewport", {"width": 1440, "height": 900}),
-        "locale": "en-US",
-        "args": ["--disable-blink-features=AutomationControlled", "--no-sandbox"],
-        "ignore_default_args": ["--enable-automation"],
-    }
-    if cfg.get("browser.user_agent"):
-        kwargs["user_agent"] = cfg.get("browser.user_agent")
-    if cfg.get("browser.proxy"):
-        kwargs["proxy"] = {"server": cfg.get("browser.proxy")}
-    ctx = pw.chromium.launch_persistent_context(str(profile), **kwargs)
-    ctx.add_init_script(
-        "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
-        "window.chrome = { runtime: {} };"
-    )
-    return ctx, None

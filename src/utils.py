@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -9,6 +10,8 @@ import random
 import re
 import sys
 import time
+import tempfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, TypeVar
 
@@ -20,16 +23,16 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 # --------------------------------------------------------------------- logging
 def setup_logging(level: str = "INFO", log_file: Path | None = None) -> logging.Logger:
     logger = logging.getLogger("amz")
-    if logger.handlers:
-        return logger
     logger.setLevel(getattr(logging, level.upper(), logging.INFO))
     fmt = logging.Formatter("%(asctime)s | %(levelname)-7s | %(name)s | %(message)s", "%H:%M:%S")
 
-    sh = logging.StreamHandler(sys.stdout)
-    sh.setFormatter(fmt)
-    logger.addHandler(sh)
+    if not logger.handlers:
+        sh = logging.StreamHandler(sys.stderr)
+        sh.setFormatter(fmt)
+        logger.addHandler(sh)
 
-    if log_file:
+    if log_file and not any(isinstance(h, logging.FileHandler) and
+                            Path(h.baseFilename) == log_file.resolve() for h in logger.handlers):
         log_file.parent.mkdir(parents=True, exist_ok=True)
         fh = logging.FileHandler(log_file, encoding="utf-8")
         fh.setFormatter(fmt)
@@ -45,6 +48,60 @@ def ensure_dir(path: Path | str) -> Path:
     p = Path(path)
     p.mkdir(parents=True, exist_ok=True)
     return p
+
+
+def operation_lock(cfg, timeout: float = 30):
+    """Serialize browser/file mutations across API workers and CLI processes."""
+    from filelock import FileLock
+    directory = ensure_dir(cfg.out_root() / ".locks")
+    return FileLock(str(directory / "pipeline.lock"), timeout=timeout)
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def validate_asin(value: str) -> str:
+    asin = str(value).strip().upper()
+    if not re.fullmatch(r"[A-Z0-9]{10}", asin):
+        raise ValueError("ASIN must contain exactly 10 letters or digits")
+    return asin
+
+
+def safe_child(root: Path | str, *parts: str) -> Path:
+    root = Path(root).resolve()
+    if any(Path(p).is_absolute() for p in parts):
+        raise ValueError("Absolute child paths are not allowed")
+    child = root.joinpath(*parts).resolve()
+    if not child.is_relative_to(root) or child == root:
+        raise ValueError("Path must stay inside the configured directory")
+    return child
+
+
+def atomic_write_bytes(path: Path | str, data: bytes) -> Path:
+    path = Path(path)
+    ensure_dir(path.parent)
+    fd, temporary = tempfile.mkstemp(prefix=".tmp_", dir=path.parent)
+    try:
+        with os.fdopen(fd, "wb") as stream:
+            stream.write(data)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(temporary, path)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
+    return path
+
+
+def image_fingerprint(value: Path | str | bytes) -> str:
+    """Hash decoded, EXIF-oriented RGB pixels, independent of container metadata."""
+    from PIL import Image, ImageOps
+    source = io.BytesIO(value) if isinstance(value, bytes) else value
+    with Image.open(source) as original:
+        image = ImageOps.exif_transpose(original).convert("RGB")
+        image.load()
+        header = f"{image.width}x{image.height}:RGB:".encode("ascii")
+        return hashlib.sha256(header + image.tobytes()).hexdigest()
 
 
 def iter_real_files(dir_path: Path | str, pattern: str = "*.*") -> list[Path]:
@@ -71,27 +128,17 @@ def parse_aspect(aspect: str) -> float | None:
 
 
 def aspect_targets(cfg) -> list[float]:
-    """Accepted width/height ratios for a generated panel: the UI aspect lock
-    (gemini.aspect_ratio, e.g. 3:4 -> 0.75) AND the panel spec
-    (studio.panel_width x studio.panel_height, e.g. 1600x1920 -> 0.833)."""
-    targets: list[float] = []
-    r = parse_aspect(str(cfg.get("gemini.aspect_ratio", "3:4") or ""))
-    if r:
-        targets.append(r)
-    try:
-        w = float(cfg.get("studio.panel_width", 1600) or 0)
-        h = float(cfg.get("studio.panel_height", 1920) or 0)
-        if w and h:
-            targets.append(w / h)
-    except Exception:  # noqa: BLE001
-        pass
-    return targets or [0.75]
+    """One output contract; config validation rejects conflicting dimensions."""
+    return [int(cfg.get("studio.panel_width", 1536)) /
+            int(cfg.get("studio.panel_height", 2048))]
 
 
 def verify_generated_image(path: Path | str, *, targets: list[float],
                            min_long_side: int = 1000, aspect_tol: float = 0.06,
                            ref_hashes: set[str] | None = None,
-                           seen_hashes: set[str] | None = None) -> dict[str, Any]:
+                           seen_hashes: set[str] | None = None,
+                           expected_size: tuple[int, int] | None = None,
+                           expected_format: str | None = None) -> dict[str, Any]:
     """Accuracy gate for one captured image.
 
     Returns {"ok", "w", "h", "sha256", "reason"}:
@@ -110,12 +157,20 @@ def verify_generated_image(path: Path | str, *, targets: list[float],
 
         with Image.open(path) as im:
             w, h = im.size
+            image_format = im.format
             im.load()  # force full decode - truncated files fail here
     except Exception as exc:  # noqa: BLE001
         result["reason"] = f"undecodable image ({exc})"
         return result
     digest = sha256_file(path)
-    result.update(w=w, h=h, sha256=digest)
+    fingerprint = image_fingerprint(path)
+    result.update(w=w, h=h, sha256=digest, fingerprint=fingerprint, format=image_format)
+    if expected_size and (w, h) != expected_size:
+        result["reason"] = f"expected dimensions {expected_size}, received {(w, h)}"
+        return result
+    if expected_format and image_format != expected_format:
+        result["reason"] = f"expected {expected_format} encoding, received {image_format}"
+        return result
     if max(w, h) < min_long_side:
         result["reason"] = (f"too small: {w}x{h} - longest side must be >= "
                             f"{min_long_side}px (Amazon minimum)")
@@ -128,10 +183,10 @@ def verify_generated_image(path: Path | str, *, targets: list[float],
         result["reason"] = (f"aspect {ratio:.3f} outside accepted targets "
                             f"{[round(t, 3) for t in targets]} +/-{aspect_tol}")
         return result
-    if ref_hashes and digest in ref_hashes:
+    if ref_hashes and (fingerprint in ref_hashes or digest in ref_hashes):
         result["reason"] = "Gemini returned an uploaded reference image unchanged"
         return result
-    if seen_hashes and digest in seen_hashes:
+    if seen_hashes and (fingerprint in seen_hashes or digest in seen_hashes):
         result["reason"] = "duplicate of an earlier panel in this chat"
         return result
     result["ok"] = True
@@ -143,22 +198,18 @@ def normalize_image_ext(path: Path | str, dest: Path | str) -> Path:
 
     A browser download can land with the server's own suffix (.jpg/.webp); re-encode
     it to the target name (lossless PNG) so every slot file matches its slot spec.
-    Falls back to the original file if re-encoding fails.
+    Decode and encode even when a misleading extension already matches.
     """
     path, dest = Path(path), Path(dest)
-    if path == dest or path.suffix.lower() == dest.suffix.lower():
-        return path
-    try:
-        from PIL import Image
-
-        with Image.open(path) as im:
-            im.save(dest)
+    from PIL import Image, ImageOps
+    with Image.open(path) as im:
+        image = ImageOps.exif_transpose(im).convert("RGB")
+        payload = io.BytesIO()
+        image.save(payload, format="PNG" if dest.suffix.lower() == ".png" else "JPEG")
+    atomic_write_bytes(dest, payload.getvalue())
+    if path != dest:
         path.unlink(missing_ok=True)
-        log.info("re-encoded %s -> %s", path.name, dest.name)
-        return dest
-    except Exception as exc:  # noqa: BLE001
-        log.warning("could not re-encode %s to %s (%s) - keeping original", path, dest, exc)
-        return path
+    return dest
 
 
 def slugify(text: str, max_len: int = 60) -> str:
@@ -177,10 +228,7 @@ def rel(path: Path | str, base: Path | str | None = None) -> str:
 
 # --------------------------------------------------------------------- files
 def write_json(path: Path | str, data: Any) -> Path:
-    p = Path(path)
-    ensure_dir(p.parent)
-    p.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
-    return p
+    return atomic_write_bytes(path, (json.dumps(data, indent=2, ensure_ascii=False) + "\n").encode("utf-8"))
 
 
 def read_json(path: Path | str, default: Any = None) -> Any:
@@ -274,7 +322,8 @@ def chunked(items: list[Any], size: int) -> Iterable[list[Any]]:
 def parse_asin_list(text: str) -> list[str]:
     """Accept bare ASINs, amazon URLs, or URLs with /dp/ or /gp/product/."""
     found: list[str] = []
-    for token in re.split(r"[\s,;]+", text or ""):
+    text = "\n".join(line.split("#", 1)[0] for line in (text or "").splitlines())
+    for token in re.split(r"[\s,;]+", text):
         token = token.strip().strip('"').strip("'")
         if not token:
             continue
@@ -294,6 +343,11 @@ def parse_asin_list(text: str) -> list[str]:
 
 def read_asins(source: str) -> list[str]:
     """File path or a literal comma/newline separated string."""
+    if source.startswith(("https://", "http://")):
+        asins = parse_asin_list(source)
+        if not asins:
+            raise ValueError("Amazon URL does not contain a valid ASIN")
+        return asins
     p = Path(source)
     if p.exists() and p.is_file():
         return parse_asin_list(p.read_text(encoding="utf-8"))

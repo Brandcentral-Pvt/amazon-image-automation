@@ -27,10 +27,10 @@ class GeminiProfileTests(unittest.TestCase):
         cfg = load_config(str(Path(__file__).resolve().parent.parent / "config.example.yaml"))
         self.assertEqual(cfg.get("generation.provider"), "gemini")
         self.assertEqual(cfg.get("gemini.browser_mode"), "existing")
-        self.assertTrue(cfg.get("gemini.use_own_chrome_profile"))
+        self.assertFalse(cfg.get("gemini.use_own_chrome_profile"))
         self.assertEqual(cfg.get("gemini.chrome_profile_name"), "Profile 2")
-        self.assertEqual(cfg.get("gemini.chrome_executable_path"), r"C:\Program Files\Google\Chrome\Application\chrome.exe")
-        self.assertEqual(cfg.get("gemini.chrome_user_data_dir"), r"C:\Users\Admin\AppData\Local\Google\Chrome\User Data")
+        self.assertEqual(cfg.get("gemini.chrome_executable_path"), "")
+        self.assertEqual(cfg.get("gemini.chrome_user_data_dir"), "")
         self.assertEqual(cfg.get("gemini.chrome_channel"), "chrome")
 
     @patch("src.browser.ensure_gemini_profile")
@@ -59,14 +59,19 @@ class GeminiProfileTests(unittest.TestCase):
         self.assertEqual(pw.chromium.calls[0][1]["executable_path"], "C:/Chrome/chrome.exe")
         self.assertNotIn("channel", pw.chromium.calls[0][1])
 
-    @patch("src.browser.launch_context")
+    @patch("src.browser.ensure_dir")
     @patch("src.browser.ensure_gemini_profile")
-    def test_isolated_profile_can_be_disabled(self, ensure, launch):
+    def test_isolated_without_copy_uses_only_gemini_profile(self, ensure, mkdir):
         ensure.return_value = None
-        launch.return_value = ("shared-context", None)
-        cfg = Config({"gemini": {"browser_mode": "isolated", "use_own_chrome_profile": False}})
-        self.assertEqual(launch_gemini_context(FakePlaywright(), cfg), ("shared-context", None))
-        launch.assert_called_once()
+        cfg = Config({"browser": {"user_data_dir": "/amazon-profile", "cdp_url": "http://127.0.0.1:9222"},
+                      "gemini": {"browser_mode": "isolated", "use_own_chrome_profile": False,
+                                 "user_data_dir": "/gemini-profile", "chrome_channel": "chrome"}})
+        pw = FakePlaywright()
+        self.assertEqual(launch_gemini_context(pw, cfg), (pw.chromium.context, None))
+        path, kwargs = pw.chromium.calls[0]
+        self.assertEqual(path, "/gemini-profile")
+        self.assertEqual(kwargs["channel"], "chrome")
+        self.assertIn("--profile-directory=Default", kwargs["args"])
 
 
 if __name__ == "__main__":

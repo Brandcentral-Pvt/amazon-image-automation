@@ -1,0 +1,149 @@
+export interface Envelope<T> {
+  success: boolean;
+  data: T;
+  error?: string | null;
+  message?: string;
+}
+export interface Connection {
+  url: string;
+  token: string;
+}
+export interface Asin {
+  asin: string;
+  title: string;
+  brand: string;
+  category: string;
+  price?: string | null;
+  status: string;
+  createdAt: string;
+  updatedAt: string;
+  lastError?: string | null;
+  imageCount: number;
+  slotsCompleted: number;
+  slotsTotal: number;
+  reviewStatus?: string;
+  approvedSlots?: number;
+  rejectedSlots?: number;
+}
+export interface Slot {
+  id: string;
+  order: number;
+  title: string;
+  intent: string;
+  targetFile: string;
+  source: string;
+  status: string;
+  file?: string | null;
+  imageUrl?: string | null;
+  imageVersion?: string | null;
+  validationDetail?: string;
+  watermarkStatus: string;
+  watermarkDetail?: string;
+  attempts?: number;
+  error?: string | null;
+  generatedAt?: string;
+  reviewStatus?: string;
+  reviewNotes?: string;
+  reviewedAt?: string;
+  review?: { status?: string; notes?: string; at?: string };
+}
+export type JobAction = "pause" | "resume" | "cancel" | "retry";
+export interface Job {
+  id: string;
+  kind: "scrape" | "generate" | "watermark";
+  asins: string[];
+  asin: string;
+  status: string;
+  progress: number;
+  slotsCompleted: number;
+  slotsFailed: number;
+  slotsTotal: number;
+  currentAsin?: string;
+  currentSlot?: string;
+  createdAt: string;
+  startedAt?: string;
+  completedAt?: string;
+  error?: string | null;
+  retryOf?: string;
+  progressUnit?: "asins" | "slots" | "images";
+  unitsCompleted?: number;
+  unitsTotal?: number;
+}
+export interface Stats {
+  totalASINs: number;
+  completedToday: number;
+  inProgress: number;
+  failed: number;
+  totalImagesGenerated: number;
+  successRate: number;
+  watermarkRemoved: number;
+  watermarkIssues: number;
+  ok: number;
+  slotsOk: number;
+  slotsFailed: number;
+  totalTime: number;
+  avgGenerationTime: number;
+  reviewPending?: number;
+  reviewApproved?: number;
+  reviewRejected?: number;
+}
+export interface Health {
+  scraper: { status: string; detail: string };
+  gemini: {
+    status: string;
+    browserMode: string;
+    cdpReachable: boolean | null;
+    authentication: string;
+    detail: string;
+  };
+  watermark: { status: string; detail: string };
+  storage: { status: string; freeBytes: number; totalBytes: number };
+  jobs: { active: number; queued: number; workerRunning: boolean };
+}
+export interface WatermarkRow {
+  id: string;
+  asin: string;
+  slotId: string;
+  status: string;
+  method?: string;
+  probeBefore?: number;
+  probeAfter?: number;
+  seconds?: number;
+  detail?: string;
+  generatedAt?: string;
+}
+export interface Settings {
+  generation: { provider: "gemini" };
+  gemini: {
+    browserMode: "existing" | "isolated";
+    cdpUrl: string;
+    maxReferenceImages: number;
+    attachReferencesEverySlot: boolean;
+    slotRetries: number;
+    generationTimeoutSec: number;
+    uploadWaitSec: number;
+    betweenSlotsSec: [number, number];
+    newChatPerSlot: boolean;
+    aspectRatio: string;
+  };
+  studio: { panelWidth: number; panelHeight: number; panelCount: number };
+  scraper: {
+    domain: string;
+    locale: string;
+    maxGalleryImages: number;
+    minImagePx: number;
+    scrollPasses: number;
+    pageTimeoutMs: number;
+    delayBetweenAsins: [number, number];
+  };
+  watermark: {
+    enabled: boolean;
+    engineDir: string;
+    python: string;
+    model: string;
+    device: "auto" | "cpu" | "cuda";
+    threads: number;
+    timeoutSec: number;
+  };
+  output: { root: string; keepBaseImages: true };
+}

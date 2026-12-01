@@ -1,0 +1,426 @@
+"""Offline regressions for Gemini's actual capture, isolation and download contracts."""
+from __future__ import annotations
+
+import io
+import json
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from PIL import Image, PngImagePlugin
+
+from src.browser import copy_profile, ensure_chrome_profile, launch_gemini_context
+from src.config import Config
+from src.downloader import download_base_images, _allowed_image_url
+from src.gemini_web import (
+    GeminiError, GeminiSubmissionUncertain, GeminiWeb,
+    JS_COUNT_BLOCKS, JS_UPLOAD_PENDING, JS_USER_MESSAGES,
+)
+from src.models import ProductData
+from src.utils import image_fingerprint
+
+
+def picture(color="blue", size=(750, 1000), fmt="PNG", metadata=False):
+    stream = io.BytesIO()
+    extra = {}
+    if metadata:
+        info = PngImagePlugin.PngInfo()
+        info.add_text("Description", "different container, same pixels")
+        extra["pnginfo"] = info
+    Image.new("RGB", size, color).save(stream, format=fmt, **extra)
+    return stream.getvalue()
+
+
+class DriverTests(unittest.TestCase):
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory()
+        self.root = Path(self.temp.name)
+        self.cfg = Config({"output": {"root": str(self.root)},
+                           "studio": {"panel_width": 900, "panel_height": 1200},
+                           "gemini": {"image_check": {"min_long_side_px": 1000,
+                                                       "aspect_tolerance": 0.03},
+                                      "between_slots_sec": [0, 0],
+                                      "new_chat_timeout_sec": 1,
+                                      "upload_timeout_sec": 1}})
+        self.driver = GeminiWeb(self.cfg)
+        self.ref = self.root / "reference.png"
+        self.ref.write_bytes(picture("red"))
+        self.driver._ref_hashes = {image_fingerprint(self.ref)}
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def test_rejects_reference_pixels_despite_changed_png_metadata(self):
+        with self.assertRaisesRegex(GeminiError, "reference"):
+            self.driver._save_candidate(picture("red", metadata=True), self.root / "slot.png")
+        self.assertFalse((self.root / "slot.png").exists())
+
+    def test_encodes_true_png_and_exact_dimensions_from_jpeg(self):
+        target = self.root / "slot.png"
+        self.driver._save_candidate(picture(fmt="JPEG"), target)
+        with Image.open(target) as image:
+            self.assertEqual(image.format, "PNG")
+            self.assertEqual(image.size, (900, 1200))
+        self.assertFalse(list(self.root.glob(".tmp_*")))
+
+    def test_contains_entire_picture_without_cropping(self):
+        raw = io.BytesIO()
+        image = Image.new("RGB", (730, 1000), "blue")
+        image.putpixel((0, 0), (0, 255, 0))
+        image.save(raw, "PNG")
+        target = self.root / "slot.png"
+        self.driver._save_candidate(raw.getvalue(), target)
+        with Image.open(target) as actual:
+            self.assertEqual(actual.size, (900, 1200))
+            self.assertEqual(actual.getpixel((0, 600)), (255, 255, 255))
+            self.assertEqual(actual.getpixel((450, 600)), (0, 0, 255))
+
+    def test_rejects_duplicate_from_completed_resume_files(self):
+        accepted = self.root / "accepted.png"
+        self.driver._save_candidate(picture(), accepted)
+        resumed = GeminiWeb(self.cfg)
+        resumed.set_completed_images([accepted])
+        with self.assertRaisesRegex(GeminiError, "completed panel"):
+            resumed._save_candidate(picture(), self.root / "next.png")
+
+    def test_rejected_capture_can_be_removed_from_acceptance_baseline(self):
+        self.driver._save_candidate(picture(), self.root / "rejected.png")
+        self.driver.set_completed_images([])
+        self.driver._save_candidate(picture(), self.root / "replacement.png")
+        self.assertTrue((self.root / "replacement.png").is_file())
+
+    def test_retry_keeps_completed_fingerprints(self):
+        accepted = self.root / "accepted.png"
+        accepted.write_bytes(picture())
+        self.driver.set_completed_images([accepted])
+        expected = set(self.driver._seen_hashes)
+        def fresh_batch(**_):
+            self.driver._seen_hashes = set()
+        self.driver.begin_batch = Mock(side_effect=fresh_batch)
+        self.driver.restart_batch([self.ref])
+        self.assertEqual(self.driver._seen_hashes, expected)
+
+    def test_failed_atomic_replace_preserves_previous_file(self):
+        target = self.root / "slot.png"
+        target.write_bytes(b"previous accepted file")
+        with patch("src.gemini_web.os.replace", side_effect=OSError("disk error")):
+            with self.assertRaises(OSError):
+                self.driver._save_candidate(picture(), target)
+        self.assertEqual(target.read_bytes(), b"previous accepted file")
+        self.assertFalse(list(self.root.glob(".tmp_*")))
+
+    def test_invalid_candidate_preserves_existing_file_atomically(self):
+        target = self.root / "slot.png"
+        target.write_bytes(b"previous file")
+        for raw in (b"corrupt", picture(size=(100, 150)), picture(size=(1000, 750))):
+            with self.subTest(raw_size=len(raw)), self.assertRaises(GeminiError):
+                self.driver._save_candidate(raw, target)
+            self.assertEqual(target.read_bytes(), b"previous file")
+        self.assertFalse(list(self.root.glob(".tmp_*")))
+
+    def prepared_generation(self):
+        driver = self.driver
+        driver._attachments_ready = driver._refs_attached = True
+        driver.upload_images = Mock()
+        driver.wait_for_generation = Mock()
+        driver.download_via_button = Mock(return_value=None)
+        def sent(_prompt):
+            driver._submission_attempted = True
+            driver._attachments_ready = False
+        driver.send_prompt = Mock(side_effect=sent)
+        driver.collect_images = Mock(return_value=[{"bytes": picture()}])
+        return driver
+
+    def test_real_generation_path_cleans_state_paces_and_rejects_repeat(self):
+        driver = self.prepared_generation()
+        with patch("src.gemini_web.human_delay") as pacing:
+            driver.generate_image("a complete image prompt", [self.ref], self.root / "one.png")
+            with self.assertRaisesRegex(GeminiError, "completed panel"):
+                driver.generate_image("a second image prompt", [self.ref], self.root / "two.png")
+            self.assertEqual(pacing.call_count, 2)
+        driver.upload_images.assert_called_once_with([self.ref])
+        self.assertIsNone(driver._pending_dest)
+        self.assertIsNone(driver._handled_download)
+        self.assertEqual(driver._pending_files, [])
+        self.assertFalse((self.root / "two.png").exists())
+
+    def test_error_cleans_routing_without_sending_second_prompt(self):
+        driver = self.prepared_generation()
+        def uncertain(_):
+            driver._submission_attempted = True
+            raise GeminiSubmissionUncertain("ambiguous")
+        driver.send_prompt.side_effect = uncertain
+        with patch("src.gemini_web.human_delay") as pacing:
+            with self.assertRaises(GeminiSubmissionUncertain):
+                driver.generate_image("prompt", [self.ref], self.root / "one.png")
+            pacing.assert_called_once()
+        driver.send_prompt.assert_called_once()
+        self.assertIsNone(driver._pending_dest)
+
+    def test_mode_setting_must_succeed_before_submission(self):
+        driver = self.prepared_generation()
+        self.cfg.data["gemini"]["ensure_image_model"] = True
+        self.cfg.data["gemini"]["ensure_image_model_every_slot"] = True
+        driver.ensure_image_model = Mock(return_value=False)
+        with self.assertRaisesRegex(GeminiError, "image generation mode"):
+            driver.generate_image("prompt", [self.ref], self.root / "one.png")
+        driver.send_prompt.assert_not_called()
+
+    def test_new_chat_per_slot_uses_restart_before_second_capture(self):
+        driver = self.prepared_generation()
+        self.cfg.data["gemini"]["new_chat_per_slot"] = True
+        driver._slots_generated = 1
+        driver.restart_batch = Mock()
+        with patch("src.gemini_web.human_delay"):
+            driver.generate_image("prompt", [self.ref], self.root / "one.png")
+        driver.restart_batch.assert_called_once_with(reference_images=[self.ref])
+
+    def test_stray_download_cannot_overwrite_accepted_slot(self):
+        target = self.root / "slot.png"
+        target.write_bytes(b"accepted pixels")
+        self.driver._pending_dest = target
+        download = Mock(suggested_filename="slot.png")
+        download.save_as.side_effect = lambda path: Path(path).write_bytes(b"stray")
+        self.driver._on_download(download)
+        self.assertEqual(target.read_bytes(), b"accepted pixels")
+        self.assertEqual(len(list((self.root / "_downloads").iterdir())), 1)
+        self.assertIsNone(self.driver._handled_download)
+
+    def test_missing_or_excessive_references_fail_before_upload(self):
+        self.driver.page = Mock()
+        for paths in ([], [self.root / "missing.png"], [self.ref] * 7):
+            with self.subTest(count=len(paths)), self.assertRaises(GeminiError):
+                self.driver.upload_images(paths)
+        self.driver.page.evaluate.assert_not_called()
+
+    def test_existing_composer_attachments_fail_before_any_upload(self):
+        self.driver._preview_count = Mock(return_value=1)
+        self.driver.find_file_input = Mock()
+        with self.assertRaisesRegex(GeminiError, "already contains attachments"):
+            self.driver.upload_images([self.ref])
+        self.driver.find_file_input.assert_not_called()
+        self.assertEqual(self.driver._pending_files, [])
+
+    def test_exact_completed_upload_count_required(self):
+        other = self.root / "other.png"
+        other.write_bytes(picture("green"))
+        clock = [0.0]
+        driver = self.driver
+        page = Mock()
+        driver.page = page
+        page.wait_for_timeout.side_effect = lambda milliseconds: clock.__setitem__(0, clock[0] + milliseconds / 1000)
+        uploaded = [False]
+        file_input = Mock()
+        file_input.set_input_files.side_effect = lambda _: uploaded.__setitem__(0, True)
+        driver.find_file_input = Mock(return_value=file_input)
+        driver._preview_count = lambda: 1 if uploaded[0] else 0
+        page.evaluate.return_value = 0
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(GeminiError, "expected 2, observed 1"):
+                driver.upload_images([self.ref, other])
+        self.assertEqual(driver._pending_files, [])
+        self.assertFalse(driver._attachments_ready)
+
+    def test_upload_waits_until_progress_disappears(self):
+        clock = [0.0]
+        driver = self.driver
+        page = Mock()
+        driver.page = page
+        self.cfg.data["gemini"]["upload_timeout_sec"] = 3
+        page.wait_for_timeout.side_effect = lambda milliseconds: clock.__setitem__(0, clock[0] + milliseconds / 1000)
+        uploaded = [False]
+        direct = Mock()
+        direct.set_input_files.side_effect = lambda _: uploaded.__setitem__(0, True)
+        driver.find_file_input = Mock(return_value=direct)
+        driver._preview_count = lambda: int(uploaded[0])
+        page.evaluate.side_effect = lambda script: 1 if script == JS_UPLOAD_PENDING and clock[0] < 0.5 else 0
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            self.assertEqual(driver.upload_images([self.ref]), 1)
+        self.assertGreaterEqual(clock[0], 1)
+        self.assertTrue(driver._attachments_ready)
+
+    def test_selector_string_is_one_full_selector(self):
+        selector = 'button[aria-label="New chat"]'
+        page = Mock()
+        self.driver.page = page
+        page.locator.return_value.first.count.return_value = 1
+        page.locator.return_value.first.is_visible.return_value = True
+        self.assertEqual(self.driver._click_first(selector), selector)
+        page.locator.assert_called_once_with(selector)
+
+    def test_new_chat_fails_if_old_response_history_remains(self):
+        driver = self.driver
+        page = Mock()
+        driver.page = page
+        clock = [0.0]
+        page.wait_for_timeout.side_effect = lambda milliseconds: clock.__setitem__(0, clock[0] + milliseconds / 1000)
+        driver._cool_down_on_block = driver._dismiss_overlays = Mock()
+        driver._click_first = Mock(return_value="clicked")
+        driver._preview_count = Mock(return_value=0)
+        page.evaluate.side_effect = lambda script: 1 if script == JS_COUNT_BLOCKS else []
+        page.locator.return_value.first.evaluate.return_value = ""
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(GeminiError, "isolation failed"):
+                driver.new_chat()
+
+    def test_new_chat_accepts_only_empty_history_composer_and_attachments(self):
+        driver = self.driver
+        page = Mock()
+        driver.page = page
+        driver._cool_down_on_block = driver._dismiss_overlays = Mock()
+        driver._click_first = Mock(return_value="clicked")
+        driver._preview_count = Mock(return_value=0)
+        page.evaluate.side_effect = lambda script: 0 if script == JS_COUNT_BLOCKS else []
+        page.locator.return_value.first.evaluate.return_value = ""
+        driver.new_chat()
+        self.assertFalse(driver._refs_attached)
+        self.assertFalse(driver._attachments_ready)
+
+    def test_ambiguous_send_click_has_no_enter_fallback(self):
+        driver = self.driver
+        page = Mock()
+        driver.page = page
+        prompt = "Create one accurate product image"
+        box = Mock()
+        box.evaluate.return_value = prompt
+        send = Mock()
+        send.click.side_effect = TimeoutError("reply unknown")
+        send.is_visible.return_value = send.is_enabled.return_value = True
+        stop = Mock()
+        stop.count.return_value = 0
+        buttons = Mock()
+        buttons.count.return_value = 1
+        buttons.nth.return_value = send
+        def locator(selector):
+            if "Stop" in selector:
+                return stop
+            if "Send" in selector:
+                return buttons
+            return Mock(first=box)
+        page.locator.side_effect = locator
+        page.evaluate.side_effect = lambda script: [] if script == JS_USER_MESSAGES else 0
+        with self.assertRaises(GeminiSubmissionUncertain) as raised:
+            driver.send_prompt(prompt)
+        self.assertTrue(raised.exception.unsafe_to_retry)
+        send.click.assert_called_once()
+        page.keyboard.press.assert_not_called()
+
+    def test_attachment_mode_leaves_existing_browser_running_on_close(self):
+        driver = self.driver
+        driver._ctx = Mock()
+        driver._attached_browser = Mock()
+        driver.page = Mock()
+        driver._pw = Mock()
+        context, playwright = driver._ctx, driver._pw
+        driver.close()
+        context.close.assert_not_called()
+        playwright.stop.assert_called_once()
+
+    def test_launch_failure_stops_playwright(self):
+        driver = self.driver
+        engine = Mock()
+        with patch("playwright.sync_api.sync_playwright") as factory, patch("src.browser.launch_gemini_context", side_effect=RuntimeError("attach failed")):
+            factory.return_value.start.return_value = engine
+            with self.assertRaisesRegex(RuntimeError, "attach failed"):
+                driver.start()
+        engine.stop.assert_called_once()
+
+
+class SourceAndProfileTests(unittest.TestCase):
+    def test_corrupt_download_is_rejected_and_old_gallery_preserved(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            previous = root / "base_images"
+            previous.mkdir()
+            (previous / "old.jpg").write_bytes(b"old")
+            product = ProductData(asin="B0DEMO1234", image_urls=["https://m.media-amazon.com/test.jpg"])
+            def invalid(_session, _url, path):
+                path.write_bytes(b"corrupt" * 1000)
+                return True
+            with patch("src.downloader._fetch", side_effect=invalid):
+                self.assertEqual(download_base_images(product, root, Config({})), [])
+            self.assertTrue((previous / "old.jpg").exists())
+            self.assertFalse((previous / "01.jpg").exists())
+
+    def test_valid_refresh_replaces_stale_refs_and_encodes_real_jpeg(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            previous = root / "base_images"
+            previous.mkdir()
+            (previous / "99.jpg").write_bytes(b"stale")
+            product = ProductData(asin="B0DEMO1234", image_urls=["https://m.media-amazon.com/test.png"])
+            def valid(_session, _url, path):
+                path.write_bytes(picture())
+                return True
+            with patch("src.downloader._fetch", side_effect=valid):
+                paths = download_base_images(product, root, Config({}))
+            self.assertEqual([path.name for path in paths], ["01.jpg"])
+            self.assertFalse((previous / "99.jpg").exists())
+            with Image.open(paths[0]) as image:
+                self.assertEqual(image.format, "JPEG")
+
+    def test_image_download_destination_requires_amazon_https(self):
+        self.assertTrue(_allowed_image_url("https://m.media-amazon.com/images/I/example.jpg"))
+        for url in ("http://127.0.0.1/image", "https://example.com/media-amazon.com/x", "https://m.media-amazon.com.evil.invalid/x", "file:///etc/passwd"):
+            self.assertFalse(_allowed_image_url(url))
+
+    def test_legacy_profile_preparation_does_not_recurse(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            profile = source / "Profile 2"
+            profile.mkdir(parents=True)
+            (profile / "Preferences").write_text("{}")
+            (source / "Local State").write_text(json.dumps({"profile": {"info_cache": {"Profile 2": {"name": "My profile"}}}}))
+            dest = root / "copy"
+            config = Config({"browser": {"use_chrome_profile": True, "chrome_user_data_dir": str(source), "chrome_profile_name": "My profile", "user_data_dir": str(dest)}})
+            self.assertEqual(ensure_chrome_profile(config), dest)
+            self.assertTrue((dest / "Profile 2" / "Preferences").is_file())
+            with patch("src.browser.copy_profile") as copy:
+                self.assertEqual(ensure_chrome_profile(config), dest)
+                copy.assert_not_called()
+
+    def test_empty_attached_context_never_closes_users_browser(self):
+        playwright = Mock()
+        browser = Mock(contexts=[])
+        playwright.chromium.connect_over_cdp.return_value = browser
+        with self.assertRaisesRegex(RuntimeError, "no usable browser context"):
+            launch_gemini_context(playwright, Config({"gemini": {"cdp_url": "http://127.0.0.1:9222"}}))
+        browser.close.assert_not_called()
+
+    def test_profile_refresh_removes_stale_credentials(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            (source / "Profile 2").mkdir(parents=True)
+            (source / "Profile 2" / "Preferences").write_text("new account")
+            dest = root / "copy"
+            (dest / "Profile 2").mkdir(parents=True)
+            (dest / "Profile 2" / "Cookies").write_text("old account")
+            copy_profile(source, "Profile 2", dest)
+            self.assertFalse((dest / "Profile 2" / "Cookies").exists())
+            self.assertEqual((dest / "Profile 2" / "Preferences").read_text(), "new account")
+
+    def test_locked_session_file_aborts_profile_refresh(self):
+        import src.browser as browser_module
+
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            source = root / "source"
+            (source / "Profile 2").mkdir(parents=True)
+            (source / "Profile 2" / "Cookies").write_text("new account")
+            dest = root / "copy"
+            dest.mkdir()
+            (dest / "retained").write_text("previous copy")
+            real_copy = browser_module._copy_file
+            def copy_unlocked(src, target):
+                return False if src.name == "Cookies" else real_copy(src, target)
+            with patch("src.browser._copy_file", side_effect=copy_unlocked):
+                with self.assertRaisesRegex(RuntimeError, "locked session files"):
+                    copy_profile(source, "Profile 2", dest)
+            self.assertEqual((dest / "retained").read_text(), "previous copy")
+
+
+if __name__ == "__main__":
+    unittest.main()
