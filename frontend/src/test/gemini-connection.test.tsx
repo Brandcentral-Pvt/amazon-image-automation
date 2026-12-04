@@ -2,6 +2,7 @@ import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { MemoryRouter } from "react-router-dom";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactElement } from "react";
 import { SessionProvider } from "../context";
 import { storeConnection } from "../lib/api";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
@@ -18,7 +19,7 @@ const reply = (data: unknown, status = 200) =>
     { status, headers: { "Content-Type": "application/json" } },
   );
 
-function mount(node: React.ReactElement) {
+function mount(node: ReactElement) {
   storeConnection({ url: "http://127.0.0.1:8000", token: "test-dashboard-token" });
   const client = new QueryClient({
     defaultOptions: { queries: { retry: false, gcTime: 0 } },
@@ -40,7 +41,7 @@ const disconnected: GeminiConnection = {
   profileSaved: false,
   profilePath: "C:/persistent-gemini",
   checkedAt: null,
-  loginVerified: false,
+  editorReady: false,
 };
 
 it("offers Connect Gemini and opens normal Chrome for manual sign-in", async () => {
@@ -73,7 +74,7 @@ it("reuses a saved Chrome profile then verifies Gemini before showing Ready", as
         state = { ...state, browserConnected: true, state: "browser_ready" };
       } else if (path.endsWith("/api/gemini/verify")) {
         state = { ...state, browserConnected: true, state: "ready",
-                  loginVerified: true, checkedAt: "2026-12-04T11:00:00Z" };
+                  editorReady: true, checkedAt: "2026-12-04T11:00:00Z" };
       }
     }
     return Promise.resolve(reply(state));

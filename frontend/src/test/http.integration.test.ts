@@ -147,3 +147,16 @@ it("queues ASIN collection and reports disabled cleanup without pretending it ra
     api.post("/api/watermark/clean", { asins: ["B012345678"] }),
   ).rejects.toMatchObject({ status: 409 });
 });
+
+it("reports Gemini connection truthfully over real HTTP and rejects browser launch in isolated mode", async () => {
+  const connection = await api.get<import("../types").GeminiConnection>("/api/gemini/connection");
+  expect(connection.browserMode).toBe("isolated");
+  expect(connection.state).toBe("unsupported");
+  expect(connection.editorReady).toBe(false);
+  expect(connection.checkedAt).toBeNull();
+  const unauthenticated = await fetch(url + "/api/gemini/connection");
+  expect(unauthenticated.status).toBe(401);
+  for (const action of ["connect", "start", "verify"]) {
+    await expect(api.post("/api/gemini/" + action, {})).rejects.toMatchObject({ status: 409 });
+  }
+});

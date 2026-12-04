@@ -156,5 +156,5 @@ export interface GeminiConnection {
   profileSaved: boolean;
   profilePath: string;
   checkedAt: string | null;
-  loginVerified: boolean;
+  editorReady: boolean;
 }

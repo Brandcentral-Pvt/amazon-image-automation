@@ -387,7 +387,7 @@ class APIContracts(unittest.TestCase):
             self.assertEqual(initial["state"], "disconnected")
             self.assertFalse(initial["browserConnected"])
             self.assertFalse(initial["profileSaved"])
-            self.assertFalse(initial["loginVerified"])
+            self.assertFalse(initial["editorReady"])
             self.assertNotIn("cookies", initial)
             with patch("src.api_server.open_automation_chrome") as start:
                 response = self.client.post("/api/gemini/start", json={}, headers=self.headers)
@@ -412,7 +412,7 @@ class APIContracts(unittest.TestCase):
                 verified = self.client.post("/api/gemini/verify", json={}, headers=self.headers)
                 self.assertEqual(verified.status_code, 200, verified.text)
                 self.assertEqual(verified.json()["data"]["state"], "ready")
-                self.assertTrue(verified.json()["data"]["loginVerified"])
+                self.assertTrue(verified.json()["data"]["editorReady"])
                 self.assertTrue(verified.json()["data"]["checkedAt"])
                 verify.assert_called_once()
             with patch("src.api_server._probe_cdp", return_value=True):
@@ -421,7 +421,7 @@ class APIContracts(unittest.TestCase):
 
         with patch("src.api_server.cdp_reachable", return_value=False):
             stale = self.client.get("/api/gemini/connection", headers=self.headers).json()["data"]
-            self.assertFalse(stale["loginVerified"])
+            self.assertFalse(stale["editorReady"])
             self.assertEqual(stale["state"], "disconnected")
 
     def test_browser_actions_reject_active_jobs_and_do_not_launch(self):

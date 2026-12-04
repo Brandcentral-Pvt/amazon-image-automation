@@ -719,7 +719,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             "profileSaved": profile.is_dir(),
             "profilePath": str(profile),
             "checkedAt": gemini_check.get("checkedAt") if recent else None,
-            "loginVerified": state == "ready",
+            "editorReady": state == "ready",
         }
 
     @application.get("/api/gemini/connection", dependencies=protected)

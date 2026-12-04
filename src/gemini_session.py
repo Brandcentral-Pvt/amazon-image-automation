@@ -169,7 +169,7 @@ def classify_gemini_page(page, prompt_selector: str) -> dict[str, str]:
                 "detail": "Google blocked the sign-in screen in this browser. Use normal Chrome to sign in."}
     try:
         sign_in = page.locator(
-            'a[href*="accounts.google.com"], button:has-text("Sign in"), a:has-text("Sign in")'
+            'a[href*="ServiceLogin"], button:has-text("Sign in"), a:has-text("Sign in")'
         ).first.is_visible(timeout=500)
     except Exception:
         sign_in = False
