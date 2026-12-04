@@ -187,6 +187,19 @@ class DriverTests(unittest.TestCase):
         self.assertEqual(driver._pick_image_model.call_count, 2)
         driver._record_image_mode_diagnostics.assert_called_once()
 
+    def test_images_health_only_requires_visible_editor_before_prompt(self):
+        driver = self.driver
+        driver.page = Mock()
+        driver.page.url = "https://gemini.google.com/images"
+        editor = Mock()
+        driver._find_prompt_box = Mock(return_value=editor)
+        report = driver.health_check()
+        self.assertEqual(report, {"healthy": True, "missing": [], "checked": ["prompt_box"]})
+        driver._find_prompt_box.return_value = None
+        report = driver.health_check()
+        self.assertFalse(report["healthy"])
+        self.assertEqual(report["missing"], ["prompt_box"])
+
     def test_mode_setting_must_succeed_before_submission(self):
         driver = self.prepared_generation()
         self.cfg.data["gemini"]["ensure_image_model"] = True

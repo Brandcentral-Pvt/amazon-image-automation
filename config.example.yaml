@@ -48,6 +48,7 @@ gemini:
   model_hint: ""
   max_reference_images: 6
   attach_references_every_slot: true
+  # These switches apply only outside the dedicated /images page.
   ensure_image_model: true
   ensure_image_model_every_slot: true
   aspect_ratio: "3:4"
@@ -72,8 +73,13 @@ gemini:
     new_chat_button: 'button[aria-label*="New chat" i], button:has-text("New chat")'
     download_button: 'button[aria-label*="Download" i], [data-test-id*="download" i]'
     prompt_box: 'div[contenteditable="true"][role="textbox"], rich-textarea div[contenteditable="true"]'
+    # The /images page already generates images. Do not select Create images.
+    # This XPath locates the rich-textarea wrapper; the driver fills its editable child.
+    images_prompt_box: '//*[@id="xap-skip-link-target"]/div/discovery-images-page/div/div[1]/chat-window/div[2]/input-container/div/input-area-v2/div/fieldset/div/div[3]/div/div/div/rich-textarea'
+    # Last span is inside the send button. The driver clicks its button parent.
+    images_send_button: '//*[@id="xap-skip-link-target"]/div/discovery-images-page/div/div[1]/chat-window/div[2]/input-container/div/input-area-v2/div/fieldset/div/div[4]/div/div[2]/gem-icon-button/button/span[2]'
     file_input: 'input[type="file"]'
-    # Tools is the image-generation menu, not the text model picker.
+    # Only non-Images Gemini pages need the Tools menu.
     tools_button: 'button[aria-label*="Tools" i], button:has-text("Tools")'
     send_button: 'button[aria-label*="Send" i], button.send-button'
     stop_button: 'button[aria-label*="Stop" i], button[aria-label*="stop response" i]'

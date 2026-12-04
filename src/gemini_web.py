@@ -501,6 +501,13 @@ class GeminiWeb:
         Call before begin_batch to fail fast on UI drift instead of mid-batch.
         file_input only needs to exist in the DOM (it may be hidden).
         """
+        if self._in_images_workflow():
+            # On /images, submit is disabled until a prompt is entered and the
+            # upload input may not exist until the + menu is opened.
+            editor = self._find_prompt_box()
+            healthy = bool(editor is not None)
+            return {"healthy": healthy, "missing": [] if healthy else ["prompt_box"],
+                    "checked": ["prompt_box"]}
         checks = [
             ("prompt_box", True),      # (key, must_be_visible)
             ("send_button", True),
@@ -1154,11 +1161,10 @@ class GeminiWeb:
     # each step dumps a tagged report while the relevant menu/panel is open,
     # so every action's selector can be read off real DOM data.
     CAPTURE_STEPS = [
-        ("step_1_home", "home/composer: new-chat, consent, attach (+), prompt box, model picker button"),
-        ("step_2_attach", "attach menu open: 'Upload files' item + file input"),
-        ("step_3_model_picker", "model picker open: 'Create image' option"),
-        ("step_4_aspect", "aspect-ratio menu open: the ratio options (3:4 ...)"),
-        ("step_5_image", "one generated image on screen, hovered: image element, download button, lightbox close"),
+        ("step_1_home", "Images composer and reference attachment button"),
+        ("step_2_attach", "Reference attachment menu and file input"),
+        ("step_3_prompt", "Prompt editor and send button on dedicated /images"),
+        ("step_4_image", "Newest generated image and Download control"),
     ]
 
     def capture_steps(self, interactive: bool = False) -> list[dict[str, Any]]:
@@ -1190,28 +1196,22 @@ class GeminiWeb:
         reports.append(self.dump_diagnostics("step_2_attach"))
         _esc()
 
-        _pause("STEP 3: open the model picker so 'Create image' is visible")
-        openers = self.cfg.get("gemini.selectors.model_picker") or [
-            'button[aria-label*="model" i]', '[data-test-id*="model-selector" i]',
-            'button:has-text("Flash")', 'button:has-text("Pro")',
-        ]
-        self._click_first(openers)
-        self.page.wait_for_timeout(1200)
-        reports.append(self.dump_diagnostics("step_3_model_picker"))
-        _esc()
-
-        _pause("STEP 4: click the 'Aspect ratio' row so the ratio options are visible")
-        try:
-            self.page.locator('div.row-container:has-text("Aspect ratio")').first.click(timeout=3000)
-            self.page.wait_for_timeout(1000)
-        except Exception:  # noqa: BLE001
-            log.debug("aspect row click failed in capture")
-        reports.append(self.dump_diagnostics("step_4_aspect"))
-        _esc()
-
-        _pause("STEP 5: generate ONE image (send any prompt in the browser), wait for it, "
-               "hover the image so the Download button shows")
-        reports.append(self.dump_diagnostics("step_5_image"))
+        if self._in_images_workflow():
+            _pause("STEP 3: locate the rich-textarea editor and send button; no Tools menu")
+            reports.append(self.dump_diagnostics("step_3_prompt"))
+            _pause("STEP 4: generate ONE image on /images, then hover it to show Download")
+            reports.append(self.dump_diagnostics("step_4_image"))
+        else:
+            _pause("STEP 3: open the model picker on a non-Images Gemini page")
+            openers = self.cfg.get("gemini.selectors.model_picker") or [
+                'button[aria-label*="model" i]', '[data-test-id*="model-selector" i]',
+            ]
+            self._click_first(openers)
+            self.page.wait_for_timeout(1200)
+            reports.append(self.dump_diagnostics("step_3_model_picker"))
+            _esc()
+            _pause("STEP 4: generate an image, then hover it to show Download")
+            reports.append(self.dump_diagnostics("step_4_image"))
         return reports
 
     # ------------------------------------------------------------- one slot (simple 6-step)

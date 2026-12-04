@@ -143,3 +143,11 @@ def test_required_product_references_cannot_be_discarded(pipeline_config):
         pass
     else:
         raise AssertionError("A configuration that makes every scrape fail was accepted")
+
+
+def test_example_has_operator_confirmed_dedicated_images_selectors():
+    from src.gemini_web import DEFAULT_IMAGES_PROMPT_XPATH, DEFAULT_IMAGES_SEND_XPATH
+    cfg = load_config(ROOT / "config.example.yaml")
+    assert cfg.get("gemini.url") == "https://gemini.google.com/images"
+    assert cfg.get("gemini.selectors.images_prompt_box") == DEFAULT_IMAGES_PROMPT_XPATH
+    assert cfg.get("gemini.selectors.images_send_button") == DEFAULT_IMAGES_SEND_XPATH
