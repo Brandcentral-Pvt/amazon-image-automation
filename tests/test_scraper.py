@@ -32,3 +32,16 @@ if __name__ == "__main__":
     test_invalid_asin_rejected()
     print("[ok] invalid ASINs rejected with ValueError")
     print("ALL SCRAPER TESTS PASSED")
+
+
+def test_amazon_gallery_hires_candidates_cover_legacy_and_current_hosts():
+    from src.scraper import hires_candidates
+    for host in ("m.media-amazon.com", "images-na.ssl-images-amazon.com"):
+        thumbnail = f"https://{host}/images/I/71AbCd+Z123._AC_UY218_.jpg"
+        candidates = hires_candidates(thumbnail)
+        assert candidates[0] == f"https://{host}/images/I/71AbCd+Z123.jpg"
+        assert thumbnail in candidates
+        assert len(set(candidates)) == len(candidates)
+        assert any("SL2000" in candidate for candidate in candidates)
+    assert hires_candidates("https://example.org/image.jpg") == ["https://example.org/image.jpg"]
+

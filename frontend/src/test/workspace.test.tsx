@@ -252,6 +252,27 @@ it("loads current settings and persists changed values rather than acknowledging
   expect(screen.getByRole("button", { name: "Save settings" })).toBeDisabled();
 });
 
+it("blocks enabling watermark cleanup without an engine path before calling the API", async () => {
+  const requests: string[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((path: string, init: RequestInit) => {
+      if (init.method === "POST") requests.push(path);
+      return Promise.resolve(reply(settings));
+    }),
+  );
+  const user = userEvent.setup();
+  mount(<SettingsPage />);
+  await screen.findByLabelText("Generation timeout (seconds)");
+  await user.click(screen.getByRole("tab", { name: "Watermark engine" }));
+  await user.click(screen.getByRole("checkbox", { name: "Run the local watermark engine" }));
+  await user.click(screen.getByRole("button", { name: "Save settings" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "enter the engine directory first",
+  );
+  expect(requests).toHaveLength(0);
+});
+
 it("records a selected image review separately from technical completion", async () => {
   let mutation: { url: string; body: unknown } | undefined;
   vi.stubGlobal(

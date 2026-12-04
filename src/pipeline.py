@@ -186,7 +186,8 @@ class Pipeline:
                     manifest["product"] = product.to_dict()
                     manifest["stages"]["scrape"] = {"status": "ok", "at": utc_now()}
                     manifest["stages"]["base_images"] = {
-                        "status": "ok", "count": len(references),
+                        "status": "ok" if len(references) >= len(product.image_urls) else "partial",
+                        "count": len(references), "gallery_items": len(product.image_urls),
                         "files": [p.relative_to(self.asin_dir(asin)).as_posix() for p in references]}
                     # Until prompts and all reference digests are revalidated, a new scrape
                     # must not leave previous assets marked current or approved.

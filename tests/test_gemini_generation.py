@@ -158,6 +158,35 @@ class DriverTests(unittest.TestCase):
         driver.send_prompt.assert_called_once()
         self.assertIsNone(driver._pending_dest)
 
+    def test_tools_menu_activates_image_generation_when_model_picker_does_not(self):
+        driver = self.driver
+        driver.page = Mock()
+        driver._image_mode_active = Mock(return_value=False)
+        driver._click_first = Mock(side_effect=[None, 'button[aria-label*="Tools" i]'])
+        driver._click_create_image_label = Mock(return_value=True)
+        driver._set_aspect_ratio_ui_xpath = Mock(return_value=True)
+        self.assertTrue(driver._pick_image_model())
+        self.assertEqual(driver._click_first.call_count, 2)
+        self.assertIn('Tools', str(driver._click_first.call_args_list[1]))
+        driver._click_create_image_label.assert_called_once()
+        driver._set_aspect_ratio_ui_xpath.assert_called_once()
+
+    def test_active_image_chip_is_not_toggled_off_for_every_slot(self):
+        driver = self.driver
+        driver._image_mode_active = Mock(return_value=True)
+        driver._click_first = Mock()
+        self.assertTrue(driver._pick_image_model())
+        driver._click_first.assert_not_called()
+
+    def test_failed_image_mode_generates_safe_diagnostics_without_sending_prompt(self):
+        driver = self.driver
+        driver.page = Mock()
+        driver._pick_image_model = Mock(return_value=False)
+        driver._record_image_mode_diagnostics = Mock()
+        self.assertFalse(driver.ensure_image_model())
+        self.assertEqual(driver._pick_image_model.call_count, 2)
+        driver._record_image_mode_diagnostics.assert_called_once()
+
     def test_mode_setting_must_succeed_before_submission(self):
         driver = self.prepared_generation()
         self.cfg.data["gemini"]["ensure_image_model"] = True

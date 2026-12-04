@@ -234,6 +234,11 @@ export function SettingsPage() {
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!draft) return;
+    if (draft.watermark.enabled && !draft.watermark.engineDir.trim()) {
+      setTab("watermark");
+      setError(new Error("To enable watermark cleanup, enter the engine directory first. Otherwise turn watermark cleanup off."));
+      return;
+    }
     setBusy(true);
     setError(null);
     setMessage("");

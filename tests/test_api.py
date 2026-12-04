@@ -151,6 +151,24 @@ class APIContracts(unittest.TestCase):
         self.assertEqual(raw["private_integration"]["token"], "${PRIVATE_TEST_SECRET}")
         self.assertEqual(self.client.get("/api/settings", headers=self.headers).json()["data"]["gemini"]["slotRetries"], 3)
 
+    def test_invalid_watermark_settings_produce_validation_error_not_server_crash(self):
+        before = self.config_path.read_bytes()
+        response = self.client.post(
+            "/api/settings",
+            json={"settings": {"watermark": {"enabled": True, "engineDir": ""}}},
+            headers=self.headers,
+        )
+        self.assertEqual(response.status_code, 422, response.text)
+        self.assertIn("watermark.engine_dir", response.json()["error"])
+        self.assertEqual(self.config_path.read_bytes(), before)
+
+    def test_plain_health_route_is_minimal_liveness_without_secrets(self):
+        response = self.client.get("/health")
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json(), {"status": "ok"})
+        self.assertNotIn("token", response.text.lower())
+        self.assertEqual(self.client.get("/api/health").status_code, 401)
+
     def test_settings_cannot_change_while_queued_work_exists(self):
         self.client.post("/api/generate", json={"asins": [ASIN]}, headers=self.headers)
         response = self.client.post("/api/settings", json={"settings": {"output": {"root": "elsewhere"}}}, headers=self.headers)

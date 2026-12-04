@@ -33,7 +33,7 @@ from pydantic import Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api_settings import SettingsUpdate, StrictModel, persist_settings, public_settings, validate_cdp_url
-from .config import Config, load_config
+from .config import Config, ConfigError, load_config
 from .browser import _gemini_cdp_endpoint
 from .gemini_session import (cdp_reachable, dedicated_profile_dir, open_automation_chrome,
                              open_normal_login, verify_gemini_ui)
@@ -475,8 +475,13 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                            for error in exc.errors())
         return api_error(f"Invalid request: {fields}", 422)
 
-    @application.exception_handler(ValueError)
+    @application.exception_handler((ValueError))
     async def value_error(_request, exc):
+        return api_error(_safe_detail(exc), 422)
+
+    @application.exception_handler(ConfigError)
+    async def config_error(_request, exc):
+        # Invalid operator configuration is a client validation error, not a 500.
         return api_error(_safe_detail(exc), 422)
 
     @application.exception_handler(Exception)
@@ -768,6 +773,11 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                     "checkedMonotonic": time.monotonic(),
                 })
         return api_ok(gemini_connection(), "Gemini browser check completed.")
+
+    @application.get("/health", include_in_schema=False)
+    def liveness():
+        """Minimal unauthenticated liveness for local health monitors."""
+        return {"status": "ok"}
 
     @application.get("/api/health", dependencies=protected)
     def get_health(request: Request):
