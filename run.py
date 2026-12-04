@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CLI entry point.
 
-  python run.py login                       # sign in using the configured Gemini browser
+  python run.py login                       # sign in normally using installed Chrome
   python run.py scrape  --asins asins.txt   # crawl + download base images
   python run.py generate --asins asins.txt  # build prompts + generate the 8 images
   python run.py clean   --asins asins.txt   # watermark-clean already-generated images
@@ -61,30 +61,34 @@ def _asins(args) -> list[str]:
 
 
 def cmd_login(args) -> int:
-    cfg = _config(args)
-    from playwright.sync_api import sync_playwright
-    from src.browser import launch_gemini_context
-    from src.gemini_web import DEFAULT_GEMINI_URL
-    from src.utils import operation_lock
+    from src.gemini_session import open_normal_login
 
-    log.info("Connecting to Gemini. Complete Google sign-in in the browser, then return here.")
-    with operation_lock(cfg), sync_playwright() as pw:
-        ctx, attached = launch_gemini_context(pw, cfg, headless=False)
-        try:
-            page = ctx.new_page()
-            page.goto(cfg.get("gemini.url", DEFAULT_GEMINI_URL), wait_until="domcontentloaded")
-            try:
-                input("Press Enter once the Gemini prompt box is available... ")
-            except EOFError as exc:
-                raise ValueError("Login requires an interactive terminal") from exc
-            selector = cfg.get("gemini.selectors.prompt_box", 'div[contenteditable="true"][role="textbox"]')
-            if not page.locator(selector).first.is_visible(timeout=10000):
-                raise RuntimeError("Gemini prompt box is unavailable; sign-in was not verified")
-            log.info("Gemini prompt box is available. Image generation has not been tested.")
-        finally:
-            if not attached:
-                ctx.close()
-            # The attached Chrome and its new sign-in tab remain available to the user.
+    profile = open_normal_login(_config(args))
+    print(f"Installed Google Chrome opened with persistent profile: {profile}")
+    print("Sign in to Google and open Gemini in that normal browser window.")
+    print("Close ALL windows using this dedicated profile after sign-in.")
+    print("Then run: python run.py browser-start")
+    print("The profile is reused across runs. Google may still require reauthentication.")
+    return 0
+
+
+def cmd_browser_start(args) -> int:
+    from src.gemini_session import open_automation_chrome
+
+    profile, launched = open_automation_chrome(_config(args))
+    print(f"{'Started' if launched else 'Reusing'} Chrome for Gemini with profile: {profile}")
+    print("Run: python run.py browser-status")
+    print("Chrome stays open after generation finishes.")
+    return 0
+
+
+def cmd_browser_status(args) -> int:
+    from src.gemini_session import browser_status
+
+    result = browser_status(_config(args))
+    print(json.dumps(result, indent=2))
+    if not result["cdp_reachable"]:
+        print("Close the normal sign-in Chrome, then run: python run.py browser-start")
     return 0
 
 
@@ -227,7 +231,9 @@ def build_parser() -> argparse.ArgumentParser:
                    notes="", asins=None, asin=None)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    _common(sub.add_parser("login", help="sign in to Google using the configured Gemini browser"))
+    _common(sub.add_parser("login", help="open normal installed Chrome for a persistent Google sign-in"))
+    _common(sub.add_parser("browser-start", help="start attachable Chrome with that same dedicated profile"))
+    _common(sub.add_parser("browser-status", help="check local Chrome debugger availability without accessing cookies"))
 
     for name, helptext in (("scrape", "crawl products + download base images"),
                            ("generate", "build prompts + generate 8 images"),
@@ -259,6 +265,10 @@ def main(argv: list[str] | None = None) -> int:
     try:
         if args.cmd == "login":
             return cmd_login(args)
+        if args.cmd == "browser-start":
+            return cmd_browser_start(args)
+        if args.cmd == "browser-status":
+            return cmd_browser_status(args)
         if args.cmd == "scrape":
             return cmd_scrape(args)
         if args.cmd == "generate":

@@ -46,42 +46,72 @@ On Windows, use `Copy-Item config.example.yaml config.yaml`. On macOS or Linux, 
 
 `requirements.txt` includes the API dependencies. Development tools are in `requirements-dev.txt`. An optional `.env` can supply `API_TOKEN` or Google Sheets credential environment variables. Generation uses your Google browser session.
 
-## Prepare the Gemini browser
+## Secure Google Chrome sign-in and persistent Gemini profile
 
-### Default: attach to an existing local Chrome session
+Google may block sign-in from a browser controlled by automation. The login
+command now starts **normal installed Google Chrome** without Playwright,
+Chromium, remote debugging, profile copying, or automation flags.
+See Google's explanation: https://support.google.com/accounts/answer/7675428
 
-The default is:
+Keep one dedicated data directory for Gemini in your local `config.yaml`:
 
 ```yaml
 gemini:
   browser_mode: existing
   cdp_url: http://127.0.0.1:9222
+  user_data_dir: .browser-profile-gemini
+  chrome_channel: chrome
+  chrome_executable_path: ""   # optional installed Chrome path
 ```
 
-Chrome must already expose that loopback debugging endpoint. Running an ordinary Chrome window without remote debugging is insufficient. The application attaches to the configured endpoint and reports an error if it is unavailable. It never silently launches a replacement browser in this mode, and it leaves the attached Chrome running when a command finishes.
+Do not change this directory after signing in. If you might move the
+repository, set `gemini.user_data_dir` to a stable absolute path.
 
-Start a dedicated Chrome debugging profile yourself, for example in Windows PowerShell:
+### First sign-in and future recovery
 
-```powershell
-& "$env:ProgramFiles\Google\Chrome\Application\chrome.exe" `
-  --remote-debugging-address=127.0.0.1 `
-  --remote-debugging-port=9222 `
-  --user-data-dir="$env:LOCALAPPDATA\AmazonImageAutomationChrome"
-```
+1. Run `python run.py login`. This opens real Google Chrome using the
+   dedicated persistent profile **without a debugging connection**.
+   Sign in to your own Google account normally and open Gemini.
+2. Close **all Chrome windows using that dedicated profile** after sign-in.
+   Do not delete its directory or clear its site cookies.
+3. Run `python run.py browser-start`. It launches installed Chrome with a
+   local debugging connection using that **same profile**. If the local
+   debugging endpoint is already active, it does not open another browser.
+4. Run `python run.py browser-status` to check profile location and whether
+   the local debugging endpoint is responding. Then start generation.
 
-Use the path to your installed Chrome if it differs. Sign in to Google in that window and open `https://gemini.google.com/images`. The dedicated user data directory is deliberate: Chrome's default-profile debugging restrictions mean an ordinary signed-in profile cannot be assumed to expose CDP. Keep the debugging endpoint on loopback; it grants control of that browser session.
+The generator attaches to the Chrome browser and does not close it on exit.
+Neither login nor browser-start copies or exports cookies, accesses passwords,
+or replaces the profile. A missing login or blocked sign-in produces an
+actionable error, rather than silently launching a new disposable profile.
 
-```sh
-python run.py login
-```
+If Google logs you out, close the automation Chrome window, run
+`python run.py login`, sign in normally, close that profile, then run
+`python run.py browser-start` again. Google can expire or revoke an account
+session. No application can guarantee permanent Google authentication or
+make an unsupported automated login trusted.
 
-`login` opens a Gemini tab in the configured browser, waits for you to complete sign-in, and verifies that the prompt box is visible. It requires an interactive terminal and does not generate an image. CDP reachability or a visible prompt box does not prove that your account has image generation access or remaining quota.
+Chrome 136+ requires a **nondefault user-data directory** for remote
+debugging. The normal Chrome User Data folder, including its `Profile 2`
+subfolder, is not a supported debugging profile. See
+https://developer.chrome.com/blog/remote-debugging-port/
 
-### Explicit alternative: an isolated automation profile
+**Security:** The debugging endpoint allows local processes to control the
+attached Chrome session. Keep it bound to 127.0.0.1, do not expose the port
+to a network, and use the dedicated profile only for Gemini. Chrome login
+and browser-start do not confirm image-generation entitlement or quota.
+An already-active debugging endpoint cannot itself prove which Chrome
+profile owns it; use a single dedicated profile and avoid other debuggers
+on the same port.
 
-Set `gemini.browser_mode: isolated` to permit the application to launch its own browser. With the default `use_own_chrome_profile: false`, this uses `gemini.user_data_dir` and the Gemini Chrome channel or executable setting. It is separate from the Amazon scraper profile. Run `login` in this mode to sign in once.
+### Advanced isolated browser mode
 
-Copying an existing Chrome profile is optional and requires `use_own_chrome_profile: true`, a valid source `chrome_user_data_dir`, and a matching profile folder or display name. Close the source Chrome before a copy or refresh. Locked essential files cause an explicit failure. Cookie encryption and Google account policies can require a new sign-in even after a successful copy. Do not point the destination at the source Chrome User Data directory.
+`gemini.browser_mode: isolated` remains supported for advanced automation
+with a separate persisted profile, but **do not sign in to Google inside
+the automated Playwright browser**. Use the normal Chrome login flow and
+existing-connection mode above. The legacy settings for copying or
+refreshing your everyday Chrome profile are rejected, since copies can
+lose encrypted cookies and break login persistence.
 
 ## CLI workflow
 

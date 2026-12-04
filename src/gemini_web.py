@@ -464,16 +464,32 @@ class GeminiWeb:
                 pass
 
     def _assert_logged_in(self) -> None:
+        """Recognize sign-in requirements instead of retrying with a fresh browser."""
         box = self._sel("prompt_box")
         try:
-            if not self.page.locator(box).first.is_visible(timeout=10000):
-                raise GeminiError("prompt box not visible")
-        except GeminiError:
-            raise
-        except Exception as exc:  # noqa: BLE001
+            visible = bool(self.page.locator(box).first.is_visible(timeout=10000))
+        except Exception:  # noqa: BLE001
+            visible = False
+        if visible:
+            return
+        try:
+            url = str(self.page.url or "")
+            insecure = "browser or app may not be secure" in self.page.locator("body").inner_text(timeout=1000).lower()
+        except Exception:  # noqa: BLE001
+            url, insecure = "", False
+        if "accounts.google.com" in url or insecure:
             raise GeminiError(
-                "Gemini is not logged in / page did not load. Run: python run.py login --headed"
-            ) from exc
+                "Google requires a secure interactive sign-in and may block automated browsers. "
+                "Close automation Chrome, use 'python run.py login' in normal installed "
+                "Google Chrome, close that profile, then run 'python run.py browser-start'. "
+                "The saved profile was not deleted."
+            )
+        raise GeminiError(
+            "The Gemini prompt box is unavailable. Google may have expired the session "
+            "or changed Gemini's UI. Check Chrome, sign in using 'python run.py login' "
+            "when required, then use 'python run.py browser-start'. "
+            "If already signed in, run 'python run.py probe --interactive'."
+        )
 
     # ------------------------------------------------------------- health check
     def health_check(self) -> dict[str, object]:

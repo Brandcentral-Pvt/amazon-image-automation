@@ -309,70 +309,12 @@ def launch_context(pw, cfg: Config, headless: bool = True):
 # gemini: own Chrome profile
 # ---------------------------------------------------------------------
 
-def ensure_gemini_profile(cfg: Config) -> tuple[Path, str] | None:
-    """Prepare an isolated copy of the user's OWN signed-in Chrome profile for Gemini.
-
-    Returns (profile_dir, profile_folder), or None when gemini.use_own_chrome_profile
-    is disabled. Scraping keeps using browser.user_data_dir - this touches nothing there.
-    """
-    if not cfg.get("gemini.use_own_chrome_profile", False):
-        return None
-
-    dest = cfg.resolve(cfg.get("gemini.user_data_dir", ".browser-profile-gemini"))
-    recopy = bool(cfg.get("gemini.recopy_chrome_profile", False))
-
-    override = cfg.get("gemini.chrome_user_data_dir") or cfg.get("browser.chrome_user_data_dir")
-    user_data = Path(override).expanduser() if override else chrome_user_data_dir()
-    if not user_data or not Path(user_data).exists():
-        raise RuntimeError(
-            "Could not find a Chrome 'User Data' folder. Set gemini.chrome_user_data_dir "
-            "in config.yaml, or set gemini.use_own_chrome_profile to false."
-        )
-    user_data = Path(user_data)
-    if dest.resolve() == user_data.resolve():
-        raise ValueError("The Gemini automation profile must be separate from Chrome User Data")
-
-    want = str(cfg.get("gemini.chrome_profile_name", "") or "Default")
-    folder = find_profile_by_name(user_data, want)
-    if folder is None:
-        available = ", ".join(
-            f"{p} ({profile_display_name(user_data, p)!r})" for p in list_profiles(user_data)
-        )
-        raise RuntimeError(
-            f"Chrome profile '{want}' not found in {user_data}. Available: {available}. "
-            "Set gemini.chrome_profile_name to the name shown in Chrome's profile picker."
-        )
-
-    src = user_data / folder
-    marker = dest / ".profile-copy.json"
-    copy_record = {}
-    if marker.exists():
-        try:
-            copy_record = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-    # A copied profile can belong to a different account after config changes.
-    profile_matches = (
-        copy_record.get("profile") == folder
-        and Path(copy_record.get("source", "")).resolve() == src.resolve()
+def ensure_gemini_profile(cfg: Config):
+    """Retired: copying a personal Chrome profile can invalidate Google sessions."""
+    raise RuntimeError(
+        "Copying Google Chrome profiles for Gemini is disabled. "
+        "Sign in using 'python run.py login', then run 'python run.py browser-start'."
     )
-    cookies_missing = _cookie_files_missing(src, dest / folder)
-    if dest.exists() and not recopy and not cookies_missing and profile_matches:
-        log.debug("using verified copied Chrome profile for Gemini: %s", dest)
-        return dest, folder
-    if not profile_matches:
-        log.info("Gemini profile copy is missing or targets a different account; refreshing")
-    if cookies_missing:
-        recopy = True   # self-heal: a previous copy missed the session cookies
-
-    log.info("copying own Chrome profile '%s' (%s) for Gemini from %s", want, folder, user_data)
-    copy_profile(user_data, folder, dest)
-    if _cookie_files_missing(src, dest / folder):
-        log.warning(
-            "cookie files could not be copied (Chrome is probably running). Close ALL Chrome "
-            "windows and run again, or log in once with: python run.py login"
-        )
-    return dest, folder
 
 
 # ---------------------------------------------------------------------
@@ -416,8 +358,9 @@ def launch_gemini_context(pw, cfg: Config, headless: bool = True):
             raise RuntimeError(
                 f"Unable to attach to existing Chrome at {endpoint}. "
                 "No new Chrome was launched. Open Chrome with an authorized "
-                "debugging connection enabled, or choose gemini.browser_mode: isolated "
-                "to explicitly use a separate automation profile."
+                "debugging connection enabled. Use 'python run.py login' in normal "
+                "Chrome, close that profile's windows, then run "
+                "'python run.py browser-start'. No profile was deleted."
             ) from exc
         if not browser.contexts:
             raise RuntimeError("Existing Chrome has no usable browser context.")
@@ -426,13 +369,11 @@ def launch_gemini_context(pw, cfg: Config, headless: bool = True):
     if mode != "isolated":
         raise ValueError(f"Unknown gemini.browser_mode: {mode!r}; use existing or isolated")
 
-    prepared = ensure_gemini_profile(cfg)
-    if prepared is None:
-        dest = cfg.resolve(cfg.get("gemini.user_data_dir", ".browser-profile-gemini"))
-        ensure_dir(dest)
-        folder = "Default"
-    else:
-        dest, folder = prepared
+    # One dedicated persistent profile, no copying from regular Chrome.
+    from .gemini_session import dedicated_profile_dir
+    dest = dedicated_profile_dir(cfg)
+    ensure_dir(dest)
+    folder = "Default"
     channel = cfg.get("gemini.chrome_channel") or "chrome"
     args = [
         f"--profile-directory={folder}",

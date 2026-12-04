@@ -39,14 +39,12 @@ gemini:
   url: https://gemini.google.com/images
   browser_mode: existing
   cdp_url: http://127.0.0.1:9222
-  # The following profile options apply only to explicit isolated mode.
-  use_own_chrome_profile: false
-  chrome_profile_name: Profile 2
+  # Same dedicated profile for normal Chrome login and later CDP automation.
+  # Never clear, copy, or refresh this directory. Use an absolute path if
+  # you expect to move the repository.
   chrome_channel: chrome
-  chrome_executable_path: ""
-  chrome_user_data_dir: ""
+  chrome_executable_path: ""  # installed Chrome path, optional if discoverable
   user_data_dir: .browser-profile-gemini
-  recopy_chrome_profile: false
   model_hint: ""
   max_reference_images: 6
   attach_references_every_slot: true

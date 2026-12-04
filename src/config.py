@@ -100,6 +100,8 @@ class Config:
             raise ConfigError("gemini.url must be an HTTPS URL on gemini.google.com")
         if self.get("gemini.browser_mode", "existing") not in ("existing", "isolated"):
             raise ConfigError("gemini.browser_mode must be existing or isolated")
+        if self.get("gemini.use_own_chrome_profile", False) or self.get("gemini.recopy_chrome_profile", False):
+            raise ConfigError("Copying or refreshing Chrome profiles is disabled for Gemini. Use normal Chrome login and browser-start with one dedicated profile.")
         if self.get("studio.model_policy", "fresh") not in ("fresh", "preserve_reference"):
             raise ConfigError("studio.model_policy must be fresh or preserve_reference")
         if self.get("studio.background_policy", "consistent") not in ("consistent", "preserve_reference"):
