@@ -14,63 +14,58 @@ from __future__ import annotations
 
 import base64
 import datetime as dt
+import hashlib
+import io
+import os
+import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
+from PIL import Image, ImageOps, UnidentifiedImageError
+
 from .config import Config
-from .utils import (PROJECT_ROOT, aspect_targets, ensure_dir, human_delay, log,
-                    normalize_image_ext, sha256_file, verify_generated_image, write_json)
+from .utils import (PROJECT_ROOT, aspect_targets, ensure_dir, human_delay,
+                    image_fingerprint, log, verify_generated_image, write_json)
 
-JS_COUNT_IMAGES = """
-() => {
-  const imgs = Array.from(document.querySelectorAll('model-response img, message-content img, .model-response-text img'));
-  return imgs.filter(i => (i.naturalWidth || 0) >= 200 && (i.naturalHeight || 0) >= 200).length;
-}
+# Select one level of response containers so nested Gemini elements are not double counted.
+JS_RESPONSE_BLOCKS = """
+const primary = Array.from(document.querySelectorAll('model-response'));
+const blocks = primary.length ? primary : Array.from(document.querySelectorAll('message-content, .model-response-text'))
+  .filter(el => !el.parentElement?.closest('message-content, .model-response-text'));
 """
-
-JS_COUNT_BLOCKS = """
-() => document.querySelectorAll('model-response, message-content').length
-"""
-
-# images inside the LAST reply only - in a batch chat older panels must be
-# ignored, so slot N always captures slot N's image for its related place
-JS_COUNT_LAST = """
-() => {
-  const blocks = Array.from(document.querySelectorAll('model-response, message-content, .model-response-text'));
-  if (!blocks.length) return 0;
-  const imgs = Array.from(blocks[blocks.length - 1].querySelectorAll('img'));
-  return imgs.filter(i => (i.naturalWidth || 0) >= 200 && (i.naturalHeight || 0) >= 200).length;
+JS_COUNT_IMAGES = "() => {" + JS_RESPONSE_BLOCKS + """
+return blocks.reduce((count, block) => count + Array.from(block.querySelectorAll('img'))
+  .filter(i => i.complete && i.naturalWidth >= 200 && i.naturalHeight >= 200).length, 0);
+}"""
+JS_COUNT_BLOCKS = "() => {" + JS_RESPONSE_BLOCKS + "return blocks.length;}"
+JS_COUNT_LAST = "() => {" + JS_RESPONSE_BLOCKS + """
+return blocks.length ? Array.from(blocks[blocks.length - 1].querySelectorAll('img'))
+ .filter(i => i.complete && i.naturalWidth >= 200 && i.naturalHeight >= 200).length : 0;
+}"""
+JS_COLLECT_LAST = "async () => {" + JS_RESPONSE_BLOCKS + """
+if (!blocks.length) return [];
+const out = [];
+for (const img of blocks[blocks.length - 1].querySelectorAll('img')) {
+  const src = img.currentSrc || img.src || '';
+  if (!img.complete || img.naturalWidth < 200 || img.naturalHeight < 200 || !src) continue;
+  let b64 = '';
+  try {
+    const response = await fetch(src, {credentials: 'include'});
+    if (!response.ok) continue;
+    const bytes = new Uint8Array(await response.arrayBuffer());
+    let binary = '';
+    for (let i = 0; i < bytes.length; i += 8192) binary += String.fromCharCode(...bytes.subarray(i, i+8192));
+    b64 = btoa(binary);
+  } catch (_) {}
+  out.push({src, w: img.naturalWidth, h: img.naturalHeight, b64});
 }
-"""
-
-JS_COLLECT_LAST = """
-async () => {
-  const blocks = Array.from(document.querySelectorAll('model-response, message-content, .model-response-text'));
-  if (!blocks.length) return [];
-  const imgs = Array.from(blocks[blocks.length - 1].querySelectorAll('img'));
-  const out = [];
-  for (const img of imgs) {
-    const src = img.currentSrc || img.src || '';
-    if (!src || src.startsWith('data:image/svg')) continue;
-    const w = img.naturalWidth || 0, h = img.naturalHeight || 0;
-    if (w < 200 || h < 200) continue;
-    let b64 = '';
-    try {
-      const resp = await fetch(src, {credentials: 'include'});
-      const blob = await resp.blob();
-      const bytes = new Uint8Array(await blob.arrayBuffer());
-      let bin = '';
-      const CH = 0x8000;
-      for (let i = 0; i < bytes.length; i += CH) {
-        bin += String.fromCharCode.apply(null, bytes.subarray(i, i + CH));
-      }
-      b64 = btoa(bin);
-    } catch (e) { b64 = ''; }
-    out.push({src: src, w: w, h: h, b64: b64});
-  }
-  return out;
-}
+return out;
+}"""
+JS_USER_MESSAGES = """
+() => Array.from(document.querySelectorAll('user-query, [data-message-author-role="user"]'))
+  .map(el => (el.innerText || '').trim().replace(/\\s+/g, ' '))
 """
 
 # every clickable thing on the page, for the probe report
@@ -117,13 +112,19 @@ JS_FILE_INPUTS = """
 
 JS_UPLOAD_PREVIEWS = """
 () => {
-  const imgs = Array.from(document.querySelectorAll('img'));
-  const previews = imgs.filter(i => {
-    const s = i.currentSrc || i.src || '';
-    return s.startsWith('blob:') || s.startsWith('data:image');
-  }).length;
-  const chips = document.querySelectorAll('[data-test-id*="attachment"], [data-test-id*="upload"], .attachment-chip').length;
-  return previews + chips;
+  const root = document.querySelector('input-container, input-area-v2, form') || document;
+  const nodes = Array.from(root.querySelectorAll(
+    '.attachment-chip, [data-test-id*="attachment"], [data-test-id*="upload-preview"], img[src^="blob:"], img[src^="data:image"]'
+  )).filter(el => !el.closest('model-response, message-content, .model-response-text, user-query'));
+  const logical = nodes.map(el => el.closest('.attachment-chip, [data-test-id*="attachment"], [data-test-id*="upload-preview"]') || el);
+  return new Set(logical).size;
+}
+"""
+JS_UPLOAD_PENDING = """
+() => {
+ const root = document.querySelector('input-container, input-area-v2, form') || document;
+ return Array.from(root.querySelectorAll('[role="progressbar"], [aria-label^="Uploading" i], .upload-progress'))
+   .filter(el => !el.closest('model-response, message-content, user-query') && !!(el.offsetWidth || el.offsetHeight || el.getClientRects().length)).length;
 }
 """
 
@@ -138,6 +139,12 @@ JS_LAST_TEXT = """
 
 class GeminiError(RuntimeError):
     pass
+
+
+class GeminiSubmissionUncertain(GeminiError):
+    """The send action may have reached Gemini; automatic resend is unsafe."""
+
+    unsafe_to_retry = True
 
 
 # ---------------------------------------------------------------------------
@@ -238,7 +245,7 @@ DEFAULT_GEMINI_URL = "https://gemini.google.com/images"
 def dump_page_diagnostics(page, tag: str = "probe",
                           out_dir: Path | None = None) -> dict[str, Any]:
     """Save DOM + screenshot + button/file-input/contenteditable inventory for any
-    page (shared by the Gemini and Arena drivers). Returns the report dict."""
+    Gemini page. Returns the report dict."""
     stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
     out = ensure_dir(out_dir or (PROJECT_ROOT / "logs" / "gemini"))
     html_path = out / f"{tag}_{stamp}.html"
@@ -287,9 +294,12 @@ class GeminiWeb:
         self._baseline_images = 0     # images present before the last prompt was sent
         self._baseline_blocks = 0     # model replies present before it was sent
         self._refs_attached = False   # reference photos already inside the batch chat
-        self._active_master = ""      # AIIE master message (kept for retry restarts)
-        self._ref_hashes: set[str] = set()    # sha256 of uploaded refs (echo detection)
-        self._seen_hashes: set[str] = set()   # sha256 of panels already accepted this batch
+        self._ref_hashes: set[str] = set()    # decoded pixel fingerprints of product refs
+        self._seen_hashes: set[str] = set()   # decoded pixel fingerprints of accepted panels
+        self._reference_images: list[Path] = []
+        self._attachments_ready = False
+        self._attached_browser = None
+        self._submission_attempted = False
         # download routing: every image Gemini hands us must land at its related place
         self._pending_dest: Path | None = None      # output/<ASIN>/generated/<slot file>
         self._handled_download: Path | None = None
@@ -307,29 +317,35 @@ class GeminiWeb:
         from .browser import launch_gemini_context
 
         self._pw = sync_playwright().start()
-        self._ctx, self._attached_browser = launch_gemini_context(self._pw, self.cfg, headless=self.headless)
-        # Reuse an existing Gemini tab if present. Otherwise create a tab in
-        # the existing browser, never hijack an unrelated user tab.
-        self.page = next(
-            (page for page in self._ctx.pages if "gemini.google.com" in (page.url or "")),
-            None,
-        ) or self._ctx.new_page()
+        try:
+            self._ctx, self._attached_browser = launch_gemini_context(self._pw, self.cfg, headless=self.headless)
+            from urllib.parse import urlsplit
 
-        # KEY FIX: intercept any native file chooser Gemini opens, from any frame
-        self.page.on("filechooser", self._on_filechooser)
-        # KEY FIX: route every download straight to its related place
-        self.page.on("download", self._on_download)
-
-        self.page.goto(self._gemini_url(),
-                       wait_until="domcontentloaded")
-        self.page.wait_for_timeout(2500)
-        self._cool_down_on_block()
-        self._dismiss_overlays()
-        self._assert_logged_in()
+            self.page = next(
+                (page for page in self._ctx.pages
+                 if urlsplit(page.url or "").hostname == "gemini.google.com"),
+                None,
+            ) or self._ctx.new_page()
+            self.page.on("filechooser", self._on_filechooser)
+            self.page.on("download", self._on_download)
+            self.page.goto(self._gemini_url(), wait_until="domcontentloaded")
+            self.page.wait_for_timeout(2500)
+            self._cool_down_on_block()
+            self._dismiss_overlays()
+            self._assert_logged_in()
+        except BaseException:
+            self.close()
+            raise
         # Do NOT select create image/aspect ratio here - will do in begin_batch after upload
 
     def close(self) -> None:
         try:
+            if self.page:
+                try:
+                    self.page.remove_listener("filechooser", self._on_filechooser)
+                    self.page.remove_listener("download", self._on_download)
+                except Exception:
+                    pass
             if self._ctx and not getattr(self, "_attached_browser", None):
                 self._ctx.close()
             # In attached mode leave the user's Chrome context and tabs open.
@@ -337,6 +353,9 @@ class GeminiWeb:
         finally:
             if self._pw:
                 self._pw.stop()
+            self._pw = self._ctx = self.page = None
+            self._pending_dest = self._handled_download = None
+            self._pending_files = []
 
     # ------------------------------------------------------------- file chooser
     def _on_filechooser(self, chooser) -> None:
@@ -380,24 +399,13 @@ class GeminiWeb:
 
     # ------------------------------------------------------------- downloads -> related place
     def _on_download(self, download) -> None:
-        """Route EVERY download Gemini triggers to its related place, immediately.
-
-        While a slot is in flight the related place is  output/<ASIN>/generated/<slot
-        file>; stray downloads (operator/manual clicks between slots) are parked in
-        output/_downloads/ so nothing is ever lost.
-        """
+        """Quarantine unsolicited downloads; only an explicit capture can finalize a slot."""
         try:
-            name = download.suggested_filename or (
-                f"gemini_{dt.datetime.now():%Y%m%d_%H%M%S}.png")
+            name = Path(download.suggested_filename or "gemini.png").name
             suffix = Path(name).suffix or ".png"
-            if self._pending_dest is not None:
-                target = self._pending_dest.with_suffix(suffix)
-            else:
-                target = ensure_dir(self.cfg.out_root() / "_downloads") / name
-            ensure_dir(target.parent)
+            target = ensure_dir(self.cfg.out_root() / "_downloads") / f"{uuid.uuid4().hex}{suffix}"
             download.save_as(str(target))
-            self._handled_download = target
-            log.info("download captured -> related place: %s", target)
+            log.info("download preserved separately: %s", target)
         except Exception as exc:  # noqa: BLE001
             log.debug("download handler issue: %s", exc)
 
@@ -456,16 +464,32 @@ class GeminiWeb:
                 pass
 
     def _assert_logged_in(self) -> None:
+        """Recognize sign-in requirements instead of retrying with a fresh browser."""
         box = self._sel("prompt_box")
         try:
-            if not self.page.locator(box).first.is_visible(timeout=10000):
-                raise GeminiError("prompt box not visible")
-        except GeminiError:
-            raise
-        except Exception as exc:  # noqa: BLE001
+            visible = bool(self.page.locator(box).first.is_visible(timeout=10000))
+        except Exception:  # noqa: BLE001
+            visible = False
+        if visible:
+            return
+        try:
+            url = str(self.page.url or "")
+            insecure = "browser or app may not be secure" in self.page.locator("body").inner_text(timeout=1000).lower()
+        except Exception:  # noqa: BLE001
+            url, insecure = "", False
+        if "accounts.google.com" in url or insecure:
             raise GeminiError(
-                "Gemini is not logged in / page did not load. Run: python run.py login --headed"
-            ) from exc
+                "Google requires a secure interactive sign-in and may block automated browsers. "
+                "Close automation Chrome, use 'python run.py login' in normal installed "
+                "Google Chrome, close that profile, then run 'python run.py browser-start'. "
+                "The saved profile was not deleted."
+            )
+        raise GeminiError(
+            "The Gemini prompt box is unavailable. Google may have expired the session "
+            "or changed Gemini's UI. Check Chrome, sign in using 'python run.py login' "
+            "when required, then use 'python run.py browser-start'. "
+            "If already signed in, run 'python run.py probe --interactive'."
+        )
 
     # ------------------------------------------------------------- health check
     def health_check(self) -> dict[str, object]:
@@ -537,6 +561,8 @@ class GeminiWeb:
         return [s for s in [*configured, *defaults] if s]
 
     def _click_first(self, selectors: list[str], per_selector_ms: int = 1200) -> str | None:
+        if isinstance(selectors, str):
+            selectors = [selectors]
         for sel in selectors:
             try:
                 loc = self.page.locator(sel).first
@@ -559,74 +585,75 @@ class GeminiWeb:
             return -1
 
     # ------------------------------------------------------------- upload
-    def upload_images(self, paths: list[Path]) -> int:
-        """Attach reference images. Returns how many were attached."""
-        max_refs = int(self.cfg.get("gemini.max_reference_images", 6))
-        paths = [Path(p) for p in paths if Path(p).exists()][:max_refs]
-        if not paths:
-            return 0
-
-        self._pending_files = paths
-        self._chooser_fired = False
-        self._files_set = False
-        upload_wait = int(self.cfg.get("gemini.upload_wait_sec", 8))
-        baseline = self._preview_count()
-
-        # --- strategy 1: a real <input type=file> we can set directly (fastest).
-        # MUST verify a preview actually appeared: a stale/hidden input can accept
-        # the files silently and attach NOTHING (the per-slot attach bug).
-        fi = self.find_file_input()
-        if fi is not None:
+    def _validated_references(self, paths: list[Path]) -> list[Path]:
+        requested = [Path(path) for path in paths]
+        limit = int(self.cfg.get("gemini.max_reference_images", 6))
+        if not requested:
+            raise GeminiError("At least one validated product reference image is required")
+        if len(requested) > limit:
+            raise GeminiError(f"{len(requested)} references exceed the configured limit {limit}")
+        for path in requested:
+            if not path.is_file() or path.suffix.lower() not in {".png", ".jpg", ".jpeg", ".webp"}:
+                raise GeminiError(f"Invalid reference image: {path.name}")
             try:
-                fi.set_input_files([str(p) for p in paths])
-                self.page.wait_for_timeout(upload_wait * 1000)
-                now = self._preview_count()
-                if now > baseline:
-                    # report the VERIFIED delta, not the requested count
-                    delta = (now - baseline) if (now >= 0 and baseline >= 0) else len(paths)
-                    n = max(1, min(delta, len(paths)))
-                    log.info("attached %d image(s) via <input type=file>", n)
-                    self._pending_files = []   # consumed - never feed a later stray chooser
-                    return n
-                log.debug("input accepted files but no upload preview appeared - "
-                          "falling back to the chooser")
-            except Exception as exc:  # noqa: BLE001
-                log.debug("direct input failed (%s) - falling back to chooser interception", exc)
+                image_fingerprint(path)
+            except (OSError, ValueError, UnidentifiedImageError) as exc:
+                raise GeminiError(f"Reference image cannot be decoded: {path.name}") from exc
+        return requested
 
-        # --- strategy 2: click the + button; the filechooser handler feeds it
-        clicked = self._click_first(self._attach_candidates())
-        if clicked and not self._chooser_fired:
-            self.page.wait_for_timeout(1200)
-            # a menu may have appeared instead of the picker
-            if not self._chooser_fired:
-                self._click_first(self._menu_item_candidates())
+    def upload_images(self, paths: list[Path]) -> int:
+        """Require the exact number of completed composer attachments, never chooser success alone."""
+        paths = self._validated_references(paths)
+        self._pending_files = paths
+        self._chooser_fired = self._files_set = False
+        self._upload_error = ""
+        baseline = self._preview_count()
+        if baseline < 0:
+            self._pending_files = []
+            raise GeminiError("Unable to inspect existing reference attachments")
+        if baseline:
+            self._pending_files = []
+            raise GeminiError("Composer already contains attachments; start a fresh batch before uploading")
+        self._attachments_ready = False
+        try:
+            direct = self.find_file_input()
+            started = False
+            if direct is not None:
+                try:
+                    direct.set_input_files([str(path) for path in paths])
+                    started = True
+                except Exception as exc:
+                    log.debug("Direct reference upload unavailable: %s", exc)
+            if not started:
+                if not self._click_first(self._attach_candidates()):
+                    raise GeminiError("No reference attachment control is available")
+                if not self._chooser_fired:
+                    self._click_first(self._menu_item_candidates())
+            deadline = time.monotonic() + float(self.cfg.get("gemini.upload_timeout_sec", 30))
+            stable = 0
+            while time.monotonic() < deadline:
+                count = self._preview_count()
+                try:
+                    pending = int(self.page.evaluate(JS_UPLOAD_PENDING))
+                except Exception as exc:
+                    raise GeminiError("Unable to confirm reference upload completion") from exc
+                if count > baseline + len(paths):
+                    raise GeminiError("Unexpected extra reference attachments; start a fresh batch")
+                if count == baseline + len(paths) and pending == 0:
+                    stable += 1
+                    if stable >= 2:
+                        self._refs_attached = self._attachments_ready = True
+                        return len(paths)
+                else:
+                    stable = 0
+                if self._upload_error:
+                    raise GeminiError(f"Reference upload failed: {self._upload_error}")
+                self.page.wait_for_timeout(500)
+            raise GeminiError(f"Reference upload incomplete: expected {len(paths)}, "
+                              f"observed {max(0, self._preview_count() - baseline)}")
+        finally:
+            self._pending_files = []
 
-        # --- strategy 3: wait for the chooser / an upload preview to appear
-        deadline = time.time() + int(self.cfg.get("gemini.upload_timeout_sec", 25))
-        attached = False
-        while time.time() < deadline:
-            if self._files_set or self._preview_count() > baseline:
-                attached = True
-                break
-            self.page.wait_for_timeout(700)
-
-        if attached:
-            self.page.wait_for_timeout(upload_wait * 1000)
-            now = self._preview_count()
-            delta = (now - baseline) if (now >= 0 and baseline >= 0 and now > baseline) else len(paths)
-            n = max(1, min(delta, len(paths)))
-            log.info("attached %d reference image(s)", n)
-            self._pending_files = []       # consumed - never feed a later stray chooser
-            return n
-
-        diag = self.dump_diagnostics("upload_failed")
-        raise GeminiError(
-            "could not attach images to Gemini (no file chooser fired). "
-            f"Diagnostics: {diag.get('json')} | {diag.get('screenshot')}. "
-            "Run `python run.py probe --interactive` and share that JSON."
-        )
-
-    # ------------------------------------------------------------- model picker
     def ensure_image_model(self) -> bool:
         """Select 'Create image' in the model menu + lock the UI aspect ratio (2 passes)."""
         for attempt in (1, 2):
@@ -634,8 +661,7 @@ class GeminiWeb:
                 return True
             if attempt == 1:
                 self.page.wait_for_timeout(1500)
-        log.warning("no image-capable model matched - using the default model "
-                    "(text-only replies may follow; check gemini.image_model_hints)")
+        log.warning("No image-capable mode was confirmed; check gemini.image_model_hints")
         return False
 
     def _image_hints(self) -> list[str]:
@@ -726,7 +752,7 @@ class GeminiWeb:
         if create_img_sel:
             try:
                 if create_img_sel.startswith('//') or create_img_sel.startswith('xpath='):
-                    loc = self.page.locator(f"xpath={create_img_sel}")
+                    loc = self.page.locator(create_img_sel if create_img_sel.startswith('xpath=') else f"xpath={create_img_sel}")
                 else:
                     loc = self.page.locator(create_img_sel)
                 if loc.count() > 0 and loc.is_visible(timeout=2000):
@@ -763,7 +789,7 @@ class GeminiWeb:
         if ar_btn_sel:
             try:
                 if ar_btn_sel.startswith('//') or ar_btn_sel.startswith('xpath='):
-                    loc = self.page.locator(f"xpath={ar_btn_sel}")
+                    loc = self.page.locator(ar_btn_sel if ar_btn_sel.startswith('xpath=') else f"xpath={ar_btn_sel}")
                 else:
                     loc = self.page.locator(ar_btn_sel)
                 if loc.count() > 0 and loc.is_visible(timeout=2000):
@@ -777,7 +803,7 @@ class GeminiWeb:
         if ar_opt_sel:
             try:
                 if ar_opt_sel.startswith('//') or ar_opt_sel.startswith('xpath='):
-                    loc = self.page.locator(f"xpath={ar_opt_sel}")
+                    loc = self.page.locator(ar_opt_sel if ar_opt_sel.startswith('xpath=') else f"xpath={ar_opt_sel}")
                 else:
                     loc = self.page.locator(ar_opt_sel)
                 if loc.count() > 0 and loc.is_visible(timeout=2000):
@@ -792,100 +818,68 @@ class GeminiWeb:
         return self._set_aspect_ratio_ui()
 
     # ------------------------------------------------------------- simple 6-step workflow
-    def begin_batch(self, reference_images: list = None) -> None:
-        """Simple 6-step workflow:
-        1. Open gemini web page
-        2. Upload ref images
-        3. Select Create Images and aspect ratio
-        4. Click generation button
-        5. Download Generation
-        6. Next Generation
-        """
+    def begin_batch(self, reference_images: list | None = None) -> None:
+        """Isolate one product conversation and verify all references before generation."""
+        refs = self._validated_references(reference_images or [])
         self.new_chat()
-        
-        # Step 1 & 2: Open page (done in new_chat) + upload ref images
-        if reference_images:
-            log.info("uploading %d reference images", len(reference_images))
-            self.upload_images(reference_images)
-        else:
-            log.warning("no reference images provided")
+        self._reference_images = refs
+        self._ref_hashes = {image_fingerprint(path) for path in refs}
+        self._seen_hashes = set()
+        self._slots_generated = 0
+        self.upload_images(refs)
+        if self.cfg.get("gemini.ensure_image_model", False) and not self.ensure_image_model():
+            raise GeminiError("Could not confirm Gemini image generation mode")
 
-        # Step 3: Select Create Images and aspect ratio
-        if self.cfg.get("gemini.ensure_image_model", False):
-            log.info("selecting 'Create image' mode + aspect ratio")
-            if not self._pick_image_model():
-                log.warning("failed to select 'Create image' mode - proceeding anyway")
+    def set_completed_images(self, paths: list[Path]) -> None:
+        """Replace the duplicate baseline with pipeline-validated completed files."""
+        from .wm_clean import bound_original
 
-    def restart_batch(self, reference_images: list = None) -> None:
-        """Recovery path: open a FRESH chat and re-setup image generation mode.
+        accepted = set()
+        for value in paths:
+            path = Path(value)
+            accepted.add(image_fingerprint(path))
+            original = bound_original(path)
+            if original is not None:
+                accepted.add(image_fingerprint(original))
+        self._seen_hashes = accepted
 
-        Used when a slot fails and pipeline retries it - retrying inside a chat
-        that already contains a broken/refused reply drags quality down, so the
-        retry gets a clean session with a fresh upload of the references.
+    def restart_batch(self, reference_images: list | None = None) -> None:
+        """Recover in a verified fresh conversation without forgetting accepted panels."""
+        accepted = set(self._seen_hashes)
+        self.begin_batch(reference_images=reference_images or self._reference_images)
+        self._seen_hashes = accepted
 
-        Follows the same STRICT SEQUENCE as begin_batch:
-        1. New chat
-        2. Upload reference images
-        3. Open model picker and select "Create image"
-        """
-        log.info("restarting: fresh session + 6-step setup")
-        self.begin_batch(reference_images=reference_images)
-
-    def _wait_for_reply(self, text_ok: bool = False) -> bool:
-        """Wait until Gemini finished replying to the last submitted message.
-
-        text_ok=True only requires the streaming cycle to end (master message);
-        the slot flow always additionally requires an image (wait_for_generation).
-        """
-        timeout = int(self.cfg.get("gemini.master_ack_timeout_sec", 150))
-        stop_sel = self._sel("stop_button")
-        deadline = time.time() + timeout
-        started = time.time()
-
-        self.page.wait_for_timeout(3000)
-        streaming_seen = False
-        while time.time() < deadline:
-            try:
-                running = False
-                if stop_sel:
-                    running = self.page.locator(stop_sel).first.is_visible()
-                if running:
-                    streaming_seen = True
-                elif streaming_seen or (text_ok and self._new_reply_ready()) \
-                        or time.time() - started > 15:
-                    self.page.wait_for_timeout(1500)
-                    return True
-            except Exception:  # noqa: BLE001
-                return False
-            self.page.wait_for_timeout(1200)
-        log.warning("reply wait timed out (%.0fs) - continuing anyway", time.time() - started)
-        return False
-
-    # ------------------------------------------------------------- chat
     def new_chat(self) -> None:
-        try:
-            self.page.goto(self._gemini_url(),
-                           wait_until="domcontentloaded")
-            self.page.wait_for_timeout(1500)
-            self._cool_down_on_block()
-            self._dismiss_overlays()
-            # explicitly start a NEW chat when the button is available - navigating to
-            # /app can land on the previous chat, which would break the batch baselines
-            self._click_first(self.cfg.get("gemini.selectors.new_chat_button") or [
-                'button[aria-label*="New chat" i]',
-                'button:has-text("New chat")',
-                '[data-test-id*="new-chat" i]',
-            ], per_selector_ms=800)
-            self.page.wait_for_timeout(600)
-        except GeminiError:
-            raise
-        except Exception as exc:  # noqa: BLE001
-            log.warning("new_chat navigation issue: %s", exc)
-        self._refs_attached = False   # a fresh chat needs its reference photos again
-        # every fresh chat must land on the image-capable model, never on the
-        # default model picker choice (which silently produces text replies)
-        if self.cfg.get("gemini.ensure_image_model", False):
-            self.ensure_image_model()
+        """Fail closed unless a clean response history and empty composer are observable."""
+        self.page.goto(self._gemini_url(), wait_until="domcontentloaded")
+        self.page.wait_for_timeout(1500)
+        self._cool_down_on_block()
+        self._dismiss_overlays()
+        selectors = self.cfg.get("gemini.selectors.new_chat_button") or [
+            'button[aria-label*="New chat" i]', 'button:has-text("New chat")',
+            '[data-test-id*="new-chat" i]',
+        ]
+        self._click_first(selectors, per_selector_ms=800)
+        deadline = time.monotonic() + float(self.cfg.get("gemini.new_chat_timeout_sec", 15))
+        while time.monotonic() < deadline:
+            try:
+                blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
+                users = self.page.evaluate(JS_USER_MESSAGES)
+                box = self.page.locator(self._sel("prompt_box", 'div[contenteditable="true"][role="textbox"]')).first
+                if not box.is_visible():
+                    self.page.wait_for_timeout(500)
+                    continue
+                text = box.evaluate("el => el.value !== undefined ? el.value : el.innerText", timeout=1000) or ""
+                previews = self._preview_count()
+                if blocks == 0 and not users and not text.strip() and previews == 0:
+                    self._refs_attached = self._attachments_ready = False
+                    self._pending_files = []
+                    self._pending_dest = self._handled_download = None
+                    return
+            except Exception:
+                pass
+            self.page.wait_for_timeout(500)
+        raise GeminiError("A clean Gemini conversation could not be verified; batch isolation failed")
 
     def _should_ensure_mode(self) -> bool:
         """When to enforce the Create image mode for one slot.
@@ -897,75 +891,57 @@ class GeminiWeb:
         return every_slot or self.cfg.get("gemini.new_chat_per_slot", False)
 
     def send_prompt(self, prompt: str) -> None:
-        # remember what exists NOW; the reply that follows must ADD to this
-        try:
-            self._baseline_images = int(self.page.evaluate(JS_COUNT_IMAGES))
-            self._baseline_blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
-        except Exception:  # noqa: BLE001
-            self._baseline_images = self._baseline_blocks = 0
-
-        # never send into a chat whose previous reply is still streaming - the new
-        # prompt would queue behind it and break the per-slot baseline counting
-        stop_sel = self._sel("stop_button")
-        if stop_sel:
-            try:
-                deadline = time.time() + 30
-                while time.time() < deadline:
-                    if not self.page.locator(stop_sel).first.is_visible():
-                        break
-                    self.page.wait_for_timeout(1000)
-            except Exception:  # noqa: BLE001
-                pass
-
+        if not prompt.strip():
+            raise GeminiError("An empty image prompt cannot be submitted")
+        stop_selector = self._sel("stop_button", 'button[aria-label*="Stop" i]')
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            stop = self.page.locator(stop_selector)
+            if not any(stop.nth(i).is_visible() for i in range(stop.count())):
+                break
+            self.page.wait_for_timeout(500)
+        else:
+            raise GeminiError("Gemini is still generating the previous response")
+        self._baseline_images = int(self.page.evaluate(JS_COUNT_IMAGES))
+        self._baseline_blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
+        users = self.page.evaluate(JS_USER_MESSAGES) or []
+        self._baseline_users = len(users)
         box = self.page.locator(self._sel("prompt_box", 'div[contenteditable="true"][role="textbox"]')).first
-        box.click(timeout=15000)
-        self.page.wait_for_timeout(400)
-        self.page.keyboard.insert_text(prompt)
-        self.page.wait_for_timeout(600)
-
-        # verify the composer actually received the text - a covered/mis-clicked
-        # composer would otherwise send an EMPTY prompt and waste a generation
+        box.fill(prompt, timeout=15000)
+        actual = box.evaluate("el => el.value !== undefined ? el.value : el.innerText") or ""
+        normalized = " ".join(prompt.split())
+        if " ".join(actual.split()) != normalized:
+            raise GeminiError("Gemini composer contents do not match the requested prompt")
+        buttons = self.page.locator(self._sel("send_button", 'button[aria-label*="Send" i]'))
+        button = next((buttons.nth(i) for i in range(buttons.count())
+                       if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()), None)
+        if button is None:
+            raise GeminiError("No enabled Gemini send button is available")
+        self._submission_attempted = True
+        self._attachments_ready = False
         try:
-            got = box.inner_text(timeout=3000) or ""
-        except Exception:  # noqa: BLE001
-            got = ""
-        if len(got) < max(50, len(prompt) // 2):
-            log.warning("composer text check failed (%d/%d chars) - select-all + re-insert once",
-                        len(got), len(prompt))
+            button.click(timeout=5000)
+        except Exception as exc:
+            raise GeminiSubmissionUncertain("Gemini send action did not confirm; automatic resend stopped") from exc
+        deadline = time.monotonic() + float(self.cfg.get("gemini.submission_timeout_sec", 15))
+        while time.monotonic() < deadline:
             try:
-                box.click(timeout=5000)
-                self.page.keyboard.press("Control+a")
-                self.page.keyboard.insert_text(prompt)
-                self.page.wait_for_timeout(600)
-                got = box.inner_text(timeout=3000) or ""
-            except Exception:  # noqa: BLE001
-                got = ""
-            if len(got) < max(50, len(prompt) // 2):
-                raise GeminiError(f"composer did not accept the prompt ({len(got)}/{len(prompt)} chars)")
-
-        sent = False
-        try:
-            btn = self.page.locator(self._sel("send_button", 'button[aria-label*="Send"]')).first
-            if btn.is_visible(timeout=1500):
-                btn.click(timeout=4000)
-                sent = True
-        except Exception:  # noqa: BLE001
-            pass
-        if not sent:
-            self.page.keyboard.press("Enter")
-        log.debug("prompt sent (%d chars)", len(prompt))
+                messages = self.page.evaluate(JS_USER_MESSAGES) or []
+                matches = any(normalized in " ".join(str(text).split())
+                              for text in messages[self._baseline_users:])
+                if matches or int(self.page.evaluate(JS_COUNT_BLOCKS)) > self._baseline_blocks:
+                    return
+            except Exception:
+                pass
+            self.page.wait_for_timeout(300)
+        raise GeminiSubmissionUncertain("Gemini prompt acceptance could not be verified; automatic resend stopped")
 
     def _new_reply_ready(self) -> bool:
-        """True once a reply from THIS message exists (beyond the baseline)."""
         try:
-            imgs = int(self.page.evaluate(JS_COUNT_IMAGES))
-            blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
-            last_imgs = int(self.page.evaluate(JS_COUNT_LAST))
-        except Exception:  # noqa: BLE001
+            return (int(self.page.evaluate(JS_COUNT_BLOCKS)) > self._baseline_blocks
+                    and int(self.page.evaluate(JS_COUNT_LAST)) > 0)
+        except Exception:
             return False
-        if imgs > self._baseline_images:
-            return True
-        return blocks > self._baseline_blocks and last_imgs > 0
 
     def _dismiss_lightbox(self) -> bool:
         """Dismiss any lightbox/modal that appears after image generation.
@@ -1018,60 +994,34 @@ class GeminiWeb:
         return dismissed
 
     def wait_for_generation(self) -> None:
-        timeout = int(self.cfg.get("gemini.generation_timeout_sec", 180))
-        stop_sel = self._sel("stop_button")
-        deadline = time.time() + timeout
-        started = time.time()
-
-        # phase 1: wait for the streaming cycle (stop button appears and clears).
-        # NOTE: visibility, not DOM count - a hidden stop button must not read as
-        # "still streaming" (that used to burn the whole timeout on fast replies).
-        self.page.wait_for_timeout(3000)
-        streaming_seen = False
-        while time.time() < deadline:
+        deadline = time.monotonic() + float(self.cfg.get("gemini.generation_timeout_sec", 180))
+        stop_selector = self._sel("stop_button", 'button[aria-label*="Stop" i]')
+        stable = 0
+        running = True
+        while time.monotonic() < deadline:
             try:
-                running = False
-                if stop_sel:
-                    running = self.page.locator(stop_sel).first.is_visible()
-                if running:
-                    streaming_seen = True
-                elif streaming_seen or self._new_reply_ready() or time.time() - started > 15:
-                    break
-            except Exception:  # noqa: BLE001
-                break
-            self.page.wait_for_timeout(1200)
-
-        # phase 2: wait for the NEW reply to actually contain an image (batch-safe:
-        # counts are measured against the baseline from send_prompt, never '> 0').
-        # Gets its OWN full timeout window - phase 1 may legitimately consume its own.
-        deadline = time.time() + timeout
-        while time.time() < deadline:
-            try:
-                if self._new_reply_ready():
-                    self.page.wait_for_timeout(2500)
-                    log.info("generation ready in %.0fs", time.time() - started)
+                controls = self.page.locator(stop_selector)
+                running = any(controls.nth(i).is_visible() for i in range(controls.count()))
+                stable = stable + 1 if self._new_reply_ready() and not running else 0
+                if stable >= 3:
                     self._dismiss_lightbox()
                     return
-            except Exception:  # noqa: BLE001
-                pass
-            self.page.wait_for_timeout(2000)
-
-        # no image -> almost always the prompt hit a text-only model / a refusal
-        excerpt = ""
+            except Exception:
+                stable = 0
+            self.page.wait_for_timeout(1000)
         try:
-            excerpt = (self.page.evaluate(JS_LAST_TEXT) or "").strip()[:400]
-        except Exception:  # noqa: BLE001
-            pass
-        raise GeminiError(
-            "Gemini replied without an image"
-            + (f": \"{excerpt}\"" if excerpt else "")
-            + " | fix: set gemini.ensure_image_model: true in config.yaml (or pick the "
-              "'Create images' / Nano Banana model manually during `run.py probe --interactive`)"
-        )
+            completed_text = (int(self.page.evaluate(JS_COUNT_BLOCKS)) > self._baseline_blocks
+                              and not running)
+        except Exception:
+            completed_text = False
+        if completed_text:
+            raise GeminiError("Gemini completed its response without a usable image")
+        raise GeminiSubmissionUncertain("Gemini generation completion is uncertain; automatic resend stopped")
 
-    # ------------------------------------------------------------- download
     def collect_images(self) -> list[dict[str, Any]]:
         """Images of the LATEST reply only (batch-chat safe: THIS slot's panel)."""
+        if int(self.page.evaluate(JS_COUNT_BLOCKS)) <= self._baseline_blocks:
+            return []
         items = self.page.evaluate(JS_COLLECT_LAST) or []
         out: list[dict[str, Any]] = []
         for item in items:
@@ -1088,121 +1038,48 @@ class GeminiWeb:
                         raw = resp.body()
                 except Exception:  # noqa: BLE001
                     raw = None
-            # byte floor only guards against decode glitches - the naturalWidth>=200
-            # filter in JS already removed UI icons; a flat-white 1600x1920 hero PNG
-            # can legitimately be smaller than 20 KB, so keep the floor low
-            if raw and len(raw) > 5000:
+            # Decoding and geometry validation decide validity, including very small
+            # PNG byte streams from mostly white images.
+            if raw:
                 out.append({"bytes": raw, "w": item.get("w"), "h": item.get("h")})
         return out
 
     def download_via_button(self, dest: Path) -> Path | None:
-        """Download the most recent generated image from the images page.
-        
-        Uses the same logic as collect_images() to get the image from the LAST reply only,
-        avoiding reference images uploaded at batch start.
-        """
-        # First check if download handler already captured it
-        if self._handled_download is not None and self._handled_download.exists():
-            return self._handled_download
-
-        # Use the same logic as collect_images() - get image from LAST reply only
-        # This avoids reference images uploaded at batch start
+        """Capture only a download explicitly requested inside the newest response."""
+        if int(self.page.evaluate(JS_COUNT_BLOCKS)) <= self._baseline_blocks:
+            return None
+        containers = self.page.locator("model-response")
+        if not containers.count():
+            containers = self.page.locator("message-content, .model-response-text")
+        if not containers.count():
+            return None
+        response = containers.last
         try:
-            items = self.page.evaluate(JS_COLLECT_LAST) or []
-            if not items:
-                log.debug("no images found in last reply for download")
-                return None
-            
-            # Get the largest image (most likely the generated one)
-            best_item = max(items, key=lambda i: (i.get("w", 0) * i.get("h", 0)))
-            src = best_item.get("src", "")
-            if not src:
-                log.debug("no src in best image item")
-                return None
-            
-            log.debug("downloading image from src: %s...", src[:80])
-            
-            # Fetch the image blob
-            if src.startswith("blob:"):
-                try:
-                    resp = self.page.request.get(best_item["src"], timeout=30000)
-                    if resp.ok:
-                        ensure_dir(dest.parent)
-                        dest.write_bytes(resp.body())
-                        log.info("downloaded generated image via blob fetch: %s", dest.name)
-                        return dest
-                except Exception as exc:  # noqa: BLE001
-                    log.debug("blob fetch failed: %s", exc)
-            
-            # Fallback: try HTTP URLs
-            if str(best_item.get("src", "")).startswith("http"):
-                try:
-                    resp = self.page.request.get(best_item["src"], timeout=30000)
-                    if resp.ok:
-                        ensure_dir(dest.parent)
-                        dest.write_bytes(resp.body())
-                        log.info("downloaded generated image via HTTP: %s", dest.name)
-                        return dest
-                except Exception:  # noqa: BLE001
-                    pass
-                    
-        except Exception as exc:  # noqa: BLE001
-            log.debug("download via collect_images logic failed: %s", exc)
-
-        # Fallback: try button download on the last generated image container
-        # Use the same selector logic as collect_images
+            response.locator("img").last.hover(timeout=3000)
+            self.page.wait_for_timeout(300)
+        except Exception:
+            pass
+        selector = self._sel("download_button", 'button[aria-label*="Download" i]')
+        buttons = response.locator(selector)
+        button = next((buttons.nth(i) for i in range(buttons.count())
+                       if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()), None)
+        if button is None:
+            return None
+        candidate = dest.parent / f".tmp_download_{uuid.uuid4().hex}"
         try:
-            generated_sel = self._sel("images_page_generated", 'img.image.animate.loaded[src^="blob:"]')
-            imgs = self.page.locator(generated_sel) if generated_sel else self.page.locator('img.image.animate.loaded[src^="blob:"]')
-            count = imgs.count()
-            if count > 0:
-                # Get the last generated image (most recent)
-                img = imgs.nth(count - 1)
-                # Hover to reveal download button
-                img.hover(timeout=3000)
-                self.page.wait_for_timeout(500)
-                
-                # Try config selector first
-                dl_sel = self._sel("images_page_download", '')
-                if dl_sel:
-                    try:
-                        if dl_sel.startswith('//') or dl_sel.startswith('xpath='):
-                            loc = self.page.locator(f"xpath={dl_sel}")
-                        else:
-                            loc = self.page.locator(dl_sel)
-                        if loc.count() > 0 and loc.is_visible(timeout=1000):
-                            with self.page.expect_download(timeout=25000) as dl_info:
-                                loc.last.click(timeout=5000)
-                            download = dl_info.value
-                            ensure_dir(dest.parent)
-                            suffix = Path(download.suggested_filename or "").suffix or ".png"
-                            target = dest.with_suffix(suffix)
-                            download.save_as(str(target))
-                            return target
-                    except Exception:  # noqa: BLE001
-                        pass
-                
-                # Fallback selectors
-                for dl_fallback in ['button[aria-label*="Download" i]', 'button:has-text("Download")', '[data-test-id*="download" i]']:
-                    try:
-                        btn = self.page.locator(dl_fallback).last
-                        if btn.count() > 0 and btn.is_visible(timeout=1000):
-                            with self.page.expect_download(timeout=25000) as dl_info:
-                                btn.click(timeout=5000)
-                            download = dl_info.value
-                            ensure_dir(dest.parent)
-                            suffix = Path(download.suggested_filename or "").suffix or ".png"
-                            target = dest.with_suffix(suffix)
-                            download.save_as(str(target))
-                            return target
-                    except Exception:  # noqa: BLE001
-                        continue
-        except Exception as exc:  # noqa: BLE001
-            log.debug("download via button failed: %s", exc)
+            with self.page.expect_download(timeout=30000) as pending:
+                button.click(timeout=5000)
+            pending.value.save_as(str(candidate))
+            self._save_candidate(candidate.read_bytes(), dest)
+            return dest
+        except GeminiError:
+            raise
+        except Exception as exc:
+            log.warning("Gemini image download failed: %s", exc)
+            return None
+        finally:
+            candidate.unlink(missing_ok=True)
 
-        return None
-
-    # ------------------------------------------------------------- diagnostics
     def dump_diagnostics(self, tag: str = "probe") -> dict[str, Any]:
         """Save DOM + screenshot + button inventory. Share these to fix selectors."""
         return dump_page_diagnostics(self.page, tag, out_dir=PROJECT_ROOT / "logs" / "gemini")
@@ -1273,60 +1150,107 @@ class GeminiWeb:
         return reports
 
     # ------------------------------------------------------------- one slot (simple 6-step)
-    def generate_image(
-        self,
-        prompt: str,
-        reference_images: list[Path],
-        dest: Path,
-        dry_run: bool = False,
-        prompt_record: str | None = None,
-    ) -> dict[str, Any]:
-        """Simple 6-step workflow:
-        1. Open gemini web page (done in begin_batch)
-        2. Upload ref images (done in begin_batch)
-        3. Select Create Images + aspect ratio (done in begin_batch)
-        4. Click generation button (send prompt)
-        5. Download Generation
-        6. Next Generation (caller loops)
-        """
+    def _save_candidate(self, raw: bytes, dest: Path) -> str:
+        """Validate original pixels, contain without cropping, then atomically encode the exact slot."""
+        from .backends import image_check_cfg
+
+        check = image_check_cfg(self.cfg)
+        try:
+            with Image.open(io.BytesIO(raw)) as image:
+                image.load()
+                image = ImageOps.exif_transpose(image).convert("RGB")
+                width, height = image.size
+                minimum = int(check.get("min_long_side_px", 1000))
+                tolerance = float(check.get("aspect_tolerance", 0.03))
+                if max(width, height) < minimum or height <= width:
+                    raise GeminiError(f"Generated image must be portrait and at least {minimum}px: {width}x{height}")
+                if not any(abs(width / height - ratio) <= tolerance for ratio in aspect_targets(self.cfg)):
+                    raise GeminiError(f"Generated image aspect does not match the requested panel: {width}x{height}")
+                raw_fingerprint = image_fingerprint(raw)
+                if raw_fingerprint in self._ref_hashes:
+                    raise GeminiError("Gemini returned an uploaded reference image")
+                target = (int(self.cfg.get("studio.panel_width", 1536)),
+                          int(self.cfg.get("studio.panel_height", 2048)))
+                if target[0] <= 0 or target[1] <= target[0]:
+                    raise GeminiError("Configured output dimensions must form a positive portrait panel")
+                fitted = ImageOps.contain(image, target, Image.Resampling.LANCZOS)
+                panel = Image.new("RGB", target, "white")
+                panel.paste(fitted, ((target[0] - fitted.width) // 2, (target[1] - fitted.height) // 2))
+                encoded = io.BytesIO()
+                suffix = dest.suffix.lower()
+                if suffix == ".png":
+                    panel.save(encoded, format="PNG")
+                elif suffix in (".jpg", ".jpeg"):
+                    panel.save(encoded, format="JPEG", quality=95)
+                else:
+                    raise GeminiError(f"Unsupported output encoding: {suffix}")
+                data = encoded.getvalue()
+        except (OSError, ValueError, UnidentifiedImageError) as exc:
+            raise GeminiError("Generated response is not a fully decodable image") from exc
+        fingerprint = image_fingerprint(data)
+        if fingerprint in self._ref_hashes:
+            raise GeminiError("Generated image duplicates an uploaded reference")
+        if fingerprint in self._seen_hashes or raw_fingerprint in self._seen_hashes:
+            raise GeminiError("Generated image duplicates a completed panel")
         ensure_dir(dest.parent)
+        descriptor, name = tempfile.mkstemp(prefix=".tmp_capture_", suffix=dest.suffix, dir=dest.parent)
+        candidate = Path(name)
+        try:
+            with os.fdopen(descriptor, "wb") as stream:
+                stream.write(data)
+                stream.flush()
+                os.fsync(stream.fileno())
+            result = verify_generated_image(candidate, targets=aspect_targets(self.cfg),
+                                            min_long_side=minimum, aspect_tol=tolerance)
+            if not result["ok"]:
+                raise GeminiError(f"Final encoded image failed validation: {result['reason']}")
+            os.replace(candidate, dest)
+        finally:
+            candidate.unlink(missing_ok=True)
+        self._seen_hashes.add(fingerprint)
+        return hashlib.sha256(data).hexdigest()
 
+    def generate_image(self, prompt: str, reference_images: list[Path], dest: Path,
+                       dry_run: bool = False, prompt_record: str | None = None) -> dict[str, Any]:
+        ensure_dir(dest.parent)
         if dry_run:
-            p = dest.with_suffix(".txt")
-            p.write_text(prompt_record or prompt, encoding="utf-8")
-            log.info("[dry-run] prompt saved -> %s", p.name)
-            return {"ok": True, "path": str(p), "dry_run": True}
-
-        # Clear any cached download from previous slot
-        self._handled_download = None
+            record = dest.with_suffix(".txt")
+            record.write_text(prompt_record or prompt, encoding="utf-8")
+            return {"ok": True, "path": str(record), "dry_run": True}
+        refs = self._validated_references(reference_images)
+        if self._reference_images and refs != self._reference_images:
+            raise GeminiError("Product references changed; start a new product batch")
+        self._reference_images = refs
+        self._ref_hashes = {image_fingerprint(path) for path in refs}
+        self._submission_attempted = False
         self._pending_dest = dest
-
-        # Step 4: Click generation button (send prompt)
-        self.send_prompt(prompt)
-
-        # Step 5: Wait for generation + Download
-        self.wait_for_generation()
-
-        # Step 5: Download the generated image
-        saved: Path | None = None
-        imgs = self.collect_images()
-        if imgs:
-            best = max(imgs, key=lambda i: len(i["bytes"]))
-            dest.write_bytes(best["bytes"])
-            log.info("saved %s (%.0f KB, %sx%s)", dest.name, len(best["bytes"]) / 1024,
-                     best.get("w"), best.get("h"))
-            saved = dest
-
-        if saved is None:
+        self._handled_download = None
+        try:
+            if self.cfg.get("gemini.new_chat_per_slot", False) and getattr(self, "_slots_generated", 0):
+                self.restart_batch(reference_images=refs)
+            every = bool(self.cfg.get("gemini.attach_references_every_slot", True))
+            if not getattr(self, "_attachments_ready", False) and (every or not self._refs_attached):
+                self.upload_images(refs)
+            if self.cfg.get("gemini.ensure_image_model", False) and self._should_ensure_mode():
+                if not self.ensure_image_model():
+                    raise GeminiError("Could not confirm Gemini image generation mode")
+            self.send_prompt(prompt)
+            self.wait_for_generation()
+            rejected = []
+            for image in sorted(self.collect_images(), key=lambda item: len(item["bytes"]), reverse=True):
+                try:
+                    digest = self._save_candidate(image["bytes"], dest)
+                    self._slots_generated = getattr(self, "_slots_generated", 0) + 1
+                    return {"ok": True, "path": str(dest), "sha256": digest}
+                except GeminiError as exc:
+                    rejected.append(str(exc))
             saved = self.download_via_button(dest)
-
-        if saved is None:
-            raise GeminiError(f"no image could be captured for {dest.name}")
-
-        return {"ok": True, "path": str(saved)}
-
-        if saved is None:
-            raise GeminiError(f"no image could be captured for {dest.name}")
-
-        human_delay(self.cfg.get("gemini.between_slots_sec", [6, 12]), "between slots")
-        return {"ok": True, "path": str(saved)}
+            if saved is None:
+                raise GeminiError("No validated image captured" + (": " + "; ".join(rejected) if rejected else ""))
+            self._slots_generated = getattr(self, "_slots_generated", 0) + 1
+            return {"ok": True, "path": str(saved)}
+        finally:
+            self._pending_dest = self._handled_download = None
+            self._pending_files = []
+            if self._submission_attempted:
+                human_delay(self.cfg.get("gemini.between_slots_sec", [15, 30]), "between slots")

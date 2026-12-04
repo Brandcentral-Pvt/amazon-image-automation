@@ -1,17 +1,13 @@
 @echo off
-REM Generate 8 images per ASIN via Gemini web.
-REM Usage: generate.bat [--asins file.txt] [--force] [--headed] [--limit N]
-
+REM Gemini image automation. Arguments and the Python exit code are preserved.
 setlocal
-set "ROOT=%~dp0"
-set "VENV_PY=%ROOT%.venv\Scripts\python.exe"
-set "RUN_PY=%ROOT%run.py"
-
-if not exist "%VENV_PY%" (
-    echo ERROR: venv python not found at %VENV_PY%
-    exit /b 1
+set "APP_ROOT=%~dp0"
+set "APP_PY=%APP_ROOT%.venv\Scripts\python.exe"
+if not exist "%APP_PY%" (
+    echo ERROR: Create .venv and install requirements.txt first.
+    exit /b 2
 )
-
-echo Running: generate %*
-"%VENV_PY%" "%RUN_PY%" generate %*
-pause
+cd /d "%APP_ROOT%"
+"%APP_PY%" "%APP_ROOT%run.py" generate %*
+set "APP_RESULT=%ERRORLEVEL%"
+exit /b %APP_RESULT%

@@ -1,24 +1,13 @@
 @echo off
-REM One-time Google sign-in into the persistent Chrome profile.
-REM Run this once before any generate/clean; after that all runs are headless.
-
+REM Gemini image automation. Arguments and the Python exit code are preserved.
 setlocal
-set "ROOT=%~dp0"
-set "VENV_PY=%ROOT%.venv\Scripts\python.exe"
-set "RUN_PY=%ROOT%run.py"
-
-if not exist "%VENV_PY%" (
-    echo ERROR: venv python not found at %VENV_PY%
-    exit /b 1
+set "APP_ROOT=%~dp0"
+set "APP_PY=%APP_ROOT%.venv\Scripts\python.exe"
+if not exist "%APP_PY%" (
+    echo ERROR: Create .venv and install requirements.txt first.
+    exit /b 2
 )
-
-echo ==========================================
-echo  One-time Google sign-in
-echo ==========================================
-echo A browser will open. Sign in to Google (and Amazon if needed),
-echo then come back here and press Enter.
-echo.
-"%VENV_PY%" "%RUN_PY%" login %*
-echo.
-echo Session saved. You can now run generate/clean headless.
-pause
+cd /d "%APP_ROOT%"
+"%APP_PY%" "%APP_ROOT%run.py" login %*
+set "APP_RESULT=%ERRORLEVEL%"
+exit /b %APP_RESULT%

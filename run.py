@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """CLI entry point.
 
-  python run.py login                       # one-time: sign in to Google (persistent profile)
+  python run.py login                       # sign in normally using installed Chrome
   python run.py scrape  --asins asins.txt   # crawl + download base images
   python run.py generate --asins asins.txt  # build prompts + generate the 8 images
   python run.py clean   --asins asins.txt   # watermark-clean already-generated images
@@ -15,87 +15,90 @@ Handy flags: --dry-run (prompts only, no Gemini calls) --headed (watch the brows
 from __future__ import annotations
 
 import argparse
+import json
+import re
 import sys
 import traceback
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from src.config import load_config            # noqa: E402
-from src.utils import log, read_asins, setup_logging  # noqa: E402
+from src.config import ConfigError, load_config            # noqa: E402
+from src.utils import log, parse_asin_list, read_asins, setup_logging, validate_asin  # noqa: E402
+
+
+def _config(args):
+    cfg = load_config(args.config)
+    if args.headed:
+        cfg.data.setdefault("browser", {})["headless"] = False
+    return cfg
 
 
 def _asins(args) -> list[str]:
     items: list[str] = []
     if getattr(args, "asin", None):
-        items.append(args.asin.upper())
+        items.append(validate_asin(args.asin))
     if getattr(args, "asins", None):
-        try:
-            items += read_asins(args.asins)
-        except (FileNotFoundError, ValueError) as exc:
-            raise SystemExit(str(exc)) from exc
+        items += read_asins(args.asins)
+        source = Path(args.asins)
+        raw = source.read_text(encoding="utf-8") if source.is_file() else args.asins
+        raw = "\n".join(line.split("#", 1)[0] for line in raw.splitlines())
+        for token in re.split(r"[\s,;]+", raw):
+            if token and len(parse_asin_list(token)) != 1:
+                raise ValueError(f"Invalid ASIN input: {token[:80]!r}")
     if not items:
-        raise SystemExit("Provide --asin or --asins <file|list>")
+        raise ValueError("Provide --asin or --asins <file|list>")
     seen, out = set(), []
     for a in items:
         if a not in seen:
             seen.add(a)
             out.append(a)
+    if getattr(args, "limit", 0) < 0:
+        raise ValueError("--limit cannot be negative")
     if getattr(args, "limit", 0):
         out = out[: args.limit]
     return out
 
 
 def cmd_login(args) -> int:
-    cfg = load_config(args.config)
-    from playwright.sync_api import sync_playwright
+    from src.gemini_session import open_normal_login
 
-    use_gemini_profile = bool(getattr(args, "gemini", False))
-    log.info("Opening a browser - sign in to Google (and Amazon if you want), then press Enter here.")
-    with sync_playwright() as pw:
-        if use_gemini_profile:
-            from src.browser import launch_gemini_context
-
-            ctx, _ = launch_gemini_context(pw, cfg, headless=False)
-        else:
-            from src.scraper import launch_context
-
-            ctx, _ = launch_context(pw, cfg, headless=False)
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        from src.gemini_web import DEFAULT_GEMINI_URL
-
-        page.goto(cfg.get("gemini.url", DEFAULT_GEMINI_URL))
-        try:
-            input("Press Enter once you are logged in... ")
-        except EOFError:
-            page.wait_for_timeout(120000)
-        ctx.close()
-    profile_dir = cfg.get("gemini.user_data_dir") if use_gemini_profile \
-        else cfg.get("browser.user_data_dir")
-    log.info("Session stored in %s", profile_dir)
+    profile = open_normal_login(_config(args))
+    print(f"Installed Google Chrome opened with persistent profile: {profile}")
+    print("Sign in to Google and open Gemini in that normal browser window.")
+    print("Close ALL windows using this dedicated profile after sign-in.")
+    print("Then run: python run.py browser-start")
+    print("The profile is reused across runs. Google may still require reauthentication.")
     return 0
 
 
-def cmd_chatgpt_login(args) -> int:
-    """One-time ChatGPT login - saves session to Chrome profile."""
-    from src.chatgpt_web import chatgpt_login
-    cfg = load_config(args.config)
-    return chatgpt_login(cfg)
+def cmd_browser_start(args) -> int:
+    from src.gemini_session import open_automation_chrome
+
+    profile, launched = open_automation_chrome(_config(args))
+    print(f"{'Started' if launched else 'Reusing'} Chrome for Gemini with profile: {profile}")
+    print("Run: python run.py browser-status")
+    print("Chrome stays open after generation finishes.")
+    return 0
 
 
-def cmd_chatgpt_probe(args) -> int:
-    """Discover ChatGPT UI controls with an observational headed browser probe."""
-    from src.chatgpt_probe import run_chatgpt_probe
-    cfg = load_config(args.config)
-    return run_chatgpt_probe(cfg, interactive=bool(args.interactive))
+def cmd_browser_status(args) -> int:
+    from src.gemini_session import browser_status
+
+    result = browser_status(_config(args))
+    print(json.dumps(result, indent=2))
+    if not result["cdp_reachable"]:
+        print("Close the normal sign-in Chrome, then run: python run.py browser-start")
+    return 0
 
 
 def cmd_scrape(args) -> int:
     from src.pipeline import Pipeline
 
-    cfg = load_config(args.config)
-    products = Pipeline(cfg, args.dry_run, args.force).scrape(_asins(args))
-    failed = sorted(a for a, p in products.items() if p.scrape_status != "ok")
+    cfg = _config(args)
+    requested = _asins(args)
+    products = Pipeline(cfg, args.dry_run, args.force).scrape(requested)
+    failed = sorted(a for a in requested if a not in products or products[a].scrape_status != "ok")
     if failed:
         log.error("scrape failed for %d ASIN(s): %s", len(failed), ", ".join(failed))
         return 1
@@ -105,63 +108,47 @@ def cmd_scrape(args) -> int:
 def cmd_generate(args) -> int:
     from src.pipeline import Pipeline
 
-    cfg = load_config(args.config)
-    stats = Pipeline(cfg, args.dry_run, args.force).generate(_asins(args), extra_notes=args.notes or "")
+    cfg = _config(args)
+    requested = _asins(args)
+    selected = [value.strip() for value in args.slots.split(",")] if args.slots else None
+    stats = Pipeline(cfg, args.dry_run, args.force).generate(requested, only_slots=selected, extra_notes=args.notes or "")
     log.info("done: %s", stats)
-    return 0 if not stats.get("failed") else 1
+    return 0 if not stats.get("failed") and stats.get("ok", 0) == len(requested) else 1
 
 
 def cmd_clean(args) -> int:
-    """Retro-clean already-generated bundles through the watermark remover."""
-    import datetime as dt
+    """Reconcile cleanup with image hashes and manual review state."""
+    from src.utils import operation_lock
+    from src.wm_clean import clean_bundle
 
-    from src.utils import iter_real_files, read_json, write_json
-    from src.wm_clean import IMAGE_EXTS, clean_generated_image
-
-    cfg = load_config(args.config)
-    totals: dict[str, int] = {}
-    for asin in _asins(args):
-        adir = Path(cfg.asin_dir(asin))
-        gen_dir = adir / "generated"
-        files = [f for f in iter_real_files(gen_dir) if f.suffix.lower() in IMAGE_EXTS]
-        if not files:
-            log.info("%s: no generated images (run generate first)", asin)
-            continue
-        log.info("%s: watermark-cleaning %d generated image(s)", asin, len(files))
-        manifest = read_json(adir / "manifest.json", {}) or {}
-        changed = False
-        rel_files = {d.get("file"): sid for sid, d in manifest.get("slots", {}).items()}
-        rows: list[dict] = []
-        for f in files:
-            res = clean_generated_image(f, cfg)
-            status = res.get("status", "error")
-            totals[status] = totals.get(status, 0) + 1
-            rows.append({"file": f.name, **res})
-            sid = rel_files.get(f.relative_to(adir).as_posix())
-            if sid is not None:
-                manifest["slots"][sid]["watermark"] = res
-                changed = True
-        write_json(gen_dir / "clean_report.json",
-                   {"asin": asin, "updated": dt.datetime.now().isoformat(timespec="seconds"),
-                    "rows": rows})
-        if changed:
-            manifest.setdefault("stages", {})["watermark"] = {
-                "status": "done",
-                "at": dt.datetime.now().isoformat(timespec="seconds"),
-                "totals": dict(totals),
-            }
-            write_json(adir / "manifest.json", manifest)
-    log.info("clean done: %s", totals)
-    return 0 if not totals.get("error") else 1
+    cfg = _config(args)
+    asins = _asins(args)
+    failed = 0
+    with operation_lock(cfg):
+        for asin in asins:
+            result = clean_bundle(cfg.asin_dir(asin), cfg)
+            log.info("%s cleanup: %s", asin, result)
+            failed += result["failed"]
+    return int(bool(failed))
 
 
 def cmd_all(args) -> int:
     from src.pipeline import Pipeline
 
-    cfg = load_config(args.config)
-    stats = Pipeline(cfg, args.dry_run, args.force).run(_asins(args), extra_notes=args.notes or "")
+    cfg = _config(args)
+    requested = _asins(args)
+    stats = Pipeline(cfg, args.dry_run, args.force).run(requested, extra_notes=args.notes or "")
     log.info("done: %s", stats)
-    return 0 if not stats.get("failed") else 1
+    return 0 if not stats.get("failed") and stats.get("ok", 0) == len(requested) else 1
+
+
+def cmd_status(args) -> int:
+    from src.bot_commands import cmd_status as status
+
+    cfg = _config(args)
+    rows = [status(asin, cfg) for asin in _asins(args)]
+    print(json.dumps(rows[0] if len(rows) == 1 else rows, ensure_ascii=False, indent=2))
+    return int(any(row.get("error") for row in rows))
 
 
 def cmd_probe(args) -> int:
@@ -179,18 +166,17 @@ def cmd_probe(args) -> int:
     """
     import yaml
 
-    from src.backends import backend_name, get_driver
+    from src.gemini_web import GeminiWeb
+    from src.utils import operation_lock
     from src.gemini_web import suggest_selectors
 
-    cfg = load_config(args.config)
-    if getattr(args, "backend", None):
-        cfg.data.setdefault("image", {})["backend"] = args.backend
-    if getattr(args, "url", None):
-        section = "arena" if backend_name(cfg) == "arena_web" else "gemini"
-        cfg.data.setdefault(section, {})["url"] = args.url
-    headless = bool(cfg.get("browser.headless", True)) and not args.headed
-    Driver = get_driver(cfg)
-    with Driver(cfg, headless=headless) as gem:
+    cfg = _config(args)
+    if args.url:
+        cfg.data.setdefault("gemini", {})["url"] = args.url
+        cfg.validate()
+    headless = bool(cfg.get("browser.headless", False)) and not args.interactive
+    log.info("Probe reports include page HTML and screenshots. Keep logs/gemini private.")
+    with operation_lock(cfg), GeminiWeb(cfg, headless=headless) as gem:
         reports = [gem.dump_diagnostics("probe")]
         log.info("probe: url=%s image_count=%s buttons=%d -> %s",
                  reports[0].get("url"), reports[0].get("image_count"),
@@ -239,41 +225,34 @@ def _common(sp: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    p = argparse.ArgumentParser(description="Amazon ASIN -> 8-image compliant bundle (Gemini/ChatGPT web)")
+    p = argparse.ArgumentParser(description="Amazon ASIN -> eight Gemini PNG panels with separate manual review")
     _common(p)
     p.set_defaults(config=None, dry_run=False, headed=False, force=False, limit=0,
                    notes="", asins=None, asin=None)
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    sp = sub.add_parser("login", help="one-time Google login into the persistent profile")
-    _common(sp)
-    sp.add_argument("--gemini", action="store_true",
-                    help="log into the GEMINI own-Chrome profile copy instead of the shared one")
-
-    sp = sub.add_parser("chatgpt-login", help="one-time ChatGPT login into the persistent profile")
-    _common(sp)
-
-    sp = sub.add_parser("chatgpt-probe", help="inspect ChatGPT UI selectors in your signed-in Chrome profile")
-    _common(sp)
-    sp.add_argument("--interactive", action="store_true",
-                    help="pause for manually performed browser steps; probe does not submit prompts")
+    _common(sub.add_parser("login", help="open normal installed Chrome for a persistent Google sign-in"))
+    _common(sub.add_parser("browser-start", help="start attachable Chrome with that same dedicated profile"))
+    _common(sub.add_parser("browser-status", help="check local Chrome debugger availability without accessing cookies"))
 
     for name, helptext in (("scrape", "crawl products + download base images"),
                            ("generate", "build prompts + generate 8 images"),
                            ("all", "scrape + generate")):
-        _common(sub.add_parser(name, help=helptext))
+        stage = sub.add_parser(name, help=helptext)
+        _common(stage)
+        if name == "generate":
+            stage.add_argument("--slots", help="comma-separated canonical slot IDs to generate")
 
     _common(sub.add_parser("one", help="single ASIN, full pipeline"))
-    _common(sub.add_parser("clean", help="pass generated images through the watermark remover"))
+    _common(sub.add_parser("clean", help="clean recorded generated images and invalidate changed approvals"))
+    _common(sub.add_parser("status", help="show technical completion and manual review separately"))
 
     sp = sub.add_parser("probe", help="dump Gemini page diagnostics + suggested selectors (for /images etc.)")
     _common(sp)
     sp.add_argument("--interactive", action="store_true",
                     help="headed: click around in the browser, press Enter between dumps")
     sp.add_argument("--url", default=None,
-                    help="page to probe (default: the active backend's url, e.g. https://gemini.google.com/images)")
-    sp.add_argument("--backend", default=None,
-                    help="which image backend to probe: gemini_web (default) | arena_web")
+                    help="Gemini HTTPS URL to probe (default: gemini.url)")
     sp.add_argument("--steps", action="store_true",
                     help="capture one tagged dump per UI action (home/attach/model picker/aspect/image)")
     return p
@@ -283,17 +262,13 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     setup_logging(log_file=Path("logs/run.log"))
 
-    if args.headed:
-        import os
-
-        os.environ["HEADED"] = "1"
     try:
         if args.cmd == "login":
             return cmd_login(args)
-        if args.cmd == "chatgpt-login":
-            return cmd_chatgpt_login(args)
-        if args.cmd == "chatgpt-probe":
-            return cmd_chatgpt_probe(args)
+        if args.cmd == "browser-start":
+            return cmd_browser_start(args)
+        if args.cmd == "browser-status":
+            return cmd_browser_status(args)
         if args.cmd == "scrape":
             return cmd_scrape(args)
         if args.cmd == "generate":
@@ -302,6 +277,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_all(args)
         if args.cmd == "clean":
             return cmd_clean(args)
+        if args.cmd == "status":
+            return cmd_status(args)
         if args.cmd == "probe":
             return cmd_probe(args)
     except KeyboardInterrupt:
@@ -314,6 +291,9 @@ def main(argv: list[str] | None = None) -> int:
                       "  python -m playwright install chromium")
             return 2
         log.error("missing dependency: %s", exc)
+        return 2
+    except (ValueError, FileNotFoundError, ConfigError) as exc:
+        log.error("input error: %s", exc)
         return 2
     except Exception:  # noqa: BLE001
         log.error("fatal:\n%s", traceback.format_exc())

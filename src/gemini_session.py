@@ -1,0 +1,153 @@
+"""Persistent, operator-owned Google Chrome profile for Gemini.
+
+Google sign-in happens in normal installed Chrome, never in a Playwright
+controlled browser. The same dedicated profile is then used for an explicitly
+launched loopback-only debugging session.
+
+No Google cookies, tokens, or passwords are read, copied, exported or deleted.
+A saved session can still expire or be revoked by Google.
+"""
+from __future__ import annotations
+
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+import urllib.request
+from pathlib import Path
+from urllib.parse import urlsplit
+
+from .browser import _gemini_cdp_endpoint, chrome_user_data_dir
+from .config import Config
+
+
+def dedicated_profile_dir(cfg: Config) -> Path:
+    """Return the one persistent Gemini profile without changing its contents."""
+    configured = cfg.get("gemini.user_data_dir", ".browser-profile-gemini")
+    if not isinstance(configured, str) or not configured.strip():
+        raise ValueError("Set gemini.user_data_dir to a stable, dedicated Chrome profile path.")
+    raw = cfg.resolve(configured).expanduser()
+    if raw.is_symlink():
+        raise ValueError("The Gemini profile directory cannot be a symbolic link.")
+    profile = raw.resolve()
+    personal = chrome_user_data_dir().expanduser().resolve()
+    scraper = cfg.resolve(cfg.get("browser.user_data_dir", ".browser-profile")).expanduser().resolve()
+    if (profile == personal or profile.is_relative_to(personal)
+            or personal.is_relative_to(profile)
+            or profile == scraper or profile.is_relative_to(scraper)
+            or scraper.is_relative_to(profile)):
+        raise ValueError("Gemini needs a dedicated profile, not personal Chrome or scraper data.")
+    return profile
+
+
+def installed_chrome(cfg: Config) -> Path:
+    """Find real installed Google Chrome, never Playwright Chromium."""
+    configured = str(cfg.get("gemini.chrome_executable_path") or "").strip()
+    if configured:
+        candidate = Path(configured).expanduser()
+        if candidate.is_file():
+            return candidate.resolve()
+        raise FileNotFoundError(f"Installed Google Chrome not found: {candidate}")
+    candidates = []
+    if sys.platform == "win32":
+        for env in ("PROGRAMFILES", "PROGRAMFILES(X86)", "LOCALAPPDATA"):
+            if os.environ.get(env):
+                candidates.append(Path(os.environ[env]) / "Google" / "Chrome" / "Application" / "chrome.exe")
+        binary = shutil.which("chrome.exe")
+    elif sys.platform == "darwin":
+        candidates += [Path("/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"),
+                       Path.home() / "Applications/Google Chrome.app/Contents/MacOS/Google Chrome"]
+        binary = shutil.which("google-chrome")
+    else:
+        binary = next((path for name in ("google-chrome-stable", "google-chrome")
+                       if (path := shutil.which(name))), None)
+    if binary:
+        candidates.append(Path(binary))
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate.resolve()
+    raise FileNotFoundError(
+        "Install Google Chrome and set gemini.chrome_executable_path. "
+        "Playwright Chromium is not used for Google sign-in."
+    )
+
+
+def cdp_reachable(endpoint: str) -> bool:
+    """Query the local Chrome debugging version, never authentication details."""
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
+    try:
+        with opener.open(endpoint.rstrip("/") + "/json/version", timeout=1) as response:
+            doc = json.loads(response.read(65537))
+            return isinstance(doc, dict) and bool(doc.get("webSocketDebuggerUrl"))
+    except (OSError, ValueError):
+        return False
+
+
+def _launch(args: list[str]) -> None:
+    try:
+        subprocess.Popen(args, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, close_fds=True, start_new_session=True)
+    except OSError as exc:
+        raise RuntimeError(f"Unable to start Google Chrome: {exc}") from exc
+
+
+def open_normal_login(cfg: Config) -> Path:
+    """Open real Chrome for human sign-in with no automation/debugging switches."""
+    if cfg.get("gemini.browser_mode", "existing") != "existing":
+        raise ValueError("Set gemini.browser_mode: existing before running login.")
+    endpoint = _gemini_cdp_endpoint(cfg)
+    if cdp_reachable(endpoint):
+        raise RuntimeError("Close the automation Chrome windows before using normal Chrome login.")
+    profile = dedicated_profile_dir(cfg)
+    executable = installed_chrome(cfg)
+    profile.mkdir(parents=True, exist_ok=True)
+    _launch([str(executable), f"--user-data-dir={profile}",
+             "--new-window", "https://gemini.google.com/images"])
+    return profile
+
+
+def open_automation_chrome(cfg: Config) -> tuple[Path, bool]:
+    """Explicitly launch an attachable Chrome reusing the normal login profile."""
+    if cfg.get("gemini.browser_mode", "existing") != "existing":
+        raise ValueError("Set gemini.browser_mode: existing before browser-start.")
+    endpoint = _gemini_cdp_endpoint(cfg)
+    parsed = urlsplit(endpoint)
+    if parsed.hostname not in ("127.0.0.1", "localhost"):
+        raise ValueError("The built-in launcher requires an IPv4 loopback debugging address.")
+    profile = dedicated_profile_dir(cfg)
+    if cdp_reachable(endpoint):
+        return profile, False
+    executable = installed_chrome(cfg)
+    profile.mkdir(parents=True, exist_ok=True)
+    _launch([str(executable), f"--user-data-dir={profile}",
+             "--remote-debugging-address=127.0.0.1",
+             f"--remote-debugging-port={parsed.port}",
+             "--new-window", "https://gemini.google.com/images"])
+    deadline = time.monotonic() + 8
+    while time.monotonic() < deadline:
+        if cdp_reachable(endpoint):
+            return profile, True
+        time.sleep(0.25)
+    raise RuntimeError(
+        "Chrome did not enable local debugging. Close ALL normal Chrome windows "
+        "using this dedicated profile, then run browser-start again. "
+        "The saved profile and session were not deleted."
+    )
+
+
+def browser_status(cfg: Config) -> dict:
+    profile = dedicated_profile_dir(cfg)
+    endpoint = _gemini_cdp_endpoint(cfg)
+    return {
+        "profile": str(profile),
+        "profile_exists": profile.is_dir(),
+        "cdp_endpoint": endpoint,
+        "cdp_reachable": cdp_reachable(endpoint),
+        "google_authentication": "unverified",
+    }

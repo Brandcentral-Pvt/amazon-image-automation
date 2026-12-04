@@ -1,0 +1,434 @@
+import { render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { MemoryRouter } from "react-router-dom";
+import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
+import type { ReactElement } from "react";
+import { SessionProvider } from "../context";
+import { CONNECTION_KEY, storeConnection } from "../lib/api";
+import { ConnectionScreen } from "../components/Connection";
+import { GenerationPage } from "../pages/Generation";
+import { SettingsPage } from "../pages/Settings";
+import { SlotWorkspace } from "../pages/Asins";
+import { ImageCard } from "../components/Images";
+import { JobsPanel, jobActions } from "../components/Jobs";
+import { Tabs } from "../components/Tabs";
+import type { Settings, Slot } from "../types";
+import { useState } from "react";
+import App from "../App";
+
+const reply = (data: unknown, status = 200) =>
+  new Response(
+    JSON.stringify({
+      success: status < 400,
+      data: status < 400 ? data : null,
+      error: status >= 400 ? data : null,
+    }),
+    { status, headers: { "Content-Type": "application/json" } },
+  );
+function mount(element: ReactElement, path = "/", connected = true) {
+  if (connected)
+    storeConnection({
+      url: "http://127.0.0.1:8000",
+      token: "local-test-token",
+    });
+  const client = new QueryClient({
+    defaultOptions: { queries: { retry: false, gcTime: 0 } },
+  });
+  return render(
+    <QueryClientProvider client={client}>
+      <SessionProvider>
+        <MemoryRouter initialEntries={[path]}>{element}</MemoryRouter>
+      </SessionProvider>
+    </QueryClientProvider>,
+  );
+}
+
+const settings: Settings = {
+  generation: { provider: "gemini" },
+  gemini: {
+    browserMode: "existing",
+    cdpUrl: "http://127.0.0.1:9222",
+    maxReferenceImages: 6,
+    attachReferencesEverySlot: false,
+    slotRetries: 1,
+    generationTimeoutSec: 180,
+    uploadWaitSec: 20,
+    betweenSlotsSec: [15, 30],
+    newChatPerSlot: false,
+    aspectRatio: "3:4",
+  },
+  studio: { panelWidth: 1536, panelHeight: 2048, panelCount: 8 },
+  scraper: {
+    domain: "amazon.in",
+    locale: "en-IN",
+    maxGalleryImages: 12,
+    minImagePx: 500,
+    scrollPasses: 4,
+    pageTimeoutMs: 45000,
+    delayBetweenAsins: [4, 9],
+  },
+  watermark: {
+    enabled: false,
+    engineDir: "",
+    python: "",
+    model: "",
+    device: "cpu",
+    threads: 0,
+    timeoutSec: 180,
+  },
+  output: { root: "output", keepBaseImages: true },
+};
+const slot: Slot = {
+  id: "01_hero_white",
+  order: 1,
+  title: "Hero image",
+  intent: "",
+  targetFile: "01_hero_white.png",
+  source: "aiie",
+  status: "completed",
+  imageUrl: "/api/asins/B012345678/slots/01_hero_white/image",
+  watermarkStatus: "disabled",
+  reviewStatus: "pending",
+};
+
+it("requires a successful authenticated connection before saving credentials", async () => {
+  const fetcher = vi
+    .fn()
+    .mockResolvedValueOnce(reply("Invalid token", 401))
+    .mockResolvedValueOnce(reply({}));
+  vi.stubGlobal("fetch", fetcher);
+  const user = userEvent.setup();
+  mount(<ConnectionScreen />, "/", false);
+  await user.type(screen.getByLabelText("API token"), "local-test-token");
+  await user.click(screen.getByRole("button", { name: "Connect workspace" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Invalid token");
+  expect(sessionStorage.getItem(CONNECTION_KEY)).toBeNull();
+  await user.click(screen.getByRole("button", { name: "Connect workspace" }));
+  await waitFor(() =>
+    expect(sessionStorage.getItem(CONNECTION_KEY)).toContain(
+      "local-test-token",
+    ),
+  );
+});
+
+it("queues selected generation slots and creative notes using the actual API payload", async () => {
+  const requests: { path: string; body: unknown }[] = [];
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((path: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        requests.push({ path, body: JSON.parse(init.body as string) });
+        return Promise.resolve(reply({ jobId: "job-real" }));
+      }
+      return Promise.resolve(reply([]));
+    }),
+  );
+  const user = userEvent.setup();
+  mount(<GenerationPage />, "/generation?asins=B012345678");
+  await user.click(screen.getByRole("checkbox", { name: /Back view/ }));
+  await user.type(
+    screen.getByLabelText("Creative notes"),
+    "Use a neutral studio background",
+  );
+  await user.click(
+    screen.getByRole("button", { name: "Queue Gemini generation" }),
+  );
+  expect(
+    await screen.findByText(/Generation queued as job-real/),
+  ).toBeInTheDocument();
+  expect(requests[0].path.endsWith("/api/generate")).toBe(true);
+  const body = requests[0].body as {
+    asins: string[];
+    notes: string;
+    onlySlots: string[];
+    force: boolean;
+  };
+  expect(body.asins).toEqual(["B012345678"]);
+  expect(body.notes).toBe("Use a neutral studio background");
+  expect(body.onlySlots).toHaveLength(7);
+  expect(body.onlySlots).not.toContain("02_back_view");
+  expect(body.force).toBe(false);
+});
+
+it("shows generation rejection instead of reporting a successful job", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((_path: string, init: RequestInit) =>
+      Promise.resolve(
+        init.method === "POST"
+          ? reply("Product reference images are required", 422)
+          : reply([]),
+      ),
+    ),
+  );
+  const user = userEvent.setup();
+  mount(<GenerationPage />, "/generation?asins=B012345678");
+  await user.click(
+    screen.getByRole("button", { name: "Queue Gemini generation" }),
+  );
+  expect(await screen.findByRole("alert")).toHaveTextContent(
+    "Product reference images are required",
+  );
+  expect(screen.queryByText(/Generation queued/)).not.toBeInTheDocument();
+});
+
+it("sends jobId and waits for server state when pausing a real job", async () => {
+  let status = "running";
+  let control: unknown;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((_path: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        control = JSON.parse(init.body as string);
+        status = "pausing";
+        return Promise.resolve(reply({}));
+      }
+      return Promise.resolve(
+        reply([
+          {
+            id: "job-a",
+            kind: "generate",
+            asin: "B012345678",
+            asins: ["B012345678"],
+            status,
+            progress: 25,
+            slotsCompleted: 2,
+            slotsFailed: 0,
+            slotsTotal: 8,
+            createdAt: "2026-12-01T09:00:00Z",
+          },
+        ]),
+      );
+    }),
+  );
+  const user = userEvent.setup();
+  mount(<JobsPanel />);
+  await user.click(await screen.findByRole("button", { name: "pause job-a" }));
+  await waitFor(() =>
+    expect(control).toEqual({ jobId: "job-a", action: "pause" }),
+  );
+  expect(
+    await screen.findByText("Pauses after the current image finishes."),
+  ).toBeInTheDocument();
+  expect(jobActions("pausing")).toEqual([]);
+  expect(jobActions("paused")).toEqual(["resume", "cancel"]);
+  expect(jobActions("interrupted")).toEqual(["retry"]);
+});
+
+it("loads current settings and persists changed values rather than acknowledging locally", async () => {
+  let stored = structuredClone(settings);
+  let posted: unknown;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((_path: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        posted = JSON.parse(init.body as string);
+        stored = (posted as { settings: Settings }).settings;
+      }
+      return Promise.resolve(reply(stored));
+    }),
+  );
+  const user = userEvent.setup();
+  mount(<SettingsPage />);
+  const timeout = await screen.findByLabelText("Generation timeout (seconds)");
+  expect(timeout).toHaveValue(180);
+  await user.clear(timeout);
+  await user.type(timeout, "240");
+  await user.click(screen.getByRole("tab", { name: "Image output" }));
+  expect(screen.getByLabelText("Output width (pixels)")).toHaveValue(1536);
+  await user.click(screen.getByRole("tab", { name: "Storage" }));
+  const retainedReferences = screen.getByRole("checkbox", {
+    name: /Keep original reference images/,
+  });
+  expect(retainedReferences).toBeChecked();
+  expect(retainedReferences).toBeDisabled();
+  await user.click(screen.getByRole("button", { name: "Save settings" }));
+  expect(
+    await screen.findByText("Settings saved to the server configuration."),
+  ).toBeInTheDocument();
+  expect(
+    (posted as { settings: Settings }).settings.gemini.generationTimeoutSec,
+  ).toBe(240);
+  expect(screen.getByRole("button", { name: "Save settings" })).toBeDisabled();
+});
+
+it("records a selected image review separately from technical completion", async () => {
+  let mutation: { url: string; body: unknown } | undefined;
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string, init: RequestInit) => {
+      if (init.method === "POST") {
+        mutation = { url, body: JSON.parse(init.body as string) };
+        return Promise.resolve(reply({}));
+      }
+      return Promise.resolve(
+        new Response(new Blob(["pixels"], { type: "image/png" }), {
+          headers: { "Content-Type": "image/png" },
+        }),
+      );
+    }),
+  );
+  const user = userEvent.setup();
+  mount(
+    <SlotWorkspace
+      asin="B012345678"
+      slots={[slot]}
+      pending={false}
+      onRefresh={() => {}}
+    />,
+  );
+  await user.click(
+    screen.getByRole("checkbox", { name: "Select Hero image for review" }),
+  );
+  await user.type(
+    screen.getByLabelText("Review notes"),
+    "Product matches the reference.",
+  );
+  await user.click(screen.getByRole("button", { name: "Approve" }));
+  expect(await screen.findByText("1 image(s) approved.")).toBeInTheDocument();
+  expect(mutation?.url.endsWith("/api/asins/B012345678/review")).toBe(true);
+  expect(mutation?.body).toEqual({
+    approved: true,
+    notes: "Product matches the reference.",
+    slot_ids: ["01_hero_white"],
+  });
+});
+
+it("revokes authenticated image object URLs when a preview unmounts", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn().mockResolvedValue(
+      new Response(new Blob(["pixels"], { type: "image/png" }), {
+        headers: { "Content-Type": "image/png" },
+      }),
+    ),
+  );
+  const view = mount(<ImageCard asin="B012345678" slot={slot} />);
+  expect(await screen.findByRole("link", { name: "Download" })).toHaveAttribute(
+    "href",
+    "blob:test-image",
+  );
+  view.unmount();
+  expect(URL.revokeObjectURL).toHaveBeenCalledWith("blob:test-image");
+});
+
+it("moves keyboard focus and selected tab with arrow keys", async () => {
+  function TestTabs() {
+    const [value, setValue] = useState("a");
+    return (
+      <Tabs
+        label="Settings"
+        tabs={[
+          { id: "a", label: "Gemini" },
+          { id: "b", label: "Storage" },
+        ]}
+        value={value}
+        onChange={setValue}
+      />
+    );
+  }
+  const user = userEvent.setup();
+  render(<TestTabs />);
+  screen.getByRole("tab", { name: "Gemini" }).focus();
+  await user.keyboard("{ArrowRight}");
+  expect(screen.getByRole("tab", { name: "Storage" })).toHaveAttribute(
+    "aria-selected",
+    "true",
+  );
+  expect(screen.getByRole("tab", { name: "Storage" })).toHaveFocus();
+});
+
+function emptyApi(url: string) {
+  if (url.endsWith("/api/settings")) return reply(settings);
+  if (url.endsWith("/api/health"))
+    return reply({
+      scraper: { status: "unverified", detail: "No live scrape performed." },
+      gemini: {
+        status: "unreachable",
+        detail: "Local debugging endpoint unavailable.",
+        authentication: "unverified",
+        browserMode: "existing",
+        cdpReachable: false,
+      },
+      watermark: { status: "disabled", detail: "Disabled in configuration." },
+      storage: { status: "healthy", freeBytes: 10000, totalBytes: 20000 },
+      jobs: { active: 0, queued: 0, workerRunning: true },
+    });
+  if (url.endsWith("/api/stats"))
+    return reply({
+      totalASINs: 0,
+      totalImagesGenerated: 0,
+      reviewPending: 0,
+      reviewApproved: 0,
+    });
+  return reply([]);
+}
+
+it("renders and navigates every operational route without placeholder data", async () => {
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string) => Promise.resolve(emptyApi(url))),
+  );
+  const user = userEvent.setup();
+  mount(<App />, "/dashboard");
+  expect(
+    await screen.findByRole("heading", {
+      name: "Product imagery, under control.",
+    }),
+  ).toBeInTheDocument();
+  for (const [link, heading] of [
+    ["ASIN workspace", "ASIN workspace"],
+    ["Generation", "Build the product image set"],
+    ["Image library", "Inspect every detail"],
+    ["Watermark checks", "Watermark checks"],
+    ["Settings", "Configure your workflow"],
+    ["Operator guide", "Run, inspect, improve"],
+  ]) {
+    await user.click(screen.getByRole("link", { name: link }));
+    expect(
+      await screen.findByRole("heading", { level: 1, name: heading }),
+    ).toBeInTheDocument();
+  }
+  expect(screen.queryByText("Demo product")).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button", { name: "Disconnect server" }));
+  expect(
+    await screen.findByRole("heading", { name: "Connect to your server" }),
+  ).toBeInTheDocument();
+  expect(sessionStorage.getItem(CONNECTION_KEY)).toBeNull();
+});
+
+it("opens mobile navigation, closes on route change, and restores focus on Escape", async () => {
+  vi.stubGlobal(
+    "matchMedia",
+    vi.fn((query: string) => ({
+      matches: true,
+      media: query,
+      addEventListener: vi.fn(),
+      removeEventListener: vi.fn(),
+    })),
+  );
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string) => Promise.resolve(emptyApi(url))),
+  );
+  const user = userEvent.setup();
+  mount(<App />, "/dashboard");
+  expect(
+    screen.queryByRole("navigation", { name: "Main navigation" }),
+  ).not.toBeInTheDocument();
+  const trigger = screen.getByRole("button", { name: "Open navigation" });
+  await user.click(trigger);
+  expect(
+    screen.getByRole("dialog", { name: "Workspace navigation" }),
+  ).toHaveAttribute("aria-modal", "true");
+  await user.click(screen.getByRole("link", { name: "Operator guide" }));
+  expect(
+    await screen.findByRole("heading", { name: "Run, inspect, improve" }),
+  ).toBeInTheDocument();
+  expect(trigger).toHaveAttribute("aria-expanded", "false");
+  await user.click(trigger);
+  await user.keyboard("{Escape}");
+  expect(trigger).toHaveAttribute("aria-expanded", "false");
+  expect(trigger).toHaveFocus();
+  expect(document.body.style.overflow).toBe("");
+});

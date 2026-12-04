@@ -1,528 +1,717 @@
-"""REST API server for the Amazon Image Automation backend.
+"""Authenticated local API and durable jobs for the Gemini image pipeline.
 
-Wraps the existing CLI pipeline (run.py / bot.py) so the Next.js dashboard
-can read real data and trigger pipeline actions over HTTP.
-
-Endpoints (all under /api):
-  GET    /api/asins                     list ASINs with optional filters
-  GET    /api/asins/{asin}              single ASIN detail
-  POST   /api/asins                     add ASINs to scrape
-  GET    /api/asins/{asin}/slots        slot-level detail for one ASIN
-  GET    /api/asins/{asin}/slots/{slot}/image  signed image URL
-  POST   /api/generate                  start a generation job
-  GET    /api/jobs/{jobId}              job status
-  GET    /api/jobs                      list all jobs
-  POST   /api/jobs/control              pause/resume/cancel/retry a job
-  GET    /api/watermark/jobs            watermark job list
-  POST   /api/watermark/clean           run watermark cleanup
-  GET    /api/stats                     pipeline stats
-  GET    /api/health                    system health
-  GET    /api/settings                  current settings
-  POST   /api/settings                  save settings
+Run with ``python -m src.api_server``. The default listener is loopback only.
+The dashboard uses a bearer token from API_TOKEN or the local .api-token file.
 """
-
 from __future__ import annotations
 
-import asyncio
+import csv
 import json
+import logging
+import mimetypes
 import os
-import uuid
+import re
+import secrets
+import shutil
+import threading
+import urllib.error
+import urllib.request
+from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable, Literal
 
-from fastapi import BackgroundTasks, FastAPI, HTTPException
+from fastapi import Depends, FastAPI, HTTPException, Query, Request
+from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse
-from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel
+from fastapi.responses import FileResponse, JSONResponse
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+from filelock import Timeout
+from pydantic import Field, field_validator
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
-PROJECT_ROOT = Path(__file__).resolve().parent.parent
-import sys
+from .api_settings import SettingsUpdate, StrictModel, persist_settings, public_settings, validate_cdp_url
+from .config import Config, load_config
+from .jobs import JobConflict, JobManager, UNFINISHED, public_job, utc_now
+from .pipeline import Pipeline, write_bundle_index
+from .provenance import current_proof as _current_proof
+from .prompt_gallery import SLOT_IDS
+from .utils import PROJECT_ROOT, image_fingerprint, operation_lock as pipeline_lock, read_json, sha256_file, verify_generated_image, write_json
+from .wm_clean import _engine_dir, _resolve_model, clean_generated_image
 
-sys.path.insert(0, str(PROJECT_ROOT))
-
-from src.config import load_config  # noqa: E402
-from src.pipeline import Pipeline  # noqa: E402
-from src.tracker import build_tracker  # noqa: E402
-from src.utils import read_json, write_json, log  # noqa: E402
-
-
-# --------------------------------------------------------------------------- app
-
-app = FastAPI(title="Amazon Image Automation API", version="1.0.0")
-
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=True,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-OUTPUT_ROOT = (PROJECT_ROOT / "output").resolve()
-JOBS: dict[str, dict[str, Any]] = {}   # in-memory job registry (dev); Redis later
+log = logging.getLogger("amz.api")
+ASIN_PATTERN = re.compile(r"^[A-Z0-9]{10}$")
+SLOT_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,79}$")
+IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
+bearer = HTTPBearer(auto_error=False)
 
 
-# --------------------------------------------------------------------------- helpers
-
-def _cfg() -> Any:
-    return load_config()
-
-
-def _tracking_rows() -> list[dict[str, Any]]:
-    path = PROJECT_ROOT / "data" / "tracking.csv"
-    if not path.exists():
-        return []
-    import csv
-    with path.open(newline="", encoding="utf-8") as fh:
-        reader = csv.DictReader(fh)
-        return list(reader)
-
-
-def _asin_status_map() -> dict[str, dict[str, Any]]:
-    out: dict[str, dict[str, Any]] = {}
-    for row in _tracking_rows():
-        out[row["asin"]] = row
-    return out
-
-
-def _manifest(asin: str) -> dict[str, Any] | None:
-    adir = OUTPUT_ROOT / asin
-    mp = adir / "manifest.json"
-    if not mp.exists():
-        return None
-    return read_json(mp, {})
-
-
-def _product(asin: str) -> dict[str, Any] | None:
-    adir = OUTPUT_ROOT / asin
-    pp = adir / "product.json"
-    if not pp.exists():
-        return None
-    return read_json(pp, {})
-
-
-def _utc() -> str:
-    return datetime.now(timezone.utc).isoformat()
-
-
-def api_ok(data: Any = None, message: str = "") -> dict[str, Any]:
+def api_ok(data: Any = None, message: str = "") -> dict:
     return {"success": True, "data": data, "error": None, "message": message}
 
 
-def api_err(error: str, message: str = "") -> dict[str, Any]:
-    return {"success": False, "data": None, "error": error, "message": message}
+def api_error(message: str, status: int = 400) -> JSONResponse:
+    return JSONResponse(status_code=status,
+                        content={"success": False, "data": None, "error": message, "message": message})
 
 
-# --------------------------------------------------------------------------- models
-
-class AddASINsRequest(BaseModel):
-    asins: list[str]
-
-
-class GenerateRequest(BaseModel):
-    asins: list[str]
-    notes: str = ""
+def normalize_asin(value: str) -> str:
+    if not isinstance(value, str) or not ASIN_PATTERN.fullmatch(value.strip().upper()):
+        raise ValueError("ASIN must contain exactly 10 letters or digits.")
+    return value.strip().upper()
 
 
-class JobControlRequest(BaseModel):
-    action: str  # pause | resume | cancel | retry
-    asin: str | None = None
-    slot_id: str | None = None
+def normalize_slot(value: str) -> str:
+    if not isinstance(value, str) or not SLOT_PATTERN.fullmatch(value):
+        raise ValueError("Slot ID must contain only letters, digits, underscores or hyphens.")
+    return value
 
 
-class SettingsRequest(BaseModel):
-    settings: dict[str, Any]
+class ASINRequest(StrictModel):
+    asins: list[str] = Field(min_length=1, max_length=1000)
+
+    @field_validator("asins")
+    @classmethod
+    def valid_asins(cls, values):
+        return list(dict.fromkeys(normalize_asin(value) for value in values))
 
 
-# --------------------------------------------------------------------------- ASINs
+class GenerateRequest(ASINRequest):
+    notes: str = Field(default="", max_length=10000)
+    onlySlots: list[str] | None = Field(default=None, min_length=1, max_length=8)
+    force: bool = False
 
-@app.get("/api/asins")
-def list_asins(search: str | None = None, status: str | None = None,
-               brand: str | None = None, date_from: str | None = None,
-               date_to: str | None = None):
-    rows = _tracking_rows()
-    result = []
-    for row in rows:
-        asin = row.get("asin", "")
-        title = row.get("product_title", "") or ""
-        b = row.get("brand", "") or ""
-        slots_done = row.get("slots_done", "0/8")
-        try:
-            completed = int(slots_done.split("/")[0]) if "/" in slots_done else 0
-        except ValueError:
-            completed = 0
-        try:
-            total = int(slots_done.split("/")[1]) if "/" in slots_done else 8
-        except ValueError:
-            total = 8
-        created = row.get("updated_at", "")
-        st = (row.get("status") or "pending").lower()
-
-        if search and search.lower() not in (asin + " " + title).lower():
-            continue
-        if status and st != status.lower():
-            continue
-        if brand and b.lower() != brand.lower():
-            continue
-        if date_from and created < date_from:
-            continue
-        if date_to and created > date_to:
-            continue
-
-        result.append({
-            "asin": asin,
-            "title": title,
-            "brand": b,
-            "category": "",
-            "price": None,
-            "currency": None,
-            "imageCount": int(row.get("base_images_found") or 0),
-            "status": st,
-            "createdAt": created,
-            "updatedAt": created,
-            "lastError": row.get("error") or None,
-            "slotsCompleted": completed,
-            "slotsTotal": total,
-        })
-    return api_ok(result)
+    @field_validator("onlySlots")
+    @classmethod
+    def valid_slots(cls, values):
+        return list(dict.fromkeys(normalize_slot(value) for value in values)) if values else values
 
 
-@app.get("/api/asins/{asin}")
-def get_asin(asin: str):
-    row = _asin_status_map().get(asin.upper())
-    if not row:
-        # try manifest directly
-        m = _manifest(asin)
-        if not m:
-            raise HTTPException(status_code=404, detail="ASIN not found")
-        row = {
-            "asin": asin,
-            "product_title": m.get("product", {}).get("title", ""),
-            "brand": m.get("product", {}).get("brand", ""),
-            "base_images_found": 0,
-            "slots_done": "0/8",
-            "updated_at": m.get("updated_at", ""),
-            "status": "partial",
-            "error": "",
-        }
-    p = _product(asin)
-    slots_done = row.get("slots_done", "0/8")
+class JobControlRequest(StrictModel):
+    jobId: str = Field(min_length=1, max_length=80, pattern=r"^job-[a-f0-9]+$")
+    action: Literal["pause", "resume", "cancel", "retry"]
+
+
+class SettingsRequest(StrictModel):
+    settings: SettingsUpdate
+
+
+class ReviewRequest(StrictModel):
+    approved: bool
+    notes: str = Field(default="", max_length=2000)
+    slot_ids: list[str] | None = Field(default=None, min_length=1, max_length=8)
+
+    @field_validator("slot_ids")
+    @classmethod
+    def valid_slots(cls, values):
+        return list(dict.fromkeys(normalize_slot(value) for value in values)) if values else values
+
+
+def _safe_detail(value: Any) -> str:
+    text = str(value or "")[:1500]
+    text = re.sub(r"(?i)\bBearer\s+[A-Za-z0-9._~+/=-]+", "Bearer [redacted]", text)
+    text = re.sub(r"(?i)(authorization|api[_-]?key|token|password)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", text)
+    text = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[redacted]@", text)
+    return text
+
+
+def _asin_dir(cfg: Config, asin: str) -> Path:
+    asin = normalize_asin(asin)
+    root = cfg.out_root().resolve()
+    path = (root / asin).resolve()
+    if not path.is_relative_to(root) or path == root:
+        raise ValueError("ASIN directory is outside the configured output directory.")
+    return path
+
+
+def _manifest(cfg: Config, asin: str) -> dict:
+    directory = _asin_dir(cfg, asin)
+    path = directory / "manifest.json"
+    if path.is_symlink() or not path.resolve().is_relative_to(directory):
+        raise ValueError("Manifest path is outside its ASIN directory.")
+    result = read_json(path, {})
+    return result if isinstance(result, dict) else {}
+
+
+def _product(cfg: Config, asin: str) -> dict:
+    directory = _asin_dir(cfg, asin)
+    path = directory / "product.json"
+    if path.is_symlink() or not path.resolve().is_relative_to(directory):
+        raise ValueError("Product path is outside its ASIN directory.")
+    result = read_json(path, {})
+    return result if isinstance(result, dict) else {}
+
+
+def _image_path(cfg: Config, asin: str, slot: dict) -> Path | None:
+    filename = slot.get("file")
+    if not isinstance(filename, str) or not filename or "\\" in filename:
+        return None
+    candidate = Path(filename)
+    if candidate.is_absolute() or any(part in {".", ".."} or part.startswith(".") for part in candidate.parts):
+        return None
+    if len(candidate.parts) == 1:
+        candidate = Path("generated") / candidate
+    if len(candidate.parts) != 2 or candidate.parts[0] != "generated" or candidate.suffix.lower() not in IMAGE_EXTENSIONS:
+        return None
+    directory = _asin_dir(cfg, asin)
+    path = (directory / candidate).resolve()
+    if not path.is_relative_to(directory / "generated") or not path.is_file():
+        return None
+    return path
+
+
+def _digest(path: Path) -> str:
+    # Timestamps can be restored, and Windows ctime is creation time.
+    # Always read the bytes before reusing expensive decoded image checks.
+    return sha256_file(path)
+
+
+@lru_cache(maxsize=2048)
+def _checked_image(path: str, digest: str, width: int, height: int) -> dict:
     try:
-        completed = int(slots_done.split("/")[0]) if "/" in slots_done else 0
-    except ValueError:
-        completed = 0
-    try:
-        total = int(slots_done.split("/")[1]) if "/" in slots_done else 8
-    except ValueError:
-        total = 8
-    st = (row.get("status") or "pending").lower()
-    return api_ok({
-        "asin": asin,
-        "title": (p.get("title") if p else row.get("product_title", "")) or "",
-        "brand": (p.get("brand") if p else row.get("brand", "")) or "",
-        "category": (p.get("category") if p else "") or "",
-        "price": (p.get("price") if p else None),
-        "currency": None,
-        "imageCount": int(row.get("base_images_found") or 0),
-        "status": st,
-        "createdAt": row.get("updated_at", ""),
-        "updatedAt": row.get("updated_at", ""),
-        "lastError": row.get("error") or None,
-        "slotsCompleted": completed,
-        "slotsTotal": total,
-    })
+        return verify_generated_image(path, targets=[width / height],
+                                      expected_size=(width, height), expected_format="PNG")
+    except (OSError, ValueError) as exc:
+        return {"ok": False, "reason": f"Image validation failed: {exc}"}
 
 
-@app.post("/api/asins")
-def add_asins(req: AddASINsRequest):
-    cfg = _cfg()
-    pipe = Pipeline(cfg, dry_run=False, force=False)
-    pipe.scrape(req.asins)
-    return api_ok(message=f"Scrape queued for {len(req.asins)} ASIN(s)")
+def _technical_state(cfg: Config, slot: dict, path: Path | None, source_current: bool,
+                     expected_input: str | None) -> tuple[str, str]:
+    state = slot.get("status", "pending")
+    if state == "failed":
+        return "failed", _safe_detail(slot.get("error"))
+    if not source_current and state != "pending":
+        return "stale", "The source scrape is not current. Scrape and generate this ASIN again."
+    if state != "ok":
+        return (state if state in {"pending", "generating", "stale", "failed"} else "pending", _safe_detail(slot.get("error")))
+    if not path:
+        return "failed", "The generated file is missing or outside its permitted directory."
+    if not all(slot.get(key) for key in ("file_sha256", "image_fingerprint", "input_digest")):
+        return "stale", "This legacy output lacks verified fingerprints. Run generation to validate it."
+    if not expected_input or expected_input != slot["input_digest"]:
+        return "stale", "The source, saved prompt or output settings changed. Regenerate this slot before approval."
+    digest = _digest(path)
+    quality = _checked_image(str(path), digest,
+                             int(cfg.get("studio.panel_width", 1536)), int(cfg.get("studio.panel_height", 2048)))
+    if not quality["ok"]:
+        return "failed", _safe_detail(quality["reason"])
+    if (digest != slot["file_sha256"] or quality["sha256"] != digest
+            or quality["fingerprint"] != slot["image_fingerprint"]):
+        return "stale", "The generated file changed after validation. Regenerate it before approval."
+    return "completed", ""
 
 
-# --------------------------------------------------------------------------- slots / images
+def _review(slot: dict, image_path: Path | None, technical_current: bool) -> dict:
+    result = slot.get("review") or {}
+    if (not technical_current or not image_path or result.get("status") not in {"approved", "rejected"}
+            or not result.get("file_sha256") or result.get("file_sha256") != _digest(image_path)):
+        return {"status": "pending", "notes": "", "at": None}
+    return result
 
-@app.get("/api/asins/{asin}/slots")
-def get_slots(asin: str):
-    m = _manifest(asin)
-    if not m:
-        raise HTTPException(status_code=404, detail="ASIN not found")
-    slots = m.get("slots", {})
+
+def _watermark(slot: dict) -> dict:
+    result = slot.get("watermark_final") or slot.get("watermark") or {}
+    return {**result, "status": "ghost" if result.get("ghost") else result.get("status", "unverified")}
+
+
+def _tracking_rows(cfg: Config) -> list[dict]:
+    path = cfg.resolve(cfg.get("sheet.csv_path", "data/tracking.csv"))
+    if not path.is_file():
+        return []
+    with path.open(encoding="utf-8-sig", newline="") as handle:
+        return list(csv.DictReader(handle))
+
+
+def _catalog(cfg: Config) -> list[dict]:
+    from .prompts import load_studio
+    slots, _rules = load_studio(cfg)
+    return [{"id": slot.id, "order": slot.order, "title": slot.title,
+             "intent": slot.intent, "targetFile": slot.file,
+             "source": "aiie"} for slot in slots]
+
+
+def _slots(cfg: Config, asin: str) -> list[dict]:
+    manifest = _manifest(cfg, asin)
+    if not manifest and not _product(cfg, asin):
+        raise HTTPException(404, "ASIN not found.")
+    saved = manifest.get("slots", {})
+    specs = {item["id"]: item for item in _catalog(cfg)}
+    source_current, expected_inputs = _current_proof(cfg, asin, manifest)
     result = []
-    order = 1
-    for slot_id, data in slots.items():
-        wm = data.get("watermark") or {}
-        wm_status = wm.get("status", "disabled")
-        if data.get("status") == "failed":
-            slot_status = "failed"
-        elif data.get("status") == "ok":
-            slot_status = "completed"
+    for slot_id, spec in specs.items():
+        data = saved.get(slot_id, {})
+        path = _image_path(cfg, asin, data)
+        status, validation_detail = _technical_state(cfg, data, path, source_current, expected_inputs.get(slot_id))
+        review = _review(data, path, status == "completed")
+        watermark = _watermark(data)
+        result.append({**spec, "status": status, "file": data.get("file"),
+                       "validationDetail": validation_detail,
+                       "imageUrl": f"/api/asins/{asin}/slots/{slot_id}/image" if path else None,
+                       "imageVersion": _digest(path) if path else None,
+                       "watermarkStatus": watermark["status"], "watermarkDetail": _safe_detail(watermark.get("detail")),
+                       "attempts": data.get("attempts", 0), "error": _safe_detail(data.get("error")) or None,
+                       "generatedAt": data.get("at"), "reviewStatus": review["status"],
+                       "reviewNotes": review.get("notes", ""), "reviewedAt": review.get("at")})
+    return sorted(result, key=lambda item: item["order"])
+
+
+def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
+    rows = {}
+    for row in _tracking_rows(cfg):
+        try:
+            rows[normalize_asin(row.get("asin", ""))] = row
+        except ValueError:
+            continue
+    root = cfg.out_root().resolve()
+    if root.exists():
+        for directory in root.iterdir():
+            if directory.is_dir() and ASIN_PATTERN.fullmatch(directory.name) and not directory.is_symlink():
+                rows.setdefault(directory.name, {})
+    active = {}
+    latest_jobs = {}
+    for job in manager.store.records():
+        for asin in job["asins"]:
+            rows.setdefault(asin, {})
+            latest_jobs.setdefault(asin, job)
+            if job["status"] in UNFINISHED and asin not in active:
+                active[asin] = job
+    result = []
+    total_expected = len(_catalog(cfg))
+    for asin, row in rows.items():
+        try:
+            manifest = _manifest(cfg, asin)
+            product = _product(cfg, asin) or manifest.get("product", {})
+        except ValueError:
+            continue
+        saved = manifest.get("slots", {})
+        source_current, expected_inputs = _current_proof(cfg, asin, manifest)
+        valid = []
+        for slot_id in SLOT_IDS:
+            slot = saved.get(slot_id, {})
+            path = _image_path(cfg, asin, slot)
+            technical, _detail = _technical_state(cfg, slot, path, source_current, expected_inputs.get(slot_id))
+            valid.append((slot, path, technical))
+        completed = sum(technical == "completed" for slot, path, technical in valid)
+        failed = sum(technical == "failed" for slot, path, technical in valid)
+        approved = sum(_review(slot, path, technical == "completed")["status"] == "approved" for slot, path, technical in valid)
+        rejected = sum(_review(slot, path, technical == "completed")["status"] == "rejected" for slot, path, technical in valid)
+        state = "generated" if completed == total_expected and total_expected else "partial" if completed else "failed" if failed else "scraped" if product.get("scrape_status") == "ok" else row.get("status", "pending")
+        if manifest.get("stages", {}).get("scrape", {}).get("status") == "failed" or product.get("scrape_status") == "failed":
+            state = "failed"
+        elif not completed and any(technical == "stale" for slot, path, technical in valid):
+            state = "stale"
+        if not manifest and not product and asin in latest_jobs:
+            state = latest_jobs[asin]["status"]
+        job = active.get(asin)
+        if job:
+            state = {"generate": "generating", "scrape": "scraping", "watermark": "cleaning"}[job["kind"]] if job["status"] in {"running", "pausing", "cancelling"} else job["status"]
+        review_state = "approved" if total_expected and approved == total_expected else "rejected" if rejected and not approved else "mixed" if approved or rejected else "pending"
+        bases = _asin_dir(cfg, asin) / "base_images"
+        image_count = sum(p.is_file() and not p.is_symlink() and p.suffix.lower() in IMAGE_EXTENSIONS for p in bases.iterdir()) if bases.is_dir() and not bases.is_symlink() else 0
+        result.append({"asin": asin, "title": product.get("title") or row.get("product_title", ""),
+                       "brand": product.get("brand") or row.get("brand", ""), "category": product.get("category", ""),
+                       "price": product.get("price") or None, "status": state, "imageCount": image_count,
+                       "slotsCompleted": completed, "slotsTotal": total_expected,
+                       "createdAt": manifest.get("created_at") or row.get("updated_at", ""),
+                       "updatedAt": manifest.get("updated_at") or row.get("updated_at", ""),
+                       "lastError": _safe_detail(row.get("error") or manifest.get("stages", {}).get("generate", {}).get("error")) or None,
+                       "reviewStatus": review_state, "approvedSlots": approved, "rejectedSlots": rejected})
+    return sorted(result, key=lambda row: (row["updatedAt"], row["asin"]), reverse=True)
+
+
+def _get_token(cfg: Config, project_root: Path, override: str | None) -> str:
+    token = override or os.environ.get("API_TOKEN") or cfg.get("api.auth_token")
+    if not token:
+        path = project_root / ".api-token"
+        if path.is_symlink():
+            raise RuntimeError("Refusing to read a symlink for .api-token.")
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            token = path.read_text(encoding="utf-8").strip()
+            os.chmod(path, 0o600)
         else:
-            slot_status = "pending"
-        result.append({
-            "id": slot_id,
-            "order": order,
-            "title": slot_id.replace("_", " ").title(),
-            "intent": "",
-            "targetFile": data.get("file", ""),
-            "source": "aiie",
-            "status": slot_status,
-            "file": data.get("file"),
-            "watermarkStatus": wm_status,
-            "attempts": data.get("attempts"),
-            "error": data.get("error"),
-            "generatedAt": data.get("at"),
-            "watermarkDetail": wm.get("detail"),
-            "watermarkMethod": wm.get("method"),
-            "watermarkProbeBefore": wm.get("probe_before"),
-            "watermarkProbeAfter": wm.get("probe_after"),
-        })
-        order += 1
-    return api_ok(result)
+            token = secrets.token_urlsafe(32)
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                handle.write(token + "\n")
+            log.info("Dashboard access token created at %s. Keep this file private.", path)
+    if not isinstance(token, str) or not token.isascii() or len(token) < 24 or any(char.isspace() for char in token):
+        raise RuntimeError("API token must be at least 24 characters without whitespace.")
+    return token
 
 
-@app.get("/api/asins/{asin}/slots/{slot_id}/image")
-def get_slot_image(asin: str, slot_id: str):
-    m = _manifest(asin)
-    if not m:
-        raise HTTPException(status_code=404, detail="ASIN not found")
-    slots = m.get("slots", {})
-    slot = slots.get(slot_id)
-    if not slot or not slot.get("file"):
-        raise HTTPException(status_code=404, detail="Image not found")
-    img_path = (OUTPUT_ROOT / asin / slot["file"]).resolve()
-    if not img_path.exists():
-        raise HTTPException(status_code=404, detail="Image file missing")
-    return FileResponse(str(img_path), media_type="image/png")
-
-
-# --------------------------------------------------------------------------- generation jobs
-
-@app.post("/api/generate")
-def start_generation(req: GenerateRequest, background: BackgroundTasks):
-    cfg = _cfg()
-    job_id = f"job-{uuid.uuid4().hex[:8]}"
-    JOBS[job_id] = {
-        "id": job_id,
-        "asin": ",".join(req.asins),
-        "status": "queued",
-        "progress": 0,
-        "slotsCompleted": 0,
-        "slotsTotal": 0,
-        "startedAt": _utc(),
-        "completedAt": None,
-        "error": None,
-        "notes": req.notes,
-    }
-
-    def _run():
-        try:
-            JOBS[job_id]["status"] = "running"
-            JOBS[job_id]["progress"] = 10
-            pipe = Pipeline(cfg, dry_run=False, force=False)
-            stats = pipe.generate(req.asins, extra_notes=req.notes)
-            failed = stats.get("slots_failed", 0) or stats.get("failed", 0)
-            JOBS[job_id]["status"] = "partial" if failed and stats.get("slots_ok", 0) else ("failed" if failed else "completed")
-            JOBS[job_id]["progress"] = 100
-            JOBS[job_id]["slotsCompleted"] = stats.get("slots_ok", 0)
-            JOBS[job_id]["slotsFailed"] = stats.get("slots_failed", 0)
-            JOBS[job_id]["completedAt"] = _utc()
-        except Exception as exc:  # noqa: BLE001
-            log.exception("generation job %s failed", job_id)
-            JOBS[job_id]["status"] = "failed"
-            JOBS[job_id]["error"] = str(exc)
-            JOBS[job_id]["completedAt"] = _utc()
-
-    background.add_task(_run)
-    return api_ok({"jobId": job_id}, "Generation job started")
-
-
-@app.get("/api/jobs/{job_id}")
-def get_job(job_id: str):
-    job = JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="Job not found")
-    return api_ok(job)
-
-
-@app.get("/api/jobs")
-def list_jobs():
-    return api_ok(list(JOBS.values()))
-
-
-@app.post("/api/jobs/control")
-def control_job(req: JobControlRequest):
-    # placeholder: real control requires a persistent job runner
-    return api_ok(message=f"Job control '{req.action}' acknowledged")
-
-
-# --------------------------------------------------------------------------- watermark
-
-@app.get("/api/watermark/jobs")
-def list_watermark_jobs():
-    rows = _tracking_rows()
-    result = []
-    for row in rows:
-        asin = row.get("asin", "")
-        m = _manifest(asin)
-        if not m:
-            continue
-        slots = m.get("slots", {})
-        for slot_id, data in slots.items():
-            wm = data.get("watermark") or {}
-            if wm.get("status") in ("removed", "no-mark", "error"):
-                result.append({
-                    "id": f"wm-{asin}-{slot_id}",
-                    "asin": asin,
-                    "image": slot_id,
-                    "status": "completed" if wm.get("status") != "error" else "failed",
-                    "method": wm.get("method", ""),
-                    "probeBefore": wm.get("probe_before"),
-                    "probeAfter": wm.get("probe_after"),
-                    "duration": f"{wm.get('seconds', 0)}s",
-                    "created": data.get("at", ""),
-                    "error": data.get("error") if wm.get("status") == "error" else None,
-                })
-    return api_ok(result)
-
-
-@app.post("/api/watermark/clean")
-def run_watermark_clean(req: GenerateRequest):
-    cfg = _cfg()
-    from src.wm_worker import clean_generated_image
-    count = 0
-    for asin in req.asins:
-        adir = OUTPUT_ROOT / asin
-        gen_dir = adir / "generated"
-        if not gen_dir.exists():
-            continue
-        for f in sorted(gen_dir.glob("*.*")):
-            if f.suffix.lower() in (".png", ".jpg", ".jpeg", ".webp"):
-                try:
-                    clean_generated_image(f, cfg)
-                    count += 1
-                except Exception as exc:  # noqa: BLE001
-                    log.warning("watermark clean failed for %s: %s", f, exc)
-    return api_ok(message=f"Cleaned {count} image(s)")
-
-
-# --------------------------------------------------------------------------- stats / health / settings
-
-@app.get("/api/stats")
-def get_stats():
-    rows = _tracking_rows()
-    total = len(rows)
-    completed = sum(1 for r in rows if (r.get("status") or "").lower() in ("generated", "completed"))
-    failed = sum(1 for r in rows if (r.get("status") or "").lower() == "failed")
-    in_progress = sum(1 for r in rows if (r.get("status") or "").lower() in ("scraped", "partial", "generating"))
-    total_images = sum(int(r.get("base_images_found") or 0) for r in rows)
-    watermark_removed = sum(
-        1 for r in rows if (r.get("status") or "").lower() in ("generated", "completed")
-    )
-    return api_ok({
-        "ok": completed,
-        "failed": failed,
-        "slotsOk": completed * 8,
-        "slotsFailed": failed * 8,
-        "totalTime": 0,
-        "totalASINs": total,
-        "completedToday": completed,
-        "inProgress": in_progress,
-        "failed": failed,
-        "totalImagesGenerated": total_images,
-        "avgGenerationTime": 0,
-        "successRate": round(completed / total * 100, 1) if total else 0,
-        "watermarkRemoved": watermark_removed,
-    })
-
-
-@app.get("/api/health")
-def get_health():
-    # check output dir is writable and config loads
+def _probe_cdp(url: str) -> bool:
+    class NoRedirect(urllib.request.HTTPRedirectHandler):
+        def redirect_request(self, req, fp, code, msg, headers, newurl):
+            return None
+    target = validate_cdp_url(url)
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
     try:
-        _cfg()
-        config_ok = True
-    except Exception:
-        config_ok = False
-    output_exists = OUTPUT_ROOT.exists()
-    tracking_exists = (PROJECT_ROOT / "data" / "tracking.csv").exists()
-    return api_ok({
-        "scraper": "healthy" if config_ok else "down",
-        "gemini": "healthy" if config_ok else "down",
-        "watermark": "healthy" if output_exists else "down",
-        "storage": "healthy" if tracking_exists else "warning",
-    })
+        with opener.open(target + "/json/version", timeout=1.5) as response:
+            data = json.loads(response.read(65537))
+            return isinstance(data, dict) and bool(data.get("webSocketDebuggerUrl"))
+    except (OSError, ValueError, urllib.error.URLError):
+        return False
 
 
-@app.get("/api/settings")
-def get_settings():
-    cfg = _cfg()
-    return api_ok({
-        "gemini": {
-            "useOwnChromeProfile": bool(cfg.get("gemini.use_own_chrome_profile")),
-            "chromeProfileName": cfg.get("gemini.chrome_profile_name", ""),
-            "chromeChannel": cfg.get("gemini.chrome_channel", "chrome"),
-            "maxReferenceImages": int(cfg.get("gemini.max_reference_images", 6)),
-            "attachReferencesEverySlot": bool(cfg.get("gemini.attach_references_every_slot")),
-            "ensureImageModel": bool(cfg.get("gemini.ensure_image_model")),
-            "ensureImageModelEverySlot": bool(cfg.get("gemini.ensure_image_model_every_slot")),
-            "aspectRatio": cfg.get("gemini.aspect_ratio", "3:4"),
-            "slotRetries": int(cfg.get("gemini.slot_retries", 2)),
-            "slotRetryDelaySec": [10, 20],
-            "newChatPerSlot": bool(cfg.get("gemini.new_chat_per_slot")),
-            "sendMasterPrompt": bool(cfg.get("gemini.send_master_prompt")),
-            "generationTimeoutSec": int(cfg.get("gemini.generation_timeout_sec", 180)),
-            "uploadWaitSec": int(cfg.get("gemini.upload_wait_sec", 8)),
-            "betweenSlotsSec": [15, 30],
-            "blockWaitSec": int(cfg.get("gemini.block_wait_sec", 120)),
-        },
-        "watermark": {
-            "enabled": bool(cfg.get("watermark.enabled")),
-            "engineDir": cfg.get("watermark.engine_dir", ""),
-            "python": cfg.get("watermark.python", ""),
-            "model": cfg.get("watermark.model", ""),
-            "device": cfg.get("watermark.device", "cpu"),
-            "threads": int(cfg.get("watermark.threads", 0)),
-            "timeoutSec": int(cfg.get("watermark.timeout_sec", 180)),
-        },
-        "scraper": {
-            "domain": cfg.get("amazon.domain", "amazon.in"),
-            "locale": cfg.get("amazon.locale", "en-IN"),
-            "maxGalleryImages": int(cfg.get("amazon.max_gallery_images", 12)),
-            "minImagePx": int(cfg.get("amazon.min_image_px", 500)),
-            "scrollPasses": int(cfg.get("amazon.scroll_passes", 4)),
-            "pageTimeoutMs": int(cfg.get("amazon.page_timeout_ms", 45000)),
-            "delayBetweenAsins": [4, 9],
-        },
-        "output": {
-            "root": cfg.get("output.root", "output"),
-            "keepBaseImages": bool(cfg.get("output.keep_base_images", True)),
-        },
-        "notifications": {
-            "emailEnabled": False,
-            "emailRecipients": [],
-            "slackEnabled": False,
-            "slackWebhookUrl": "",
-            "notifyOnComplete": False,
-            "notifyOnError": False,
-            "notifyOnWatermarkGhost": False,
-        },
-    })
+@contextmanager
+def _write_lock(cfg: Config):
+    try:
+        with pipeline_lock(cfg, timeout=0):
+            yield
+    except Timeout:
+        raise HTTPException(409, "Another pipeline process is working. Finish or cancel it before modifying files or settings.") from None
 
 
-@app.post("/api/settings")
-def save_settings(req: SettingsRequest):
-    # settings persisted to config.yaml would require a rewrite; acknowledge for now
-    return api_ok(message="Settings saved")
+def _clean_batch(settings: Config, payload: dict, event: Callable, control: Callable) -> dict:
+    from .wm_clean import reconcile_cleaned_slot
+    if not settings.get("watermark.enabled", False):
+        raise ValueError("Watermark cleanup is disabled.")
+    images = []
+    proofs = {}
+    missing = 0
+    for asin in payload["asins"]:
+        manifest = _manifest(settings, asin)
+        source_current, inputs = _current_proof(settings, asin, manifest)
+        generation_current, generations = _current_proof(settings, asin, manifest, include_watermark=False)
+        proofs[asin] = (source_current and generation_current, inputs, generations)
+        found = 0
+        for slot_id, slot in manifest.get("slots", {}).items():
+            if slot_id not in SLOT_IDS:
+                continue
+            path = _image_path(settings, asin, slot)
+            if path:
+                images.append((asin, slot_id, path))
+                found += 1
+        if not found:
+            missing += 1
+            event({"type": "asin_failed", "asin": asin, "error": "No generated images available for cleanup."})
+    event({"type": "plan", "total": len(images)})
+    good, bad = 0, missing
+    for asin, slot_id, path in images:
+        control()
+        event({"type": "slot_start", "asin": asin, "slot_id": slot_id})
+        result = clean_generated_image(path, settings)
+        manifest = _manifest(settings, asin)
+        slot = manifest["slots"][slot_id]
+        source_current, inputs, generations = proofs[asin]
+        success = reconcile_cleaned_slot(slot, path, result, settings,
+                                         source_current=source_current, expected_input=inputs.get(slot_id),
+                                         expected_generation=generations.get(slot_id))
+        manifest["updated_at"] = utc_now()
+        write_json(_asin_dir(settings, asin) / "manifest.json", manifest)
+        write_bundle_index(settings, asin, manifest)
+        good += int(success)
+        bad += int(not success)
+        event({"type": "image_complete", "asin": asin, "slot_id": slot_id,
+               "status": "ok" if success else "failed"})
+    return {"ok": good, "failed": bad}
 
 
-# --------------------------------------------------------------------------- static files for generated images
+def create_app(*, config_loader: Callable[[], Config] | None = None,
+               project_root: Path | None = None, token: str | None = None,
+               job_executor: Callable | None = None, start_worker: bool = True) -> FastAPI:
+    root = (project_root or PROJECT_ROOT).resolve()
+    config = config_loader or load_config
+    operation_lock = threading.RLock()
+    current_config: list[Config | None] = [None]
 
-app.mount("/images", StaticFiles(directory=str(OUTPUT_ROOT)), name="images")
+    def cfg() -> Config:
+        return current_config[0] or config()
+
+    def execute(kind: str, payload: dict, event: Callable, control: Callable) -> dict:
+        settings = cfg()
+        if kind in {"generate", "scrape"}:
+            pipe = Pipeline(settings, force=payload.get("force", False), on_event=event, check_control=control)
+            if kind == "generate":
+                return pipe.generate(payload["asins"], only_slots=payload.get("onlySlots"), extra_notes=payload.get("notes", ""))
+            products = pipe.scrape(payload["asins"])
+            good = sum(product.scrape_status == "ok" for product in products.values())
+            return {"ok": good, "failed": len(payload["asins"]) - good}
+        if kind != "watermark":
+            raise ValueError("Unsupported job type.")
+        with pipeline_lock(settings):
+            return _clean_batch(settings, payload, event, control)
+
+    @asynccontextmanager
+    async def lifespan(application: FastAPI):
+        initial = config()
+        initial.validate()
+        initial.out_root().mkdir(parents=True, exist_ok=True)
+        root.mkdir(parents=True, exist_ok=True)
+        application.state.auth_token = _get_token(initial, root, token)
+        database = initial.resolve(initial.get("api.jobs_db", str(root / "data" / "jobs.sqlite3")))
+        manager = JobManager(database, job_executor or execute)
+        application.state.jobs = manager
+        if start_worker:
+            manager.start()
+        try:
+            yield
+        finally:
+            manager.stop()
+
+    application = FastAPI(title="Gemini Image Automation API", version="2.0.0", lifespan=lifespan,
+                          docs_url=None, redoc_url=None, openapi_url=None)
+    initial_config = config()
+    origins = initial_config.get("api.allowed_origins", ["http://127.0.0.1:5173", "http://localhost:5173"])
+    if not isinstance(origins, list) or not all(isinstance(origin, str) and origin.startswith(("http://", "https://")) and "*" not in origin for origin in origins):
+        raise ValueError("api.allowed_origins must contain explicit HTTP(S) origins, never wildcards.")
+    application.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False,
+                               allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
+
+    @application.exception_handler(StarletteHTTPException)
+    async def http_error(_request, exc):
+        return api_error(str(exc.detail), exc.status_code)
+
+    @application.exception_handler(RequestValidationError)
+    async def validation_error(_request, exc):
+        fields = "; ".join(".".join(str(item) for item in error["loc"]) + ": " + _safe_detail(error["msg"])
+                           for error in exc.errors())
+        return api_error(f"Invalid request: {fields}", 422)
+
+    @application.exception_handler(ValueError)
+    async def value_error(_request, exc):
+        return api_error(_safe_detail(exc), 422)
+
+    @application.exception_handler(Exception)
+    async def unexpected_error(_request, exc):
+        log.exception("API request failed", exc_info=exc)
+        return api_error("Request failed. Check local server logs for details.", 500)
+
+    def authorize(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> None:
+        expected = getattr(request.app.state, "auth_token", None)
+        if not expected:
+            raise HTTPException(503, "API has not completed startup.")
+        if not credentials or credentials.scheme.lower() != "bearer" or not secrets.compare_digest(credentials.credentials.encode(), expected.encode()):
+            raise HTTPException(401, "A valid dashboard API token is required.")
+
+    def manager(request: Request) -> JobManager:
+        return request.app.state.jobs
+
+    protected = [Depends(authorize)]
+
+    @application.get("/api/asins", dependencies=protected)
+    def list_asins(request: Request, search: str = "", status: list[str] = Query(default=[]),
+                   brand: list[str] = Query(default=[]), date_from: str | None = None, date_to: str | None = None):
+        records = _asin_records(cfg(), manager(request))
+        text = search.casefold()
+        states = {value.casefold() for value in status}
+        brands = {value.casefold() for value in brand}
+        return api_ok([row for row in records
+                       if (not text or text in f"{row['asin']} {row['title']} {row['brand']}".casefold())
+                       and (not states or row["status"].casefold() in states)
+                       and (not brands or row["brand"].casefold() in brands)
+                       and (not date_from or row["createdAt"][:10] >= date_from[:10])
+                       and (not date_to or row["createdAt"][:10] <= date_to[:10])])
+
+    @application.get("/api/asins/{asin}", dependencies=protected)
+    def get_asin(asin: str, request: Request):
+        asin = normalize_asin(asin)
+        for row in _asin_records(cfg(), manager(request)):
+            if row["asin"] == asin:
+                return api_ok(row)
+        raise HTTPException(404, "ASIN not found.")
+
+    def enqueue(request: Request, kind: str, payload: dict) -> dict:
+        with operation_lock:
+            job = manager(request).enqueue(kind, payload)
+        return api_ok({"jobId": job["id"]}, "Job queued.")
+
+    @application.post("/api/asins", dependencies=protected, status_code=202)
+    def add_asins(req: ASINRequest, request: Request):
+        return enqueue(request, "scrape", req.model_dump())
+
+    @application.get("/api/asins/{asin}/slots", dependencies=protected)
+    def get_slots(asin: str):
+        return api_ok(_slots(cfg(), normalize_asin(asin)))
+
+    @application.get("/api/asins/{asin}/slots/{slot_id}/image", dependencies=protected)
+    def get_slot_image(asin: str, slot_id: str):
+        asin, slot_id = normalize_asin(asin), normalize_slot(slot_id)
+        if slot_id not in SLOT_IDS:
+            raise HTTPException(404, "Slot not found.")
+        settings = cfg()
+        slot = _manifest(settings, asin).get("slots", {}).get(slot_id, {})
+        path = _image_path(settings, asin, slot)
+        if not path:
+            raise HTTPException(404, "Generated image not found.")
+        return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
+                            headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+    @application.post("/api/asins/{asin}/review", dependencies=protected)
+    def review_asin(asin: str, req: ReviewRequest, request: Request):
+        asin = normalize_asin(asin)
+        with operation_lock, _write_lock(cfg()):
+            settings = cfg()
+            if any(asin in job["asins"] for job in manager(request).store.records(unfinished=True)):
+                raise HTTPException(409, "Wait until this ASIN's queued or active job finishes before reviewing it.")
+            manifest = _manifest(settings, asin)
+            if not manifest:
+                raise HTTPException(404, "ASIN not found.")
+            slots = manifest.get("slots", {})
+            selected = req.slot_ids or [slot_id for slot_id in SLOT_IDS if slots.get(slot_id, {}).get("status") == "ok"]
+            if not set(selected).issubset(SLOT_IDS):
+                raise HTTPException(422, "Review must use canonical slot IDs.")
+            if not selected:
+                raise HTTPException(409, "There are no generated images to review.")
+            prepared = []
+            source_current, expected_inputs = _current_proof(settings, asin, manifest)
+            for slot_id in selected:
+                slot = slots.get(slot_id, {})
+                path = _image_path(settings, asin, slot)
+                technical, reason = _technical_state(settings, slot, path, source_current, expected_inputs.get(slot_id))
+                if technical != "completed":
+                    raise HTTPException(409, f"Slot {slot_id} cannot be reviewed: {reason}")
+                prepared.append((slot, path))
+            for slot, path in prepared:
+                state = "approved" if req.approved else "rejected"
+                slot["review"] = {"status": state, "notes": req.notes, "at": utc_now(), "file_sha256": _digest(path)}
+                slot["review_status"] = state
+                slot["file_sha256"] = _digest(path)
+                slot["image_fingerprint"] = image_fingerprint(path)
+            manifest["updated_at"] = utc_now()
+            write_json(_asin_dir(settings, asin) / "manifest.json", manifest)
+            write_bundle_index(settings, asin, manifest)
+        return api_ok(_slots(settings, asin), "Review saved for the selected generated images.")
+
+    @application.post("/api/generate", dependencies=protected, status_code=202)
+    def start_generation(req: GenerateRequest, request: Request):
+        if req.onlySlots:
+            allowed = {item["id"] for item in _catalog(cfg())}
+            if not set(req.onlySlots).issubset(allowed):
+                raise HTTPException(422, "Requested slot IDs are not in the configured template pack.")
+        return enqueue(request, "generate", req.model_dump())
+
+    @application.get("/api/jobs", dependencies=protected)
+    def list_jobs(request: Request, limit: int = Query(default=200, ge=1, le=1000)):
+        return api_ok([public_job(job) for job in manager(request).store.list(limit)])
+
+    @application.get("/api/jobs/{job_id}", dependencies=protected)
+    def get_job(job_id: str, request: Request):
+        job = manager(request).store.get(job_id)
+        if not job:
+            raise HTTPException(404, "Job not found.")
+        return api_ok(public_job(job))
+
+    @application.post("/api/jobs/control", dependencies=protected)
+    def control_job(req: JobControlRequest, request: Request):
+        try:
+            with operation_lock:
+                result = manager(request).control(req.jobId, req.action)
+        except KeyError:
+            raise HTTPException(404, "Job not found.") from None
+        except JobConflict as exc:
+            raise HTTPException(409, str(exc)) from None
+        return api_ok(result, "Job control applied. Running operations stop or pause at their next safe checkpoint.")
+
+    @application.get("/api/watermark/jobs", dependencies=protected)
+    def watermark_jobs(request: Request):
+        settings = cfg()
+        records = []
+        for row in _asin_records(settings, manager(request)):
+            asin = row["asin"]
+            for slot_id, slot in _manifest(settings, asin).get("slots", {}).items():
+                if slot_id not in SLOT_IDS:
+                    continue
+                watermark = _watermark(slot)
+                records.append({"id": f"wm-{asin}-{slot_id}", "asin": asin, "slotId": slot_id,
+                                "status": watermark["status"], "method": watermark.get("method"),
+                                "probeBefore": watermark.get("probe_before"), "probeAfter": watermark.get("probe_after"),
+                                "seconds": watermark.get("seconds"), "detail": _safe_detail(watermark.get("detail") or watermark.get("verdict")),
+                                "generatedAt": slot.get("at")})
+        return api_ok(records)
+
+    @application.post("/api/watermark/clean", dependencies=protected, status_code=202)
+    def run_watermark_clean(req: ASINRequest, request: Request):
+        if not cfg().get("watermark.enabled", False):
+            raise HTTPException(409, "Enable and configure the watermark engine before starting cleanup.")
+        return enqueue(request, "watermark", req.model_dump())
+
+    @application.get("/api/stats", dependencies=protected)
+    def get_stats(request: Request):
+        settings = cfg()
+        rows = _asin_records(settings, manager(request))
+        total_images = failures = removed = issues = approved = rejected = pending = completed_today = 0
+        today = datetime.now(timezone.utc).date().isoformat()
+        completed = sum(row["slotsCompleted"] == row["slotsTotal"] and row["slotsTotal"] > 0 for row in rows)
+        for row in rows:
+            manifest = _manifest(settings, row["asin"])
+            at = str(manifest.get("stages", {}).get("generate", {}).get("at") or "")[:10]
+            if row["slotsCompleted"] == row["slotsTotal"] and at == today:
+                completed_today += 1
+            source_current, expected_inputs = _current_proof(settings, row["asin"], manifest)
+            for slot_id in SLOT_IDS:
+                slot = manifest.get("slots", {}).get(slot_id, {})
+                path = _image_path(settings, row["asin"], slot)
+                technical, _detail = _technical_state(settings, slot, path, source_current, expected_inputs.get(slot_id))
+                if technical == "completed":
+                    total_images += 1
+                    state = _review(slot, path, True)["status"]
+                    approved += state == "approved"
+                    rejected += state == "rejected"
+                    pending += state == "pending"
+                elif technical == "failed":
+                    failures += 1
+                watermark = _watermark(slot)
+                issues += watermark["status"] in {"ghost", "error", "skipped"}
+                removed += technical == "completed" and watermark["status"] not in {"ghost", "error", "skipped"} and any(
+                    (slot.get(key) or {}).get("status") == "removed" for key in ("watermark", "watermark_final"))
+        durations = []
+        for job in manager(request).store.records():
+            if job["kind"] == "generate" and job.get("startedAt") and job.get("completedAt"):
+                durations.append(max(0, (datetime.fromisoformat(job["completedAt"]) - datetime.fromisoformat(job["startedAt"])).total_seconds()))
+        return api_ok({"totalASINs": len(rows), "completedToday": completed_today,
+                       "inProgress": sum(row["status"] in {"queued", "generating", "scraping", "cleaning", "paused"} for row in rows),
+                       "failed": sum(row["status"] in {"failed", "partial"} for row in rows),
+                       "totalImagesGenerated": total_images, "successRate": round(100 * total_images / (total_images + failures), 1) if total_images + failures else 0,
+                       "watermarkRemoved": removed, "watermarkIssues": issues, "ok": completed,
+                       "slotsOk": total_images, "slotsFailed": failures, "totalTime": round(sum(durations), 1),
+                       "avgGenerationTime": round(sum(durations) / len(durations), 1) if durations else 0,
+                       "reviewPending": pending, "reviewApproved": approved, "reviewRejected": rejected})
+
+    @application.get("/api/health", dependencies=protected)
+    def get_health(request: Request):
+        settings = cfg()
+        mode = settings.get("gemini.browser_mode", "existing")
+        reachable = _probe_cdp(settings.get("gemini.cdp_url", "http://127.0.0.1:9222")) if mode == "existing" else None
+        engine = Path(_engine_dir(settings))
+        model = _resolve_model(settings, str(engine))
+        engine_ok = (engine / "wm_core.py").is_file() and model.is_file()
+        enabled = settings.get("watermark.enabled", False)
+        usage = shutil.disk_usage(settings.out_root())
+        jobs = list(manager(request).store.records(unfinished=True))
+        return api_ok({"scraper": {"status": "unverified", "detail": "Configuration loaded. No live Amazon scrape was performed by this health check."},
+                       "gemini": {"status": "reachable" if reachable else "unreachable" if mode == "existing" else "unverified",
+                                  "browserMode": mode, "cdpReachable": reachable, "authentication": "unverified",
+                                  "detail": "Local browser debugging endpoint responds. Gemini sign-in and image generation still require a live run." if reachable else "The configured local CDP endpoint is unavailable." if mode == "existing" else "Isolated browser mode is configured. Browser authentication has not been tested."},
+                       "watermark": {"status": "disabled" if not enabled else "available" if engine_ok else "unavailable",
+                                     "detail": "Watermark cleanup disabled." if not enabled else "Engine and model files found; execution has not been tested." if engine_ok else "Watermark engine or model file is missing."},
+                       "storage": {"status": "healthy" if usage.free > 1024 ** 3 else "warning", "freeBytes": usage.free, "totalBytes": usage.total},
+                       "jobs": {"active": sum(job["status"] in {"running", "pausing", "paused", "cancelling"} for job in jobs),
+                                "queued": sum(job["status"] == "queued" for job in jobs), "workerRunning": manager(request).running}})
+
+    @application.get("/api/settings", dependencies=protected)
+    def get_settings():
+        return api_ok(public_settings(cfg()))
+
+    @application.post("/api/settings", dependencies=protected)
+    def save_settings(req: SettingsRequest, request: Request):
+        with operation_lock:
+            if manager(request).store.active_count():
+                raise HTTPException(409, "Finish or cancel queued and active jobs before changing settings.")
+            with _write_lock(cfg()):
+                saved = persist_settings(cfg(), req.settings, root)
+                saved.out_root().mkdir(parents=True, exist_ok=True)
+                current_config[0] = saved
+        return api_ok(public_settings(saved), "Settings validated and saved.")
+
+    return application
+
+
+app = create_app()
+
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="0.0.0.0", port=8000)
+    uvicorn.run(app, host="127.0.0.1", port=8000, workers=1)

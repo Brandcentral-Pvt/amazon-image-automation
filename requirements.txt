@@ -1,16 +1,11 @@
-# --- crawling + browser automation ---
-playwright>=1.47.0          # Amazon scrape + Gemini web driving
-# after install run:  python -m playwright install chromium
-
-# --- core ---
-requests>=2.32.0
-PyYAML>=6.0
-python-dotenv>=1.0.0
-Pillow>=10.3.0              # image validation / dimension checks
-
-# --- google sheets tracking ---
-gspread>=6.1.0
-google-auth>=2.30.0
-
-# --- optional: safer image conversion ---
-# pillow-heif>=0.17.0
+# Runtime versions verified together on Python 3.12.
+playwright==1.62.0
+requests==2.34.2
+PyYAML==6.0.3
+python-dotenv==1.2.2
+Pillow==13.0.0
+gspread==6.2.1
+google-auth==2.63.1
+fastapi==0.141.1
+uvicorn==0.52.1
+filelock==4.3.2

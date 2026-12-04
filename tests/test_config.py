@@ -89,3 +89,57 @@ if __name__ == "__main__":
     test_load_config_validates_config_yaml()
     print("[ok] load_config validates config.yaml")
     print("ALL CONFIG TESTS PASSED")
+
+
+def test_example_has_one_valid_gemini_output_contract():
+    cfg = load_config(ROOT / "config.example.yaml")
+    assert cfg.get("generation.provider") == "gemini"
+    assert cfg.get("studio.panel_width") == 1536
+    assert cfg.get("studio.panel_height") == 2048
+    assert not any(key in cfg.data for key in ("chatgpt", "arena", "nim", "image_spec"))
+
+
+def test_alternative_providers_and_unsafe_geometry_rejected(pipeline_config):
+    import copy
+    for section, key, value in (("generation", "provider", "chatgpt"),
+                                ("image", "backend", "arena_web"),
+                                ("gemini", "enabled", False),
+                                ("studio", "panel_width", 1600),
+                                ("studio", "model_policy", "invent")):
+        data = copy.deepcopy(pipeline_config.data)
+        data.setdefault(section, {})[key] = value
+        try:
+            Config(data).validate()
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError(f"Invalid config accepted: {section}.{key}")
+
+
+def test_dotenv_does_not_include_comment_in_value(tmp_path, monkeypatch):
+    from src.config import _load_dotenv
+    monkeypatch.delenv("AMZ_DOTENV_REGRESSION", raising=False)
+    path = tmp_path / "env"
+    path.write_text('AMZ_DOTENV_REGRESSION=value # explanation\n')
+    _load_dotenv(path)
+    assert os.environ["AMZ_DOTENV_REGRESSION"] == "value"
+
+
+def test_safety_gates_cannot_be_disabled(pipeline_config):
+    pipeline_config.data["gemini"]["image_check"]["enabled"] = False
+    try:
+        pipeline_config.validate()
+    except ConfigError:
+        pass
+    else:
+        raise AssertionError("The mandatory output gate was disabled")
+
+
+def test_required_product_references_cannot_be_discarded(pipeline_config):
+    pipeline_config.data["output"]["keep_base_images"] = False
+    try:
+        pipeline_config.validate()
+    except ConfigError:
+        pass
+    else:
+        raise AssertionError("A configuration that makes every scrape fail was accepted")

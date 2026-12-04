@@ -11,10 +11,8 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from playwright.sync_api import sync_playwright, BrowserContext
-
 from .config import Config
-from .utils import PROJECT_ROOT, ensure_dir, log, write_json
+from .utils import ensure_dir, log, write_json
 
 # ----------------------------------------------------------------------
 # Chrome profile discovery
@@ -131,7 +129,7 @@ def _copy_file(src: Path, dest: Path) -> bool:
         return False
 
 
-def copy_profile(user_data: Path, profile: str = "Default", dest: Path | None = None) -> dict[str, Any]:
+def _copy_profile_contents(user_data: Path, profile: str, dest: Path) -> dict[str, Any]:
     """Copy the authenticated bits of a Chrome profile into a Playwright profile dir.
 
     Skipped: caches, extensions, GPU blobs. Chrome should ideally be closed, but
@@ -184,56 +182,65 @@ def copy_profile(user_data: Path, profile: str = "Default", dest: Path | None = 
     return info
 
 
+def copy_profile(user_data: Path, profile: str = "Default", dest: Path | None = None) -> dict[str, Any]:
+    """Refresh a copied profile without retaining stale credentials from another account."""
+    user_data = Path(user_data)
+    dest = Path(dest or Path.cwd() / ".browser-profile-chrome")
+    source_root, target_root = user_data.resolve(), dest.resolve()
+    if target_root.is_relative_to(source_root) or source_root.is_relative_to(target_root):
+        raise ValueError("A copied profile must not overlap the original Chrome User Data directory")
+    ensure_dir(dest.parent)
+    with tempfile.TemporaryDirectory(prefix=".profile-refresh-", dir=dest.parent) as temporary:
+        prepared = Path(temporary) / "ready"
+        info = _copy_profile_contents(user_data, profile, prepared)
+        source_profile, copied_profile = user_data / profile, prepared / profile
+        essential = ("Preferences", *_COOKIE_RELS)
+        if any((source_profile / relative).is_file()
+               and not (copied_profile / relative).is_file() for relative in essential) or (
+                   (user_data / "Local State").is_file() and not (prepared / "Local State").is_file()):
+            raise RuntimeError("Chrome profile refresh missed locked session files; close Chrome or use existing-CDP mode")
+        info["dest"] = str(dest)
+        write_json(prepared / ".profile-copy.json", info)
+        previous = Path(temporary) / "previous"
+        existed = dest.exists()
+        if existed:
+            os.replace(dest, previous)
+        try:
+            os.replace(prepared, dest)
+        except BaseException:
+            if existed:
+                os.replace(previous, dest)
+            raise
+    return info
+
+
 def ensure_chrome_profile(cfg: Config) -> Path | None:
     """Make sure the copied Chrome profile exists; returns its dir (or None)."""
     if not cfg.get("browser.use_chrome_profile", False):
         return None
-
     dest = cfg.resolve(cfg.get("browser.user_data_dir", ".browser-profile"))
-    ensure_dir(dest)
-    if cfg.get("browser.use_chrome_profile", False):
-        ensure_chrome_profile(cfg)
-
-    profile_dir = cfg.get("browser.user_data_dir", ".browser-profile")
-    ensure_dir(profile_dir)
-    if cfg.get("browser.use_chrome_profile", False):
-        ensure_chrome_profile(cfg)
-
-    channel = cfg.get("browser.channel") or None
-    use_chrome = bool(cfg.get("browser.use_chrome_profile", False))
-    if use_chrome and channel in (None, "", "chromium"):
-        channel = "chrome"
-
-    args = [
-        "--disable-blink-features=AutomationControlled",
-        "--no-sandbox",
-        "--disable-features=Translate,OptimizationHints,MediaRouter",
-    ]
-    args += list(cfg.get("browser.extra_args", []) or [])
-    if cfg.get("browser.headless_new", True) and headless and channel == "chrome":
-        args.append("--headless=new")
-
-    kwargs: dict[str, Any] = {
-        "headless": headless and not (channel == "chrome" and not cfg.get("browser.headless_new", True)),
-        "viewport": cfg.get("browser.viewport", {"width": 1440, "height": 900}),
-        "locale": cfg.get("browser.locale", "en-US"),
-        "args": args,
-        "ignore_default_args": ["--enable-automation"],
-    }
-    if cfg.get("browser.user_agent"):
-        kwargs["user_agent"] = cfg.get("browser.user_agent")
-    if cfg.get("browser.proxy"):
-        kwargs["proxy"] = {"server": cfg.get("browser.proxy")}
-    if channel:
-        kwargs["channel"] = channel
-
-    log.debug("launching %s profile=%s headless=%s", channel or "chromium", profile_dir, kwargs["headless"])
-    ctx = pw.chromium.launch_persistent_context(str(profile_dir), **kwargs)
-    ctx.add_init_script(
-        "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
-        "window.chrome = window.chrome || { runtime: {} };"
-    )
-    return ctx, None
+    source = cfg.get("browser.chrome_user_data_dir")
+    user_data = Path(source).expanduser() if source else chrome_user_data_dir()
+    if not user_data.is_dir():
+        raise RuntimeError(f"Chrome User Data directory not found: {user_data}")
+    wanted = str(cfg.get("browser.chrome_profile_name", "Default"))
+    folder = find_profile_by_name(user_data, wanted)
+    if folder is None:
+        raise RuntimeError(f"Chrome profile {wanted!r} not found in {user_data}")
+    if dest.resolve() == user_data.resolve():
+        raise ValueError("The automation profile must be separate from Chrome User Data")
+    record = {}
+    try:
+        record = json.loads((dest / ".profile-copy.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    source_profile = user_data / folder
+    matches = (record.get("profile") == folder
+               and Path(record.get("source", "")).resolve() == source_profile.resolve())
+    if (not matches or cfg.get("browser.recopy_chrome_profile", False)
+            or _cookie_files_missing(source_profile, dest / folder)):
+        copy_profile(user_data, folder, dest)
+    return dest
 
 
 # ---------------------------------------------------------------------
@@ -244,15 +251,19 @@ def launch_context(pw, cfg: Config, headless: bool = True):
     """Shared persistent context: Amazon scraping + Gemini driving use the same one."""
     cdp_url = (cfg.get("browser.cdp_url") or "").strip()
     if cdp_url:
+        cdp_url = _validate_loopback_cdp(cdp_url)
         log.info("attaching to a running Chrome via CDP: %s", cdp_url)
         browser = pw.chromium.connect_over_cdp(cdp_url)
-        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
+        if not browser.contexts:
+            raise RuntimeError("Existing Chrome has no usable browser context")
+        ctx = browser.contexts[0]
         return ctx, browser
 
     profile_dir = cfg.resolve(cfg.get("browser.user_data_dir", ".browser-profile"))
     ensure_dir(profile_dir)
-    if cfg.get("browser.use_chrome_profile", False):
-        ensure_chrome_profile(cfg)
+    copied = ensure_chrome_profile(cfg)
+    if copied is not None:
+        profile_dir = copied
 
     channel = cfg.get("browser.channel") or None
     use_chrome = bool(cfg.get("browser.use_chrome_profile", False))
@@ -265,6 +276,9 @@ def launch_context(pw, cfg: Config, headless: bool = True):
         "--disable-features=Translate,OptimizationHints,MediaRouter",
     ]
     args += list(cfg.get("browser.extra_args", []) or [])
+    if copied is not None:
+        record = json.loads((copied / ".profile-copy.json").read_text(encoding="utf-8"))
+        args.append(f"--profile-directory={record['profile']}")
     if cfg.get("browser.headless_new", True) and headless and channel == "chrome":
         args.append("--headless=new")
 
@@ -295,76 +309,12 @@ def launch_context(pw, cfg: Config, headless: bool = True):
 # gemini: own Chrome profile
 # ---------------------------------------------------------------------
 
-_COOKIE_RELS = ("Cookies", "Network/Cookies")
-
-
-def _cookie_files_missing(src: Path, dest: Path) -> bool:
-    """True when a previous copy grabbed no session cookies (e.g. Chrome was open)."""
-    return any((src / rel).exists() and not (dest / rel).exists() for rel in _COOKIE_RELS)
-
-
-def ensure_gemini_profile(cfg: Config) -> tuple[Path, str] | None:
-    """Prepare an isolated copy of the user's OWN signed-in Chrome profile for Gemini.
-
-    Returns (profile_dir, profile_folder), or None when gemini.use_own_chrome_profile
-    is disabled. Scraping keeps using browser.user_data_dir - this touches nothing there.
-    """
-    if not cfg.get("gemini.use_own_chrome_profile", False):
-        return None
-
-    dest = cfg.resolve(cfg.get("gemini.user_data_dir", ".browser-profile-gemini"))
-    recopy = bool(cfg.get("gemini.recopy_chrome_profile", False))
-
-    override = cfg.get("gemini.chrome_user_data_dir") or cfg.get("browser.chrome_user_data_dir")
-    user_data = Path(override).expanduser() if override else chrome_user_data_dir()
-    if not user_data or not Path(user_data).exists():
-        raise RuntimeError(
-            "Could not find a Chrome 'User Data' folder. Set gemini.chrome_user_data_dir "
-            "in config.yaml, or set gemini.use_own_chrome_profile to false."
-        )
-    user_data = Path(user_data)
-
-    want = str(cfg.get("gemini.chrome_profile_name", "") or "Chirag")
-    folder = find_profile_by_name(user_data, want)
-    if folder is None:
-        available = ", ".join(
-            f"{p} ({profile_display_name(user_data, p)!r})" for p in list_profiles(user_data)
-        )
-        raise RuntimeError(
-            f"Chrome profile '{want}' not found in {user_data}. Available: {available}. "
-            "Set gemini.chrome_profile_name to the name shown in Chrome's profile picker."
-        )
-
-    src = user_data / folder
-    marker = dest / ".profile-copy.json"
-    copy_record = {}
-    if marker.exists():
-        try:
-            copy_record = json.loads(marker.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            pass
-    # A copied profile can belong to a different account after config changes.
-    profile_matches = (
-        copy_record.get("profile") == folder
-        and Path(copy_record.get("source", "")).resolve() == src.resolve()
+def ensure_gemini_profile(cfg: Config):
+    """Retired: copying a personal Chrome profile can invalidate Google sessions."""
+    raise RuntimeError(
+        "Copying Google Chrome profiles for Gemini is disabled. "
+        "Sign in using 'python run.py login', then run 'python run.py browser-start'."
     )
-    cookies_missing = _cookie_files_missing(src, dest / folder)
-    if dest.exists() and not recopy and not cookies_missing and profile_matches:
-        log.debug("using verified copied Chrome profile for Gemini: %s", dest)
-        return dest, folder
-    if not profile_matches:
-        log.info("Gemini profile copy is missing or targets a different account; refreshing")
-    if cookies_missing:
-        recopy = True   # self-heal: a previous copy missed the session cookies
-
-    log.info("copying own Chrome profile '%s' (%s) for Gemini from %s", want, folder, user_data)
-    copy_profile(user_data, folder, dest)
-    if _cookie_files_missing(src, dest / folder):
-        log.warning(
-            "cookie files could not be copied (Chrome is probably running). Close ALL Chrome "
-            "windows and run again, or log in once with: python run.py login --gemini"
-        )
-    return dest, folder
 
 
 # ---------------------------------------------------------------------
@@ -373,8 +323,6 @@ def ensure_gemini_profile(cfg: Config) -> tuple[Path, str] | None:
 
 def _gemini_cdp_endpoint(cfg: Config) -> str:
     """Only attach to a pre-existing local Chrome debugging endpoint."""
-    from urllib.parse import urlsplit
-
     endpoint = str(cfg.get("gemini.cdp_url") or cfg.get("browser.cdp_url") or "").strip()
     if not endpoint:
         raise RuntimeError(
@@ -382,6 +330,12 @@ def _gemini_cdp_endpoint(cfg: Config) -> str:
             "http://127.0.0.1:9222. The already running Chrome must expose CDP. "
             "Chrome 136+ does not enable debugging for the default User Data directory."
         )
+    return _validate_loopback_cdp(endpoint)
+
+
+def _validate_loopback_cdp(endpoint: str) -> str:
+    from urllib.parse import urlsplit
+
     parsed = urlsplit(endpoint)
     if (parsed.scheme != "http" or parsed.hostname not in ("127.0.0.1", "localhost", "::1")
             or parsed.username or parsed.password or not parsed.port
@@ -394,11 +348,7 @@ def _gemini_cdp_endpoint(cfg: Config) -> str:
 
 
 def launch_gemini_context(pw, cfg: Config, headless: bool = True):
-    """Launch Gemini in an isolated copy of the selected Chrome profile.
-
-    The profile's display name (e.g. 'Chirag') is resolved to its real folder
-    (e.g. 'Profile 2'). Never silently fall back to a different Chrome account.
-    """
+    """Attach to existing Chrome, or launch an explicitly selected isolated profile."""
     mode = str(cfg.get("gemini.browser_mode", "existing")).strip().lower()
     if mode == "existing":
         endpoint = _gemini_cdp_endpoint(cfg)
@@ -408,22 +358,22 @@ def launch_gemini_context(pw, cfg: Config, headless: bool = True):
             raise RuntimeError(
                 f"Unable to attach to existing Chrome at {endpoint}. "
                 "No new Chrome was launched. Open Chrome with an authorized "
-                "debugging connection enabled, or choose gemini.browser_mode: isolated "
-                "to explicitly use a separate automation profile."
+                "debugging connection enabled. Use 'python run.py login' in normal "
+                "Chrome, close that profile's windows, then run "
+                "'python run.py browser-start'. No profile was deleted."
             ) from exc
         if not browser.contexts:
-            browser.close()
             raise RuntimeError("Existing Chrome has no usable browser context.")
         log.info("Attached to existing running Chrome at %s; no browser launched", endpoint)
         return browser.contexts[0], browser
     if mode != "isolated":
         raise ValueError(f"Unknown gemini.browser_mode: {mode!r}; use existing or isolated")
 
-    prepared = ensure_gemini_profile(cfg)
-    if prepared is None:
-        return launch_context(pw, cfg, headless=headless)
-
-    dest, folder = prepared
+    # One dedicated persistent profile, no copying from regular Chrome.
+    from .gemini_session import dedicated_profile_dir
+    dest = dedicated_profile_dir(cfg)
+    ensure_dir(dest)
+    folder = "Default"
     channel = cfg.get("gemini.chrome_channel") or "chrome"
     args = [
         f"--profile-directory={folder}",
@@ -450,140 +400,6 @@ def launch_gemini_context(pw, cfg: Config, headless: bool = True):
     log.info("Gemini Chrome profile: %s (folder %s), isolated at %s", 
              cfg.get("gemini.chrome_profile_name"), folder, dest)
     ctx = pw.chromium.launch_persistent_context(str(dest), **kwargs)
-    return ctx, None
-
-
-# ---------------------------------------------------------------------
-# chatgpt: own Chrome profile
-# ----------------------------------------------------------------------
-
-def _cookie_files_missing(src: Path, dest: Path) -> bool:
-    """True when a previous copy grabbed no session cookies (e.g. Chrome was open)."""
-    return any((src / rel).exists() and not (dest / rel).exists() for rel in _COOKIE_RELS)
-
-
-def ensure_chatgpt_profile(cfg: Config) -> tuple[Path, str] | None:
-    """Prepare an isolated copy of the user's OWN signed-in Chrome profile for ChatGPT.
-
-    Returns (profile_dir, profile_folder), or None when chatgpt.use_own_chrome_profile
-    is disabled. Scraping keeps using browser.user_data_dir - this touches nothing there.
-    """
-    if not cfg.get("chatgpt.use_own_chrome_profile", False):
-        return None
-
-    dest = cfg.resolve(cfg.get("chatgpt.user_data_dir", ".browser-profile-chatgpt"))
-    recopy = bool(cfg.get("chatgpt.recopy_chrome_profile", False))
-
-    override = cfg.get("chatgpt.chrome_user_data_dir") or cfg.get("browser.chrome_user_data_dir")
-    user_data = Path(override).expanduser() if override else chrome_user_data_dir()
-    if not user_data or not Path(user_data).exists():
-        raise RuntimeError(
-            "Could not find a Chrome 'User Data' folder. Set chatgpt.chrome_user_data_dir "
-            "in config.yaml, or set chatgpt.use_own_chrome_profile to false."
-        )
-    user_data = Path(user_data)
-
-    want = str(cfg.get("chatgpt.chrome_profile_name", "") or "Default")
-    folder = find_profile_by_name(user_data, want)
-    if folder is None:
-        available = ", ".join(
-            f"{p} ({profile_display_name(user_data, p)!r})" for p in list_profiles(user_data)
-        )
-        raise RuntimeError(
-            f"Chrome profile '{want}' not found in {user_data}. Available: {available}. "
-            "Set chatgpt.chrome_profile_name to the name shown in Chrome's profile picker."
-        )
-
-    src = user_data / folder
-    cookies_missing = _cookie_files_missing(src, dest / folder)
-    if dest.exists() and recopy is False and not cookies_missing:
-        log.debug("using existing copied Chrome profile for ChatGPT: %s", dest)
-        return dest, folder
-    if cookies_missing:
-        recopy = True   # self-heal: a previous copy missed the session cookies
-
-    log.info("copying own Chrome profile '%s' (%s) for ChatGPT from %s", want, folder, user_data)
-    copy_profile(user_data, folder, dest)
-    if _cookie_files_missing(src, dest / folder):
-        log.warning(
-            "cookie files could not be copied (Chrome is probably running). Close ALL Chrome "
-            "windows and run again, or log in once with: python run.py chatgpt-login"
-        )
-    return dest, folder
-
-
-def launch_chatgpt_context(pw, cfg: Config, headless: bool = True):
-    """Playwright context for ChatGPT that runs on the user's OWN Chrome profile.
-
-    Uses an isolated COPY of the user's signed-in Chrome profile.
-    Chrome refuses to open its live "User Data" dir under automation.
-    The copy preserves encrypted cookies because the OS-level encryption key
-    can still decrypt them when Chrome runs from the copied location.
-    """
-    # Option 1: Connect to a running Chrome instance via CDP
-    cdp_url = (cfg.get("browser.cdp_url") or "").strip()
-    if cdp_url:
-        log.info("attaching to a running Chrome via CDP: %s", cdp_url)
-        browser = pw.chromium.connect_over_cdp(cdp_url)
-        ctx = browser.contexts[0] if browser.contexts else browser.new_context()
-        # Navigate to ChatGPT project URL if not already there
-        if ctx.pages:
-            last_page = ctx.pages[-1]
-            if last_page.url != cfg.get("chatgpt.url", "https://chatgpt.com/g/g-p-6aeafd8cf6148191b9034dbaaf247ba1/project"):
-                last_page.goto(cfg.get("chatgpt.url", "https://chatgpt.com/g/g-p-6aeafd8cf6148191b9034dbaaf247ba1/project"), wait_until="domcontentloaded", timeout=60000)
-        return ctx, browser
-
-    if not cfg.get("chatgpt.use_own_chrome_profile", False):
-        from .scraper import launch_context  # legacy shared-context path
-        return launch_context(pw, cfg, headless=headless)
-
-    # Use an isolated copy of the Chrome profile (Playwright requires non-default user data dir)
-    prepared = ensure_chatgpt_profile(cfg)
-    if prepared:
-        user_data_dir, profile_dir = str(prepared[0]), prepared[1]
-    else:
-        user_data_dir = str(cfg.resolve(cfg.get("chatgpt.user_data_dir") or ".browser-profile-chatgpt"))
-        profile_dir = cfg.get("chatgpt.chrome_profile_name", "Profile 1") or "Default"
-
-    channel = cfg.get("chatgpt.chrome_channel") or "chrome"
-
-    args = [
-        "--disable-blink-features=AutomationControlled",
-        "--no-sandbox",
-        "--disable-features=Translate,OptimizationHints,MediaRouter",
-        f"--profile-directory={profile_dir}",
-    ]
-    if cfg.get("browser.headless_new", True) and headless and channel == "chrome":
-        args.append("--headless=new")
-    elif headless:
-        args.append("--headless=new")
-
-    args += list(cfg.get("browser.extra_args", []) or [])
-
-    kwargs: dict[str, Any] = {
-        "headless": headless,
-        "viewport": cfg.get("browser.viewport", {"width": 1440, "height": 900}),
-        "locale": cfg.get("browser.locale", "en-US"),
-        "ignore_default_args": ["--enable-automation"],
-        "args": args,
-    }
-    executable = cfg.get("chatgpt.chrome_executable_path")
-    if executable:
-        kwargs["executable_path"] = executable
-    if cfg.get("browser.user_agent"):
-        kwargs["user_agent"] = cfg.get("browser.user_agent")
-    if cfg.get("browser.proxy"):
-        kwargs["proxy"] = {"server": cfg.get("browser.proxy")}
-    if channel:
-        kwargs["channel"] = channel
-
-    log.debug("launching ChatGPT on REAL Chrome profile %s at %s headless=%s",
-              profile_dir, user_data_dir, headless)
-    ctx = pw.chromium.launch_persistent_context(user_data_dir, **kwargs)
-    ctx.add_init_script(
-        "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
-        "window.chrome = window.chrome || { runtime: {} };"
-    )
     return ctx, None
 
 
