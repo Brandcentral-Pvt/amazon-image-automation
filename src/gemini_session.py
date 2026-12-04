@@ -176,10 +176,20 @@ def classify_gemini_page(page, prompt_selector: str) -> dict[str, str]:
     if sign_in:
         return {"state": "needs_login",
                 "detail": "Gemini is asking you to sign in. Close the automation Chrome and use Connect Gemini."}
-    try:
-        prompt_visible = page.locator(prompt_selector).first.is_visible(timeout=4000)
-    except Exception:
-        prompt_visible = False
+    # The dedicated Images page can wrap the editor inside rich-textarea,
+    # rather than the normal chat's role=textbox element.
+    prompt_visible = False
+    for candidate in (
+        'discovery-images-page rich-textarea [contenteditable="true"]',
+        'discovery-images-page rich-textarea',
+        prompt_selector,
+    ):
+        try:
+            if page.locator(candidate).first.is_visible(timeout=1800):
+                prompt_visible = True
+                break
+        except Exception:
+            continue
     if prompt_visible:
         return {"state": "ready", "detail": (
             "Gemini's prompt editor is available in the saved Chrome profile. "

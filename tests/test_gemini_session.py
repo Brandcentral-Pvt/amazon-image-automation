@@ -140,3 +140,22 @@ def test_gemini_ui_classification_never_reads_cookie_values():
     assert login_link["state"] == "needs_login"
     missing = classify_gemini_page(FakeGeminiPage(prompt=False), "input")
     assert missing["state"] == "browser_ready"
+
+
+def test_images_editor_ready_when_only_rich_textarea_is_visible():
+    from src.gemini_session import classify_gemini_page
+    from unittest.mock import Mock
+
+    class Page:
+        url = "https://gemini.google.com/images"
+
+        def locator(self, selector):
+            item = Mock()
+            item.inner_text.return_value = ""
+            item.first.is_visible.return_value = (
+                selector == "discovery-images-page rich-textarea"
+            )
+            return item
+
+    result = classify_gemini_page(Page(), 'div[contenteditable="true"][role="textbox"]')
+    assert result["state"] == "ready"

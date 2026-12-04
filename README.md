@@ -113,6 +113,32 @@ existing-connection mode above. The legacy settings for copying or
 refreshing your everyday Chrome profile are rejected, since copies can
 lose encrypted cookies and break login persistence.
 
+### Dedicated Gemini Images page
+
+For `https://gemini.google.com/images`, the normal image-generation
+workflow **does not** open a model picker, Tools menu, or select Create images.
+The Images page is already in generation mode. The required order is:
+
+1. Navigate to Images and verify a clean conversation.
+2. Upload and verify the selected reference images.
+3. Fill the Images page editor with the current panel prompt.
+4. Click the Images page submit button and wait for the latest image response.
+5. Validate the returned image, save it to the designated ASIN slot in
+   `output/<ASIN>/generated/`, and record its content hash.
+
+The code uses the operator-confirmed rich-textarea and submit button XPaths
+in `gemini.selectors.images_prompt_box` and
+`gemini.selectors.images_send_button`, with structural CSS fallbacks.
+The rich-textarea XPath identifies the outer component; the driver fills its
+editable child. The submit XPath identifies the inner span; the driver prefers
+clicking its enclosing button. These selectors can change when Google updates
+the interface. A failed submission will not be automatically repeated when
+the outcome is uncertain.
+
+Image-only mode bypasses the old `ensure_image_model` setting even if it
+remains enabled in an existing local config. Other Gemini routes still use the
+explicit mode-selection logic.
+
 ### Connect Gemini directly from the frontend
 
 With the API and dashboard running on the same computer, open **Settings >
