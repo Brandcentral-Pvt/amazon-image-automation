@@ -119,7 +119,7 @@ class FakeGeminiPage:
         locator = Mock()
         locator.inner_text.return_value = self.body
         locator.first.is_visible.return_value = (
-            self.sign_in if "accounts.google.com" in selector else self.prompt
+            self.sign_in if "ServiceLogin" in selector or ":has-text" in selector else self.prompt
         )
         return locator
 
