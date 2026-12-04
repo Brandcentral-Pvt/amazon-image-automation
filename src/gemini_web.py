@@ -205,6 +205,8 @@ def suggest_selectors(report: dict[str, Any], ratio: str = "3:4") -> dict[str, l
             add("attach_buttons", cands)
         if "model" in blob:
             add("model_picker", cands)
+        if "tools" in blob or "toolbox" in blob:
+            add("tools_button", cands)
         if "create image" in blob:
             add("create_image_option", cands)
         if "aspect ratio" in blob:
@@ -661,7 +663,8 @@ class GeminiWeb:
                 return True
             if attempt == 1:
                 self.page.wait_for_timeout(1500)
-        log.warning("No image-capable mode was confirmed; check gemini.image_model_hints")
+        log.warning("Gemini image mode unavailable: Tools > Create images could not be selected")
+        self._record_image_mode_diagnostics()
         return False
 
     def _image_hints(self) -> list[str]:
@@ -670,14 +673,48 @@ class GeminiWeb:
         # the picker menu item the UI provides is literally "Create image"
         return ["create image", "create images", *hints]
 
-    def _click_create_image_label(self) -> bool:
-        """Click the 'Create image' menu item by its real label element.
+    def _image_mode_active(self) -> bool:
+        """Accept an explicit active image chip, not mere browser reachability."""
+        candidates = self.cfg.get("gemini.selectors.image_mode_active") or []
+        if isinstance(candidates, str):
+            candidates = [candidates]
+        candidates = [*candidates,
+            'input-companion-chip:has-text("Create image")',
+            'input-companion-chip:has-text("Create images")',
+            '[data-test-id*="input-companion" i]:has-text("Create image")',
+            'button[aria-pressed="true"]:has-text("Create image")',
+            'button[aria-pressed="true"][aria-label*="image" i]',
+        ]
+        for selector in candidates:
+            try:
+                loc = self.page.locator(selector).first
+                if loc.count() and loc.is_visible(timeout=500):
+                    return True
+            except Exception:  # noqa: BLE001
+                continue
+        return False
 
-        Gemini's picker renders every menu row with a `div.gem-menu-item-label`;
-        clicking the label itself (which bubbles to the row) is the most stable
-        route there - the surrounding widget markup changes constantly.
+    def _click_create_image_label(self) -> bool:
+        """Select the actual image tool, not a text-model name.
+
+        Google's Tools menu has used both 'Images' and 'Create images'.
+        Scope short 'Images' labels to a menu, never the upload-files UI.
         """
-        hints = self._image_hints()
+        selectors = [
+            '[role="menuitem"]:has-text("Create images")',
+            '[role="menuitem"]:has-text("Create image")',
+            'toolbox-drawer-item button:has-text("Create image")',
+            'toolbox-drawer button:has-text("Create image")',
+            'div.gem-menu-item-label:text-is("Create images")',
+            'div.gem-menu-item-label:text-is("Create image")',
+            '[role="menuitem"]:text-is("Images")',
+            '[role="option"]:text-is("Images")',
+            'div.gem-menu-item-label:text-is("Images")',
+        ]
+        selected = self._click_first(selectors, per_selector_ms=900)
+        if selected:
+            log.info("selected Gemini image tool via %s", selected)
+            return True
         try:
             labels = self.page.locator("div.gem-menu-item-label")
             count = min(labels.count(), 40)
@@ -685,17 +722,38 @@ class GeminiWeb:
             return False
         for i in range(count):
             try:
-                text = (labels.nth(i).inner_text(timeout=700) or "").strip().lower()
+                text = " ".join((labels.nth(i).inner_text(timeout=500) or "").lower().split())
+                if text in ("images", "create image", "create images"):
+                    labels.nth(i).click(timeout=3000)
+                    log.info("selected Gemini image tool label: %r", text)
+                    return True
             except Exception:  # noqa: BLE001
                 continue
-            if text and any(h in text for h in hints):
-                try:
-                    labels.nth(i).click(timeout=3000)
-                    log.info("selected image mode: %r", text[:40])
-                    return True
-                except Exception:  # noqa: BLE001
-                    continue
         return False
+
+    def _record_image_mode_diagnostics(self) -> None:
+        """Record only relevant control labels; never save prompts/cookies."""
+        try:
+            inventory = self.page.evaluate(JS_BUTTONS) or []
+            if not isinstance(inventory, list):
+                return
+            controls = []
+            for item in inventory:
+                if not isinstance(item, dict) or not item.get("visible"):
+                    continue
+                blob = " ".join(str(item.get(k) or "") for k in ("aria", "text", "title", "testid")).lower()
+                if not any(word in blob for word in ("tools", "create image", "images", "toolbox")):
+                    continue
+                controls.append({key: str(item.get(key, ""))[:80]
+                                 for key in ("tag", "aria", "text", "testid")})
+            location = (self.page.url or "").split("?", 1)[0]
+            out = ensure_dir(PROJECT_ROOT / "logs" / "gemini")
+            stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+            report = out / f"image_mode_{stamp}.json"
+            write_json(report, {"url": location, "controls": controls[:40]})
+            log.warning("Gemini image tool selectors did not match. Safe control report: %s", report)
+        except Exception as exc:  # noqa: BLE001
+            log.debug("Could not record Gemini image-mode diagnostics: %s", type(exc).__name__)
 
     def _set_aspect_ratio_ui(self) -> bool:
         """Lock the create-image ASPECT RATIO dropdown (UI-side, per chat).
@@ -733,50 +791,57 @@ class GeminiWeb:
         return bool(clicked)
 
     def _pick_image_model(self) -> bool:
-        """One pass: open the picker, select Create image (XPath), lock aspect ratio (XPath)."""
-        openers = self.cfg.get("gemini.selectors.model_picker") or [
-            'button[aria-label*="model" i]', '[data-test-id*="model-selector" i]',
-            'button:has-text("Flash")', 'button:has-text("Pro")',
+        """Activate Gemini's image TOOL (not the separate text-model picker)."""
+        if self._image_mode_active():
+            log.debug("Gemini image tool already active; preserving current selection")
+            return True
+
+        # A dedicated Images page can expose a direct 'Create image' action.
+        direct = [
+            'button:has-text("Create images")',
+            'button:has-text("Create image")',
+            '[role="button"]:has-text("Create images")',
+            '[role="button"]:has-text("Create image")',
         ]
-        if not self._click_first(openers):
-            log.debug("model picker not found (skipping)")
-            return False
-        self.page.wait_for_timeout(1000)
-
-        # Select "Create image": exact XPath/CSS from config first, then the robust
-        # label-based click (div.gem-menu-item-label) as an AUTOMATIC fallback, so a
-        # UI change that breaks the configured selector cannot silently disable
-        # image mode (the failure mode is text-only replies for every slot).
-        create_img_sel = self._sel("create_image_option", '')
-        picked = False
-        if create_img_sel:
-            try:
-                if create_img_sel.startswith('//') or create_img_sel.startswith('xpath='):
-                    loc = self.page.locator(create_img_sel if create_img_sel.startswith('xpath=') else f"xpath={create_img_sel}")
-                else:
-                    loc = self.page.locator(create_img_sel)
-                if loc.count() > 0 and loc.is_visible(timeout=2000):
-                    loc.first.click(timeout=3000)
-                    log.info("selected 'Create image' via configured selector")
-                    picked = True
-                else:
-                    log.debug("create_image_option matched nothing - trying label fallback")
-            except Exception as e:  # noqa: BLE001
-                log.debug("create_image selector failed (%s) - trying label fallback", e)
-        else:
-            log.debug("create_image_option not configured - using label fallback")
-        if not picked:
-            picked = self._click_create_image_label()
-        if not picked:
-            return False
-
-        self.page.wait_for_timeout(1200)
-
-        # Set aspect ratio using XPath
-        ratio = str(self.cfg.get("gemini.aspect_ratio", "") or "").strip()
-        if ratio:
+        if self._click_first(direct, per_selector_ms=850):
+            log.info("selected Gemini Create images action")
+            self.page.wait_for_timeout(600)
             self._set_aspect_ratio_ui_xpath()
-        return True
+            return True
+
+        # The Google AI interface's Tools menu is distinct from its model picker.
+        openers = self.cfg.get("gemini.selectors.tools_button") or [
+            'button[aria-label*="Tools" i]',
+            'button:has-text("Tools")',
+            '[role="button"][aria-label*="Tools" i]',
+            'button[aria-label*="toolbox" i]',
+            'button:has(mat-icon:text-is("apps"))',
+            'button:has(mat-icon:text-is("build"))',
+        ]
+        if self._click_first(openers, per_selector_ms=1200):
+            self.page.wait_for_timeout(450)
+            # Operator-supplied explicit selector can override UI drift.
+            configured = self._sel("create_image_option", "")
+            picked = bool(self._click_first([configured], per_selector_ms=1100)) if configured else False
+            if not picked:
+                picked = self._click_create_image_label()
+            if picked:
+                log.info("selected image generation from Gemini Tools")
+                self.page.wait_for_timeout(600)
+                self._set_aspect_ratio_ui_xpath()
+                return True
+
+        # Legacy picker fallback only for old Gemini layouts.
+        old_picker = self.cfg.get("gemini.selectors.model_picker") or [
+            'button[aria-label*="model" i]',
+            '[data-test-id*="model-selector" i]',
+        ]
+        if self._click_first(old_picker, per_selector_ms=800):
+            self.page.wait_for_timeout(400)
+            if self._click_create_image_label():
+                self._set_aspect_ratio_ui_xpath()
+                return True
+        return False
 
     def _set_aspect_ratio_ui_xpath(self) -> bool:
         """Lock aspect ratio using XPath selectors from config."""

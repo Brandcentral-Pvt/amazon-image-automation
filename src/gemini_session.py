@@ -151,3 +151,80 @@ def browser_status(cfg: Config) -> dict:
         "cdp_reachable": cdp_reachable(endpoint),
         "google_authentication": "unverified",
     }
+
+
+def classify_gemini_page(page, prompt_selector: str) -> dict[str, str]:
+    """Read-only Gemini UI readiness check, without accessing Google cookies."""
+    url = str(page.url or "")
+    if urlsplit(url).hostname == "accounts.google.com":
+        return {"state": "needs_login",
+                "detail": "Google requires a sign-in. Use Connect Gemini in normal Chrome."}
+    try:
+        text = page.locator("body").inner_text(timeout=2000).lower()
+    except Exception:
+        text = ""
+    if ("browser or app may not be secure" in text
+            or "couldn't sign you in" in text):
+        return {"state": "needs_login",
+                "detail": "Google blocked the sign-in screen in this browser. Use normal Chrome to sign in."}
+    try:
+        sign_in = page.locator(
+            'a[href*="ServiceLogin"], button:has-text("Sign in"), a:has-text("Sign in")'
+        ).first.is_visible(timeout=500)
+    except Exception:
+        sign_in = False
+    if sign_in:
+        return {"state": "needs_login",
+                "detail": "Gemini is asking you to sign in. Close the automation Chrome and use Connect Gemini."}
+    try:
+        prompt_visible = page.locator(prompt_selector).first.is_visible(timeout=4000)
+    except Exception:
+        prompt_visible = False
+    if prompt_visible:
+        return {"state": "ready", "detail": (
+            "Gemini's prompt editor is available in the saved Chrome profile. "
+            "This checks the live UI, not your image quota or Google's future session validity."
+        )}
+    return {"state": "browser_ready",
+            "detail": "Chrome is running but the Gemini editor is not available yet. "
+                      "Check the Gemini tab for a sign-in request, error or loading screen."}
+
+
+def verify_gemini_ui(cfg: Config) -> dict[str, str]:
+    """Explicit user-initiated check of the Gemini page in an existing Chrome.
+
+    No new browser profile, tabs, navigation, generation prompts or cookie
+    operations. Detaching Playwright must not close the existing Chrome.
+    """
+    endpoint = _gemini_cdp_endpoint(cfg)
+    if not cdp_reachable(endpoint):
+        return {"state": "disconnected", "detail": "Chrome is not connected. Start the saved browser session."}
+    from playwright.sync_api import sync_playwright
+
+    try:
+        with sync_playwright() as pw:
+            browser = pw.chromium.connect_over_cdp(endpoint, timeout=8000)
+            pages = [page for context in browser.contexts for page in context.pages]
+            tab = next((page for page in pages
+                        if urlsplit(str(page.url or "")).hostname == "gemini.google.com"), None)
+            if tab is None:
+                if any(urlsplit(str(page.url or "")).hostname == "accounts.google.com"
+                       for page in pages):
+                    return {"state": "needs_login", "detail": (
+                        "Google sign-in is open. Close Chrome and use Connect Gemini "
+                        "to sign in through normal Chrome instead."
+                    )}
+                return {"state": "browser_ready", "detail": (
+                    "Chrome is connected, but no Gemini tab is open. "
+                    "Open https://gemini.google.com/images in that Chrome profile and check again."
+                )}
+            selector = str(cfg.get(
+                "gemini.selectors.prompt_box",
+                'div[contenteditable="true"][role="textbox"], rich-textarea div[contenteditable="true"]'
+            ))
+            return classify_gemini_page(tab, selector)
+    except Exception:
+        return {"state": "browser_ready", "detail": (
+            "Chrome responded but the Gemini UI could not be verified. "
+            "Check the browser tab and try again after it finishes loading."
+        )}

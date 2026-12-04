@@ -2,7 +2,9 @@ import { useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Play } from "lucide-react";
-import { useApi } from "../context";
+import { useApi, useResource } from "../context";
+import type { GeminiConnection } from "../types";
+import { GeminiConnectionPanel } from "../components/GeminiConnection";
 import { parseAsins, SLOT_LABELS } from "../lib/api";
 import { ErrorNotice, Heading, Notice, Panel } from "../components/Common";
 import { JobsPanel } from "../components/Jobs";
@@ -10,6 +12,7 @@ import { JobsPanel } from "../components/Jobs";
 export function GenerationPage() {
   const api = useApi(),
     queries = useQueryClient(),
+    gemini = useResource<GeminiConnection>("/api/gemini/connection", 12000),
     [params] = useSearchParams();
   const [asins, setAsins] = useState(params.get("asins") || ""),
     [notes, setNotes] = useState("");
@@ -18,10 +21,15 @@ export function GenerationPage() {
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
   const [error, setError] = useState<unknown>();
+  const geminiUnavailable = Boolean(gemini.data && typeof gemini.data.state === "string" && gemini.data.state !== "ready");
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError(null);
     setMessage("");
+    if (geminiUnavailable) {
+      setError(new Error("Connect Gemini and verify its prompt editor before starting generation."));
+      return;
+    }
     const parsed = parseAsins(asins);
     if (!parsed.asins.length || parsed.invalid.length) {
       setError(
@@ -60,6 +68,7 @@ export function GenerationPage() {
         title="Build the product image set"
         description="Use scraped references. Completed images are reused unless you choose to replace them."
       />
+      <GeminiConnectionPanel compact />
       <Panel title="New generation job">
         <form onSubmit={submit}>
           <div className="form-grid">
@@ -132,10 +141,11 @@ export function GenerationPage() {
           {message && <Notice success>{message}</Notice>}
           <div className="form-footer">
             <p className="muted small-text">
-              Generation uses your configured Gemini browser. Keep the session
-              available while jobs run.
+              {geminiUnavailable
+                ? "Connect Gemini above before queueing images. Your Google session stays in the saved Chrome profile."
+                : "Generation uses your saved Gemini Chrome profile. Keep Chrome open while jobs run."}
             </p>
-            <button className="button primary" type="submit" disabled={busy}>
+            <button className="button primary" type="submit" disabled={busy || geminiUnavailable}>
               <Play size={16} />
               {busy ? "Queueing..." : "Queue Gemini generation"}
             </button>

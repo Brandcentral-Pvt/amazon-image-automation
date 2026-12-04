@@ -35,24 +35,26 @@ export function HelpPage() {
             </li>
           </ol>
         </Panel>
-        <Panel title="Chrome and Gemini">
+        <Panel title="Connect Gemini from the dashboard">
           <p>
-            Existing browser mode attaches to a local Chrome DevTools Protocol
-            endpoint. The automation does not create that endpoint in a normal
-            browser window.
+            Open <Link to="/settings">Settings</Link> and select Connect Gemini.
+            The API opens normal installed Google Chrome on the computer running
+            the API. Sign in to Google there, then close all windows using that
+            dedicated Chrome profile.
           </p>
           <p>
-            Confirm the configured endpoint is reachable and the Gemini tab is
-            already signed in. The dashboard reports reachability separately
-            from account authentication.
+            Return to Settings, select Start saved Gemini session and then Check
+            Gemini login. Chrome reuses its saved profile and cookies across
+            application restarts. The API never exports Google cookies.
           </p>
           <p>
-            Isolated mode launches a separate automation profile. Select it
-            explicitly in <Link to="/settings">Settings</Link> if that is the
-            intended workflow.
+            If you are signed out later, close that Chrome window and select Sign
+            in again. Google may still expire or revoke your session.
           </p>
           <p className="muted">
-            A reachable browser is not a successful generation test.
+            The browser controls are local only and require your API token. A
+            reachable Chrome debugger is not proof that Gemini can generate
+            an image or that your account has quota remaining.
           </p>
         </Panel>
         <Panel title="Pause, cancel and retry">

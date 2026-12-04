@@ -11,6 +11,7 @@ import {
   Panel,
 } from "../components/Common";
 import { Tabs } from "../components/Tabs";
+import { GeminiConnectionPanel } from "../components/GeminiConnection";
 
 type Group = "gemini" | "studio" | "scraper" | "watermark" | "output";
 interface Field {
@@ -233,6 +234,11 @@ export function SettingsPage() {
   async function save(event: FormEvent) {
     event.preventDefault();
     if (!draft) return;
+    if (draft.watermark.enabled && !draft.watermark.engineDir.trim()) {
+      setTab("watermark");
+      setError(new Error("To enable watermark cleanup, enter the engine directory first. Otherwise turn watermark cleanup off."));
+      return;
+    }
     setBusy(true);
     setError(null);
     setMessage("");
@@ -265,6 +271,7 @@ export function SettingsPage() {
         title="Configure your workflow"
         description="These values are read from and saved to the API server. Gemini is the image provider."
       />
+      <GeminiConnectionPanel />
       <Panel title="Server connection">
         <div className="row between wrap">
           <div>

@@ -61,7 +61,9 @@ def _fetch(session: requests.Session, url: str, dest: Path, timeout: int = 30) -
                 if response.status_code in (301, 302, 303, 307, 308):
                     url = urljoin(url, response.headers.get("Location", ""))
                     continue
-                if response.status_code != 200 or not response.headers.get("Content-Type", "").startswith("image/"):
+                if response.status_code != 200 or not response.headers.get("Content-Type", "").lower().startswith("image/"):
+                    log.debug("Amazon CDN image rejected (HTTP %d, content-type %r)",
+                              response.status_code, response.headers.get("Content-Type", "")[:50])
                     return False
                 total = 0
                 with dest.open("wb") as stream:
@@ -96,15 +98,23 @@ def download_base_images(product, asin_dir: Path, cfg: Config) -> list[Path]:
         staging = Path(workspace) / "gallery"
         staging.mkdir()
         with requests.Session() as session:
-            for url in product.image_urls:
+            total_items = len(product.image_urls)
+            for item_number, url in enumerate(product.image_urls, start=1):
                 received = False
-                for candidate in hires_candidates(url):
+                fetch_failures = invalid_files = undersized = 0
+                candidates = hires_candidates(url)
+                for candidate in candidates:
                     temporary = Path(workspace) / "download.tmp"
                     temporary.unlink(missing_ok=True)
                     if not _fetch(session, candidate, temporary):
+                        fetch_failures += 1
                         continue
                     valid, width, height = _check_image(temporary, minimum)
                     if not valid:
+                        if not width or not height:
+                            invalid_files += 1
+                        else:
+                            undersized += 1
                         temporary.unlink(missing_ok=True)
                         continue
                     digest = image_fingerprint(temporary)
@@ -122,7 +132,12 @@ def download_base_images(product, asin_dir: Path, cfg: Config) -> list[Path]:
                     received = True
                     break
                 if not received:
-                    log.warning("No valid source image could be downloaded for one gallery item")
+                    log.warning(
+                        "Gallery item %d/%d: no validated source after %d candidates "
+                        "(download failures=%d, invalid images=%d, undersized=%d)",
+                        item_number, total_items, len(candidates),
+                        fetch_failures, invalid_files, undersized,
+                    )
                 if len(names) >= maximum:
                     break
         if not names:
@@ -141,6 +156,12 @@ def download_base_images(product, asin_dir: Path, cfg: Config) -> list[Path]:
         if backup.exists():
             shutil.rmtree(backup)
     log.info("%s: %d validated source images published", product.asin, len(names))
+    if len(names) < len(product.image_urls):
+        log.warning(
+            "%s: incomplete gallery (%d unique validated images from %d candidate gallery items). "
+            "Inspect the Amazon listing and the per-item CDN/size warnings.",
+            product.asin, len(names), len(product.image_urls),
+        )
     return [out_dir / name for name in names]
 
 

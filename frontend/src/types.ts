@@ -147,3 +147,14 @@ export interface Settings {
   };
   output: { root: string; keepBaseImages: true };
 }
+
+export interface GeminiConnection {
+  state: "disconnected" | "sign_in_open" | "browser_ready" | "ready" | "needs_login" | "unsupported";
+  detail: string;
+  browserMode: "existing" | "isolated";
+  browserConnected: boolean;
+  profileSaved: boolean;
+  profilePath: string;
+  checkedAt: string | null;
+  editorReady: boolean;
+}

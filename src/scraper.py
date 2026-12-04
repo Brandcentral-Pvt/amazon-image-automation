@@ -25,7 +25,9 @@ class BlockedError(RuntimeError):
 
 # --------------------------------------------------------------------- urls
 _IMG_RE = re.compile(
-    r"^(https://m\.media-amazon\.com/images/I/[A-Za-z0-9+\-_.]+?)(?:\._[A-Za-z0-9_,\-]+_)?\.(jpg|jpeg|png)$",
+    r"^(https://(?:(?:[A-Za-z0-9-]+\.)?media-amazon\.com|"
+    r"(?:[A-Za-z0-9-]+\.)?ssl-images-amazon\.com)/images/I/"
+    r"[A-Za-z0-9+\-_]+)(?:\._[A-Za-z0-9_,\-]+_)?\.(jpg|jpeg|png|webp)$",
     re.I,
 )
 
@@ -45,22 +47,28 @@ def validate_asin(asin: str) -> str:
 
 
 def hires_candidates(url: str) -> list[str]:
-    """Turn a thumbnail URL into an ordered list of hi-res candidates."""
+    """Prefer canonical full-size Amazon images; fall back to safe CDN variants.
+
+    Older image galleries use ssl-images-amazon.com and thumbnail modifiers,
+    which must be stripped before requesting their full-size originals.
+    """
     if not url:
         return []
-    url = url.split(" ")[0].strip()
-    m = _IMG_RE.match(url)
-    if not m:
+    url = url.strip().split(" ", 1)[0]
+    match = _IMG_RE.fullmatch(url)
+    if not match:
         return [url]
-    base, ext = m.group(1), m.group(2).lower()
-    out = [f"{base}._AC_SL{size}_.{ext}" for size in HIRES_LADDER]
-    out.append(f"{base}.{ext}")
-    seen, uniq = set(), []
-    for u in out:
-        if u not in seen:
-            seen.add(u)
-            uniq.append(u)
-    return uniq
+    base, ext = match.group(1), match.group(2).lower()
+    options = [
+        f"{base}.{ext}",
+        f"{base}._SL2000_.{ext}",
+        f"{base}._AC_SL2000_.{ext}",
+        f"{base}._SL1500_.{ext}",
+        f"{base}._AC_SL1500_.{ext}",
+        f"{base}._SX1500_.{ext}",
+        url,
+    ]
+    return list(dict.fromkeys(options))
 
 
 # --------------------------------------------------------------------- js extractors
@@ -128,6 +136,9 @@ _JS_EXTRACT = r"""
     push(landing.getAttribute('src') || '');
   }
   all('#altImages li img, #imageBlock img, #main-image-container img').forEach(img => {
+    // Prefer original gallery URLs; src may be a tiny preview or placeholder.
+    push(img.getAttribute('data-old-hires') || '');
+    push(img.getAttribute('data-src') || '');
     push(img.getAttribute('src'));
     const dyn = img.getAttribute('data-a-dynamic-image');
     if (dyn) { try { Object.keys(JSON.parse(dyn)).forEach(push); } catch (e) {} }

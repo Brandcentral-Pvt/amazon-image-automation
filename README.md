@@ -113,6 +113,44 @@ existing-connection mode above. The legacy settings for copying or
 refreshing your everyday Chrome profile are rejected, since copies can
 lose encrypted cookies and break login persistence.
 
+### Connect Gemini directly from the frontend
+
+With the API and dashboard running on the same computer, open **Settings >
+Gemini connection** or **Generation > Gemini connection**. The connection
+workflow uses authenticated local API routes and does not require terminal
+commands after the API is running:
+
+1. If Gemini is not connected, select **Connect Gemini**. Normal installed
+   Google Chrome opens with your one dedicated persistent profile. Sign in
+   to Google normally in this window.
+2. Close all windows using that Gemini Chrome profile, then select
+   **Start saved Gemini session** in the dashboard. Chrome starts with a
+   local debugging port and the **same profile**, keeping the session data
+   managed by Chrome itself.
+3. The dashboard checks the Gemini prompt editor in the existing Chrome
+   tab and displays **Gemini ready** only if the editor is visible. You may
+   manually select **Check Gemini login** again. Generation is disabled in
+   the UI when the connection has been confirmed unavailable.
+
+If Google expires the session, close the automated Chrome and select
+**Sign in again**, sign in normally and restart the saved session. If you
+already have a saved profile, you do not need to reconnect on every restart.
+An existing debugging endpoint alone never proves Google login or Gemini
+image-generation quota.
+
+Browser launch and verification endpoints accept the local dashboard bearer
+token and require the request to originate from the API machine's loopback
+interface. They reject requests while a generation or other pipeline job is
+active. This dashboard controls the Chrome installation on the **API computer**,
+not on another computer opening a remote frontend. The API must be installed
+and running there.
+
+**Cookie handling:** The browser stores its own login cookies in the fixed
+`gemini.user_data_dir` folder, which is not tracked in Git. The API does not
+copy cookie values, put them in a database, send them to the frontend, or
+store them in application-managed browser storage. Do not delete, move or
+replace this profile directory. Google may still expire or revoke sessions.
+
 ## CLI workflow
 
 Supply an ASIN with `--asin`, a comma-separated list with `--asins`, or a file with one ASIN or Amazon product URL per line. Blank lines and `#` comments are allowed. ASINs must contain exactly ten letters or digits. Invalid tokens and missing files fail instead of silently shrinking the requested batch.
