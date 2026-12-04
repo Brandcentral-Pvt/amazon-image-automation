@@ -25,7 +25,7 @@ def test_signin_opens_normal_chrome_without_playwright_or_debugging(tmp_path):
          patch("src.gemini_session.subprocess.Popen") as popen:
         path = open_normal_login(config)
     args = popen.call_args.args[0]
-    assert args == ["/chrome", f"--user-data-dir={path}",
+    assert args == [str(Path("/chrome")), f"--user-data-dir={path}",
                     "--new-window", "https://gemini.google.com/images"]
     assert not any("debug" in arg or "AutomationControlled" in arg for arg in args)
     assert path == dedicated_profile_dir(config)
