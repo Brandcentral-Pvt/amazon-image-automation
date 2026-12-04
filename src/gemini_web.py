@@ -242,6 +242,18 @@ def suggest_selectors(report: dict[str, Any], ratio: str = "3:4") -> dict[str, l
 # gemini.url in config.yaml or GEMINI_URL in .env. Capture fresh selectors for
 # the page with: python run.py probe --url https://gemini.google.com/images --steps
 DEFAULT_GEMINI_URL = "https://gemini.google.com/images"
+# Actual dedicated Images-page elements observed by the operator, December 4.
+# Prefer editable descendants of rich-textarea rather than filling its wrapper.
+DEFAULT_IMAGES_PROMPT_XPATH = (
+    '//*[@id="xap-skip-link-target"]/div/discovery-images-page/div/div[1]/'
+    'chat-window/div[2]/input-container/div/input-area-v2/div/fieldset/'
+    'div/div[3]/div/div/div/rich-textarea'
+)
+DEFAULT_IMAGES_SEND_XPATH = (
+    '//*[@id="xap-skip-link-target"]/div/discovery-images-page/div/div[1]/'
+    'chat-window/div[2]/input-container/div/input-area-v2/div/fieldset/'
+    'div/div[4]/div/div[2]/gem-icon-button/button/span[2]'
+)
 
 
 def dump_page_diagnostics(page, tag: str = "probe",
@@ -302,6 +314,7 @@ class GeminiWeb:
         self._attachments_ready = False
         self._attached_browser = None
         self._submission_attempted = False
+        self._images_entry_mode = False  # keep dedicated /images mode across reply route changes
         # download routing: every image Gemini hands us must land at its related place
         self._pending_dest: Path | None = None      # output/<ASIN>/generated/<slot file>
         self._handled_download: Path | None = None
@@ -338,7 +351,7 @@ class GeminiWeb:
         except BaseException:
             self.close()
             raise
-        # Do NOT select create image/aspect ratio here - will do in begin_batch after upload
+        # The /images route is already in image-generation mode. No tool selection needed.
 
     def close(self) -> None:
         try:
@@ -379,6 +392,79 @@ class GeminiWeb:
 
     def _gemini_url(self) -> str:
         return self.cfg.get("gemini.url", DEFAULT_GEMINI_URL) or DEFAULT_GEMINI_URL
+
+    def _is_dedicated_images_page(self) -> bool:
+        """Check actual navigation, not an optimistic configuration setting."""
+        from urllib.parse import urlsplit
+        try:
+            url = urlsplit(str(self.page.url or ""))
+            return (url.scheme == "https" and url.hostname == "gemini.google.com"
+                    and url.path.rstrip("/") == "/images")
+        except (AttributeError, TypeError, ValueError):
+            return False
+
+    def _in_images_workflow(self) -> bool:
+        # After a generated image, Google may navigate from /images to a
+        # conversation route. Keep the mode established at batch creation.
+        return bool(getattr(self, "_images_entry_mode", False) or self._is_dedicated_images_page())
+
+    def _image_prompt_candidates(self) -> list[str]:
+        xpath = str(self.cfg.get("gemini.selectors.images_prompt_box") or
+                    DEFAULT_IMAGES_PROMPT_XPATH).removeprefix("xpath=")
+        return [
+            'discovery-images-page rich-textarea [contenteditable="true"]',
+            'discovery-images-page rich-textarea [role="textbox"]',
+            f'xpath={xpath}',
+            'discovery-images-page [contenteditable="true"]',
+            self._sel("prompt_box", 'div[contenteditable="true"][role="textbox"]'),
+        ]
+
+    def _find_prompt_box(self):
+        """Find an editable element on /images rather than a custom-element shell."""
+        if not self._in_images_workflow():
+            return self.page.locator(self._sel(
+                "prompt_box", 'div[contenteditable="true"][role="textbox"]')).first
+        for selector in self._image_prompt_candidates():
+            try:
+                target = self.page.locator(selector).first
+                if not target.count() or not target.is_visible(timeout=900):
+                    continue
+                if target.evaluate("(el) => el.isContentEditable", timeout=900):
+                    return target
+                # rich-textarea is frequently a wrapper for its actual editor.
+                editable = target.locator('[contenteditable="true"]').first
+                if editable.count() and editable.is_visible(timeout=900):
+                    return editable
+            except Exception:  # noqa: BLE001
+                continue
+        return None
+
+    def _image_send_candidates(self) -> list[str]:
+        xpath = str(self.cfg.get("gemini.selectors.images_send_button") or
+                    DEFAULT_IMAGES_SEND_XPATH).removeprefix("xpath=")
+        # The supplied XPath targets span[2] inside the button. Click the
+        # actual button where possible, with the span as a final fallback.
+        button_xpath = xpath.rsplit("/", 1)[0] if xpath.endswith("/span[2]") else xpath
+        return [
+            f'xpath={button_xpath}',
+            'discovery-images-page gem-icon-button button[aria-label*="Send" i]',
+            'discovery-images-page gem-icon-button button[aria-label*="Submit" i]',
+            'discovery-images-page button[type="submit"]',
+            self._sel("send_button", 'button[aria-label*="Send" i]'),
+            f'xpath={xpath}',
+        ]
+
+    def _find_images_send_button(self):
+        for selector in self._image_send_candidates():
+            try:
+                buttons = self.page.locator(selector)
+                for i in range(min(buttons.count(), 12)):
+                    button = buttons.nth(i)
+                    if button.is_visible(timeout=1000) and button.is_enabled():
+                        return button
+            except Exception:  # noqa: BLE001
+                continue
+        return None
 
     def _frames(self):
         try:
@@ -469,7 +555,11 @@ class GeminiWeb:
         """Recognize sign-in requirements instead of retrying with a fresh browser."""
         box = self._sel("prompt_box")
         try:
-            visible = bool(self.page.locator(box).first.is_visible(timeout=10000))
+            if self._is_dedicated_images_page():
+                editor = self._find_prompt_box()
+                visible = bool(editor is not None and editor.is_visible(timeout=10000))
+            else:
+                visible = bool(self.page.locator(box).first.is_visible(timeout=10000))
         except Exception:  # noqa: BLE001
             visible = False
         if visible:
@@ -664,7 +754,14 @@ class GeminiWeb:
             self._pending_files = []
 
     def ensure_image_model(self) -> bool:
-        """Select 'Create image' in the model menu + lock the UI aspect ratio (2 passes)."""
+        """The dedicated /images surface is already image-capable.
+
+        Never toggle Tools, select Create images or try an aspect menu here.
+        Other Gemini surfaces retain their original explicit mode check.
+        """
+        if self._in_images_workflow():
+            log.debug("Dedicated Gemini Images page: image mode is already selected")
+            return True
         for attempt in (1, 2):
             if self._pick_image_model():
                 return True
@@ -891,7 +988,7 @@ class GeminiWeb:
 
     # ------------------------------------------------------------- simple 6-step workflow
     def begin_batch(self, reference_images: list | None = None) -> None:
-        """Isolate one product conversation and verify all references before generation."""
+        """Navigate to a clean image conversation, then attach product references."""
         refs = self._validated_references(reference_images or [])
         self.new_chat()
         self._reference_images = refs
@@ -927,18 +1024,22 @@ class GeminiWeb:
         self.page.wait_for_timeout(1500)
         self._cool_down_on_block()
         self._dismiss_overlays()
-        selectors = self.cfg.get("gemini.selectors.new_chat_button") or [
-            'button[aria-label*="New chat" i]', 'button:has-text("New chat")',
-            '[data-test-id*="new-chat" i]',
-        ]
-        self._click_first(selectors, per_selector_ms=800)
+        self._images_entry_mode = self._is_dedicated_images_page()
+        if not self._images_entry_mode:
+            selectors = self.cfg.get("gemini.selectors.new_chat_button") or [
+                'button[aria-label*="New chat" i]', 'button:has-text("New chat")',
+                '[data-test-id*="new-chat" i]',
+            ]
+            self._click_first(selectors, per_selector_ms=800)
+        # On /images, visiting the page is the entry action; generic New chat
+        # controls may switch to /app and accidentally lose image-generation mode.
         deadline = time.monotonic() + float(self.cfg.get("gemini.new_chat_timeout_sec", 15))
         while time.monotonic() < deadline:
             try:
                 blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
                 users = self.page.evaluate(JS_USER_MESSAGES)
-                box = self.page.locator(self._sel("prompt_box", 'div[contenteditable="true"][role="textbox"]')).first
-                if not box.is_visible():
+                box = self._find_prompt_box()
+                if box is None or not box.is_visible():
                     self.page.wait_for_timeout(500)
                     continue
                 text = box.evaluate("el => el.value !== undefined ? el.value : el.innerText", timeout=1000) or ""
@@ -978,15 +1079,23 @@ class GeminiWeb:
         self._baseline_blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
         users = self.page.evaluate(JS_USER_MESSAGES) or []
         self._baseline_users = len(users)
-        box = self.page.locator(self._sel("prompt_box", 'div[contenteditable="true"][role="textbox"]')).first
+        box = self._find_prompt_box()
+        if box is None:
+            raise GeminiError(
+                "Gemini Images prompt editor is unavailable. Confirm the dedicated "
+                "/images page and update gemini.selectors.images_prompt_box."
+            )
         box.fill(prompt, timeout=15000)
         actual = box.evaluate("el => el.value !== undefined ? el.value : el.innerText") or ""
         normalized = " ".join(prompt.split())
         if " ".join(actual.split()) != normalized:
             raise GeminiError("Gemini composer contents do not match the requested prompt")
-        buttons = self.page.locator(self._sel("send_button", 'button[aria-label*="Send" i]'))
-        button = next((buttons.nth(i) for i in range(buttons.count())
-                       if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()), None)
+        if self._in_images_workflow():
+            button = self._find_images_send_button()
+        else:
+            buttons = self.page.locator(self._sel("send_button", 'button[aria-label*="Send" i]'))
+            button = next((buttons.nth(i) for i in range(buttons.count())
+                           if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()), None)
         if button is None:
             raise GeminiError("No enabled Gemini send button is available")
         self._submission_attempted = True
