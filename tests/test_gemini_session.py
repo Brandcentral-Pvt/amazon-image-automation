@@ -104,3 +104,39 @@ def test_status_never_claims_valid_google_auth(tmp_path):
         info = browser_status(config)
     assert info["cdp_reachable"]
     assert info["google_authentication"] == "unverified"
+
+
+class FakeGeminiPage:
+    def __init__(self, url="https://gemini.google.com/images", body="",
+                 prompt=True, sign_in=False):
+        self.url = url
+        self.body = body
+        self.prompt = prompt
+        self.sign_in = sign_in
+
+    def locator(self, selector):
+        from unittest.mock import Mock
+        locator = Mock()
+        locator.inner_text.return_value = self.body
+        locator.first.is_visible.return_value = (
+            self.sign_in if "accounts.google.com" in selector else self.prompt
+        )
+        return locator
+
+
+def test_gemini_ui_classification_never_reads_cookie_values():
+    from src.gemini_session import classify_gemini_page
+
+    ready = classify_gemini_page(FakeGeminiPage(), "input")
+    assert ready["state"] == "ready"
+    signin = classify_gemini_page(FakeGeminiPage(
+        url="https://accounts.google.com/signin", prompt=False), "input")
+    assert signin["state"] == "needs_login"
+    blocked = classify_gemini_page(FakeGeminiPage(
+        body="This browser or app may not be secure", prompt=False), "input")
+    assert blocked["state"] == "needs_login"
+    login_link = classify_gemini_page(FakeGeminiPage(
+        prompt=False, sign_in=True), "input")
+    assert login_link["state"] == "needs_login"
+    missing = classify_gemini_page(FakeGeminiPage(prompt=False), "input")
+    assert missing["state"] == "browser_ready"

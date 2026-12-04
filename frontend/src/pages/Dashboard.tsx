@@ -96,6 +96,12 @@ export function Dashboard() {
                 status={health.data.gemini.status}
                 detail={health.data.gemini.detail}
               />
+              {health.data.gemini.authentication !== "ui_ready" && (
+                <Link className="button secondary small" to="/settings">
+                  Connect Gemini
+                  <ArrowUpRight size={15} />
+                </Link>
+              )}
               <HealthLine
                 title="Job worker"
                 status={
@@ -119,8 +125,8 @@ export function Dashboard() {
                 detail={`${formatBytes(health.data.storage.freeBytes)} free of ${formatBytes(health.data.storage.totalBytes)}`}
               />
               <p className="small-text muted">
-                Browser reachability does not confirm account login or
-                successful image generation.
+                A live Gemini editor check confirms readiness at that moment, not
+                future login validity or available image credits.
               </p>
             </div>
           ) : null}

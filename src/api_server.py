@@ -14,6 +14,7 @@ import re
 import secrets
 import shutil
 import threading
+import time
 import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
@@ -33,6 +34,9 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api_settings import SettingsUpdate, StrictModel, persist_settings, public_settings, validate_cdp_url
 from .config import Config, load_config
+from .browser import _gemini_cdp_endpoint
+from .gemini_session import (cdp_reachable, dedicated_profile_dir, open_automation_chrome,
+                             open_normal_login, verify_gemini_ui)
 from .jobs import JobConflict, JobManager, UNFINISHED, public_job, utc_now
 from .pipeline import Pipeline, write_bundle_index
 from .provenance import current_proof as _current_proof
@@ -416,6 +420,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     config = config_loader or load_config
     operation_lock = threading.RLock()
     current_config: list[Config | None] = [None]
+    gemini_check: dict[str, Any] = {}
 
     def cfg() -> Config:
         return current_config[0] or config()
@@ -670,11 +675,108 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                        "avgGenerationTime": round(sum(durations) / len(durations), 1) if durations else 0,
                        "reviewPending": pending, "reviewApproved": approved, "reviewRejected": rejected})
 
+    def require_local_gemini_action(request: Request) -> None:
+        """Only the computer running this API can launch Chrome processes."""
+        client_host = request.client.host if request.client else ""
+        if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+            raise HTTPException(403, "Gemini browser controls are available only on the computer running this API.")
+        if manager(request).store.active_count():
+            raise HTTPException(409, "Finish or cancel current jobs before changing or verifying the Gemini browser.")
+        if cfg().get("gemini.browser_mode", "existing") != "existing":
+            raise HTTPException(409, "Select Existing Chrome in Settings and save before connecting Gemini.")
+
+    def gemini_connection() -> dict[str, Any]:
+        settings = cfg()
+        mode = str(settings.get("gemini.browser_mode", "existing"))
+        profile = dedicated_profile_dir(settings)
+        connected = False
+        if mode == "existing":
+            connected = cdp_reachable(_gemini_cdp_endpoint(settings))
+        if not connected and gemini_check.get("state") not in (None, "sign_in_open"):
+            gemini_check.clear()
+        recent = (connected and gemini_check.get("checkedMonotonic") is not None
+                  and time.monotonic() - gemini_check["checkedMonotonic"] <= 120)
+        if mode != "existing":
+            state = "unsupported"
+            detail = "Set browser connection to Existing Chrome in Settings to use the secure Gemini connect flow."
+        elif connected:
+            state = gemini_check.get("state", "browser_ready") if recent else "browser_ready"
+            detail = (gemini_check.get("detail") if recent else
+                      "Chrome is connected. Check the Gemini tab to confirm that the prompt editor is available.")
+        elif gemini_check.get("state") == "sign_in_open":
+            state = "sign_in_open"
+            detail = "Sign in to Google in the normal Chrome window. Close that Chrome profile, then start the saved session."
+        else:
+            state = "disconnected"
+            detail = ("A saved browser profile is available. Start the saved session, then check Gemini."
+                      if profile.is_dir() else
+                      "Gemini is not connected. Select Connect Gemini to sign in using installed Google Chrome.")
+        return {
+            "state": state,
+            "detail": detail,
+            "browserMode": mode,
+            "browserConnected": connected,
+            "profileSaved": profile.is_dir(),
+            "profilePath": str(profile),
+            "checkedAt": gemini_check.get("checkedAt") if recent else None,
+            "loginVerified": state == "ready",
+        }
+
+    @application.get("/api/gemini/connection", dependencies=protected)
+    def get_gemini_connection():
+        return api_ok(gemini_connection())
+
+    @application.post("/api/gemini/connect", dependencies=protected)
+    def connect_gemini(request: Request):
+        require_local_gemini_action(request)
+        with operation_lock:
+            with _write_lock(cfg()):
+                try:
+                    open_normal_login(cfg())
+                except (RuntimeError, OSError, ValueError) as exc:
+                    raise HTTPException(409, _safe_detail(exc)) from exc
+            gemini_check.clear()
+            gemini_check["state"] = "sign_in_open"
+        return api_ok(gemini_connection(), "Normal Chrome opened for Google sign-in. Close it after signing in.")
+
+    @application.post("/api/gemini/start", dependencies=protected)
+    def start_gemini_browser(request: Request):
+        require_local_gemini_action(request)
+        with operation_lock:
+            with _write_lock(cfg()):
+                if not dedicated_profile_dir(cfg()).is_dir():
+                    raise HTTPException(409, "No saved Chrome profile yet. Select Connect Gemini and sign in first.")
+                try:
+                    open_automation_chrome(cfg())
+                except (RuntimeError, OSError, ValueError) as exc:
+                    raise HTTPException(409, _safe_detail(exc)) from exc
+            gemini_check.clear()
+        return api_ok(gemini_connection(), "Chrome started using the same saved Google profile.")
+
+    @application.post("/api/gemini/verify", dependencies=protected)
+    def verify_gemini_connection(request: Request):
+        require_local_gemini_action(request)
+        with operation_lock:
+            with _write_lock(cfg()):
+                result = verify_gemini_ui(cfg())
+            gemini_check.clear()
+            if result["state"] != "disconnected":
+                gemini_check.update({
+                    "state": result["state"],
+                    "detail": result["detail"],
+                    "checkedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    "checkedMonotonic": time.monotonic(),
+                })
+        return api_ok(gemini_connection(), "Gemini browser check completed.")
+
     @application.get("/api/health", dependencies=protected)
     def get_health(request: Request):
         settings = cfg()
         mode = settings.get("gemini.browser_mode", "existing")
         reachable = _probe_cdp(settings.get("gemini.cdp_url", "http://127.0.0.1:9222")) if mode == "existing" else None
+        verified = bool(reachable and gemini_check.get("state") == "ready"
+                        and gemini_check.get("checkedMonotonic") is not None
+                        and time.monotonic() - gemini_check["checkedMonotonic"] <= 120)
         engine = Path(_engine_dir(settings))
         model = _resolve_model(settings, str(engine))
         engine_ok = (engine / "wm_core.py").is_file() and model.is_file()
@@ -683,8 +785,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         jobs = list(manager(request).store.records(unfinished=True))
         return api_ok({"scraper": {"status": "unverified", "detail": "Configuration loaded. No live Amazon scrape was performed by this health check."},
                        "gemini": {"status": "reachable" if reachable else "unreachable" if mode == "existing" else "unverified",
-                                  "browserMode": mode, "cdpReachable": reachable, "authentication": "unverified",
-                                  "detail": "Local browser debugging endpoint responds. Gemini sign-in and image generation still require a live run." if reachable else "The configured local CDP endpoint is unavailable." if mode == "existing" else "Isolated browser mode is configured. Browser authentication has not been tested."},
+                                  "browserMode": mode, "cdpReachable": reachable, "authentication": "ui_ready" if verified else "unverified",
+                                  "detail": "Gemini editor was verified recently. Quota and future login validity are not guaranteed." if verified else "Chrome is reachable. Open Gemini connection to check the signed-in editor." if reachable else "Gemini Chrome is disconnected. Open Settings to connect." if mode == "existing" else "Isolated browser mode is configured. Browser authentication has not been tested."},
                        "watermark": {"status": "disabled" if not enabled else "available" if engine_ok else "unavailable",
                                      "detail": "Watermark cleanup disabled." if not enabled else "Engine and model files found; execution has not been tested." if engine_ok else "Watermark engine or model file is missing."},
                        "storage": {"status": "healthy" if usage.free > 1024 ** 3 else "warning", "freeBytes": usage.free, "totalBytes": usage.total},

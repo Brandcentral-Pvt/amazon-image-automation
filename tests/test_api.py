@@ -372,5 +372,84 @@ class APIContracts(unittest.TestCase):
                 self.assertEqual(token_file.read_text().strip(), token)
 
 
+
+    def test_gemini_connection_requires_auth_and_local_profile(self):
+        for route in ("/api/gemini/connection",):
+            self.assertEqual(self.client.get(route).status_code, 401)
+        for route in ("/api/gemini/connect", "/api/gemini/start", "/api/gemini/verify"):
+            self.assertEqual(self.client.post(route, json={}).status_code, 401)
+
+        path = self.root / "persistent-google-chrome"
+        self.raw["gemini"]["user_data_dir"] = str(path)
+        self.save_raw()
+        with patch("src.api_server.cdp_reachable", return_value=False):
+            initial = self.client.get("/api/gemini/connection", headers=self.headers).json()["data"]
+            self.assertEqual(initial["state"], "disconnected")
+            self.assertFalse(initial["browserConnected"])
+            self.assertFalse(initial["profileSaved"])
+            self.assertFalse(initial["loginVerified"])
+            self.assertNotIn("cookies", initial)
+            with patch("src.api_server.open_automation_chrome") as start:
+                response = self.client.post("/api/gemini/start", json={}, headers=self.headers)
+                self.assertEqual(response.status_code, 409)
+                start.assert_not_called()
+
+            with patch("src.api_server.open_normal_login") as login:
+                response = self.client.post("/api/gemini/connect", json={}, headers=self.headers)
+                self.assertEqual(response.status_code, 200, response.text)
+                self.assertEqual(response.json()["data"]["state"], "sign_in_open")
+                login.assert_called_once()
+
+        path.mkdir(parents=True)
+        with patch("src.api_server.cdp_reachable", return_value=True), \
+             patch("src.api_server.open_automation_chrome") as launch:
+            started = self.client.post("/api/gemini/start", json={}, headers=self.headers)
+            self.assertEqual(started.status_code, 200, started.text)
+            self.assertEqual(started.json()["data"]["state"], "browser_ready")
+            launch.assert_called_once()
+            with patch("src.api_server.verify_gemini_ui",
+                       return_value={"state": "ready", "detail": "Gemini prompt editor visible."}) as verify:
+                verified = self.client.post("/api/gemini/verify", json={}, headers=self.headers)
+                self.assertEqual(verified.status_code, 200, verified.text)
+                self.assertEqual(verified.json()["data"]["state"], "ready")
+                self.assertTrue(verified.json()["data"]["loginVerified"])
+                self.assertTrue(verified.json()["data"]["checkedAt"])
+                verify.assert_called_once()
+            with patch("src.api_server._probe_cdp", return_value=True):
+                health = self.client.get("/api/health", headers=self.headers).json()["data"]
+            self.assertEqual(health["gemini"]["authentication"], "ui_ready")
+
+        with patch("src.api_server.cdp_reachable", return_value=False):
+            stale = self.client.get("/api/gemini/connection", headers=self.headers).json()["data"]
+            self.assertFalse(stale["loginVerified"])
+            self.assertEqual(stale["state"], "disconnected")
+
+    def test_browser_actions_reject_active_jobs_and_do_not_launch(self):
+        self.client.post("/api/generate", json={"asins": [ASIN]}, headers=self.headers)
+        with patch("src.api_server.open_normal_login") as login, \
+             patch("src.api_server.open_automation_chrome") as launch, \
+             patch("src.api_server.verify_gemini_ui") as verify:
+            for action in ("connect", "start", "verify"):
+                response = self.client.post("/api/gemini/" + action, json={}, headers=self.headers)
+                self.assertEqual(response.status_code, 409, action)
+            login.assert_not_called()
+            launch.assert_not_called()
+            verify.assert_not_called()
+
+    def test_browser_launch_failure_is_actionable_and_profile_is_not_cleared(self):
+        profile = self.root / "existing-gemini-profile"
+        profile.mkdir()
+        (profile / "sentinel.txt").write_text("keep", encoding="utf-8")
+        self.raw["gemini"]["user_data_dir"] = str(profile)
+        self.save_raw()
+        with patch("src.api_server.cdp_reachable", return_value=False), \
+             patch("src.api_server.open_automation_chrome",
+                   side_effect=RuntimeError("Close ALL normal Chrome windows first.")):
+            response = self.client.post("/api/gemini/start", json={}, headers=self.headers)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("Close ALL normal Chrome", response.json()["error"])
+        self.assertEqual((profile / "sentinel.txt").read_text(encoding="utf-8"), "keep")
+
+
 if __name__ == "__main__":
     unittest.main()

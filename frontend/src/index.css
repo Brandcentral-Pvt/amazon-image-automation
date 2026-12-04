@@ -1405,3 +1405,28 @@ legend {
   min-width: 0;
   overflow-wrap: anywhere;
 }
+
+
+/* Dedicated Gemini account connection inside the existing panel design. */
+.gemini-connection-summary { margin-bottom: 12px; }
+.gemini-connection-summary .row { margin-bottom: 6px; }
+.gemini-connection-summary .row strong { font-size: 0.95rem; }
+.gemini-connect-actions { margin: 12px 0; }
+.gemini-verified-note {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--green);
+  font-size: 0.84rem;
+  margin-bottom: 12px;
+}
+.gemini-profile-note {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  border-top: 1px solid var(--border);
+  padding-top: 12px;
+  margin-bottom: 0;
+}
+.gemini-profile-note svg { flex-shrink: 0; margin-top: 2px; }
+.gemini-connection.compact .gemini-connection-summary { margin-bottom: 7px; }
