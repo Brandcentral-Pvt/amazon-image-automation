@@ -319,6 +319,72 @@ def cmd_health(args) -> int:
     return 0
 
 
+def cmd_api(args) -> int:
+    """Start the local API server for the dashboard.
+    
+    The API server runs on http://127.0.0.1:8000 and provides REST endpoints
+    for the web dashboard. It requires a valid API token (from API_TOKEN env
+    var or .api-token file).
+    
+    In production, run behind a reverse proxy with TLS. For local development,
+    this command starts the server in the foreground.
+    """
+    import uvicorn
+    from src.api_server import create_app
+    
+    cfg = _config(args)
+    cfg.validate()
+    cfg.out_root().mkdir(parents=True, exist_ok=True)
+    
+    print(f"Starting API server on http://127.0.0.1:8000")
+    print("Press Ctrl+C to stop")
+    
+    app = create_app(config_loader=lambda: cfg, start_worker=True)
+    uvicorn.run(app, host="127.0.0.1", port=8000, workers=1, log_level="info")
+    return 0
+
+
+def cmd_dashboard(args) -> int:
+    """Start the frontend dashboard development server.
+    
+    Requires the API server to be running first (python run.py api).
+    The dashboard will be available at http://127.0.0.1:5173
+    """
+    import subprocess
+    import os
+    import sys
+    
+    frontend_dir = Path("frontend")
+    if not frontend_dir.exists():
+        print("Frontend directory not found. Run from repository root.")
+        return 1
+    
+    # Use full npm path on Windows
+    if sys.platform == "win32":
+        npm_cmd = r"C:\Program Files\nodejs\npm.cmd"
+    else:
+        npm_cmd = "npm"
+    
+    # Check if node_modules exists
+    if not (frontend_dir / "node_modules").exists():
+        print("Installing frontend dependencies...")
+        result = subprocess.run([npm_cmd, "install"], cwd=frontend_dir)
+        if result.returncode != 0:
+            print("Failed to install dependencies")
+            return 1
+    
+    print(f"Starting dashboard on http://127.0.0.1:5173")
+    print("Press Ctrl+C to stop")
+    
+    try:
+        subprocess.run([npm_cmd, "run", "dev"], cwd=frontend_dir, check=True)
+    except subprocess.CalledProcessError:
+        return 1
+    except KeyboardInterrupt:
+        return 130
+    return 0
+
+
 def cmd_probe(args) -> int:
     """Open a Gemini page in the persistent profile and dump page diagnostics.
 
@@ -422,6 +488,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     _common(sub.add_parser("auto", help="single-command: auto-start Chrome + scrape + generate (full workflow)"))
 
+    api_sp = sub.add_parser("api", help="start the local API server for the web dashboard")
+    _common(api_sp)
+    api_sp.add_argument("--port", type=int, default=8000, help="API server port")
+
+    dashboard_sp = sub.add_parser("dashboard", help="start the frontend dashboard dev server")
+    _common(dashboard_sp)
+    dashboard_sp.add_argument("--port", type=int, default=5173, help="Dashboard server port")
+
     sp = sub.add_parser("probe", help="dump Gemini page diagnostics + suggested selectors (for /images etc.)")
     _common(sp)
     sp.add_argument("--interactive", action="store_true",
@@ -460,6 +534,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_health(args)
         if args.cmd == "auto":
             return cmd_auto(args)
+        if args.cmd == "api":
+            return cmd_api(args)
+        if args.cmd == "dashboard":
+            return cmd_dashboard(args)
     except KeyboardInterrupt:
         log.warning("interrupted")
         return 130
