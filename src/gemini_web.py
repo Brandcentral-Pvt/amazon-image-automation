@@ -551,8 +551,12 @@ class GeminiWeb:
             except Exception:  # noqa: BLE001
                 pass
 
-    def _assert_logged_in(self) -> None:
-        """Recognize sign-in requirements instead of retrying with a fresh browser."""
+    def _assert_logged_in(self, attempt_recovery: bool = True) -> None:
+        """Recognize sign-in requirements instead of retrying with a fresh browser.
+        
+        Args:
+            attempt_recovery: If True, try to recover by reloading the page before failing.
+        """
         box = self._sel("prompt_box")
         try:
             if self._is_dedicated_images_page():
@@ -564,6 +568,28 @@ class GeminiWeb:
             visible = False
         if visible:
             return
+        
+        # Try recovery: reload the page and wait
+        if attempt_recovery:
+            log.info("Prompt box not visible, attempting recovery by reloading page...")
+            try:
+                self.page.goto(self._gemini_url(), wait_until="domcontentloaded")
+                self.page.wait_for_timeout(3000)
+                self._cool_down_on_block()
+                self._dismiss_overlays()
+                
+                # Re-check
+                if self._is_dedicated_images_page():
+                    editor = self._find_prompt_box()
+                    visible = bool(editor is not None and editor.is_visible(timeout=10000))
+                else:
+                    visible = bool(self.page.locator(box).first.is_visible(timeout=10000))
+                if visible:
+                    log.info("Recovery successful: prompt box now visible")
+                    return
+            except Exception as exc:
+                log.debug("Recovery attempt failed: %s", exc)
+        
         try:
             url = str(self.page.url or "")
             insecure = "browser or app may not be secure" in self.page.locator("body").inner_text(timeout=1000).lower()
@@ -1063,9 +1089,16 @@ class GeminiWeb:
         every_slot = bool(self.cfg.get("gemini.ensure_image_model_every_slot", True))
         return every_slot or self.cfg.get("gemini.new_chat_per_slot", False)
 
-    def send_prompt(self, prompt: str) -> None:
+    def send_prompt(self, prompt: str, max_retries: int = 2) -> None:
+        """Send a prompt with automatic retry on submission uncertainty.
+        
+        Args:
+            prompt: The prompt text to send
+            max_retries: Maximum number of retry attempts for uncertain submissions
+        """
         if not prompt.strip():
             raise GeminiError("An empty image prompt cannot be submitted")
+        
         stop_selector = self._sel("stop_button", 'button[aria-label*="Stop" i]')
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
@@ -1075,6 +1108,7 @@ class GeminiWeb:
             self.page.wait_for_timeout(500)
         else:
             raise GeminiError("Gemini is still generating the previous response")
+        
         self._baseline_images = int(self.page.evaluate(JS_COUNT_IMAGES))
         self._baseline_blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
         users = self.page.evaluate(JS_USER_MESSAGES) or []
@@ -1085,37 +1119,68 @@ class GeminiWeb:
                 "Gemini Images prompt editor is unavailable. Confirm the dedicated "
                 "/images page and update gemini.selectors.images_prompt_box."
             )
-        box.fill(prompt, timeout=15000)
-        actual = box.evaluate("el => el.value !== undefined ? el.value : el.innerText") or ""
+        
         normalized = " ".join(prompt.split())
-        if " ".join(actual.split()) != normalized:
-            raise GeminiError("Gemini composer contents do not match the requested prompt")
-        if self._in_images_workflow():
-            button = self._find_images_send_button()
-        else:
-            buttons = self.page.locator(self._sel("send_button", 'button[aria-label*="Send" i]'))
-            button = next((buttons.nth(i) for i in range(buttons.count())
-                           if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()), None)
-        if button is None:
-            raise GeminiError("No enabled Gemini send button is available")
-        self._submission_attempted = True
-        self._attachments_ready = False
-        try:
-            button.click(timeout=5000)
-        except Exception as exc:
-            raise GeminiSubmissionUncertain("Gemini send action did not confirm; automatic resend stopped") from exc
-        deadline = time.monotonic() + float(self.cfg.get("gemini.submission_timeout_sec", 15))
-        while time.monotonic() < deadline:
+        
+        for attempt in range(max_retries + 1):
+            if attempt > 0:
+                log.warning("Retrying prompt submission (attempt %d/%d)", attempt, max_retries)
+                self.page.wait_for_timeout(2000)
+                # Verify we're still on a clean state
+                try:
+                    box = self._find_prompt_box()
+                    if box is None:
+                        raise GeminiError("Prompt box lost during retry")
+                except Exception:
+                    raise GeminiError("Could not recover for retry")
+            
+            box.fill(prompt, timeout=15000)
+            actual = box.evaluate("el => el.value !== undefined ? el.value : el.innerText") or ""
+            if " ".join(actual.split()) != normalized:
+                raise GeminiError("Gemini composer contents do not match the requested prompt")
+            
+            if self._in_images_workflow():
+                button = self._find_images_send_button()
+            else:
+                buttons = self.page.locator(self._sel("send_button", 'button[aria-label*="Send" i]'))
+                button = next((buttons.nth(i) for i in range(buttons.count())
+                               if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()), None)
+            if button is None:
+                raise GeminiError("No enabled Gemini send button is available")
+            
+            self._submission_attempted = True
+            self._attachments_ready = False
             try:
-                messages = self.page.evaluate(JS_USER_MESSAGES) or []
-                matches = any(normalized in " ".join(str(text).split())
-                              for text in messages[self._baseline_users:])
-                if matches or int(self.page.evaluate(JS_COUNT_BLOCKS)) > self._baseline_blocks:
-                    return
-            except Exception:
-                pass
-            self.page.wait_for_timeout(300)
-        raise GeminiSubmissionUncertain("Gemini prompt acceptance could not be verified; automatic resend stopped")
+                button.click(timeout=5000)
+            except Exception as exc:
+                if attempt < max_retries:
+                    log.warning("Send click failed, will retry: %s", exc)
+                    continue
+                raise GeminiSubmissionUncertain("Gemini send action did not confirm; automatic resend stopped") from exc
+            
+            # Wait for submission confirmation
+            deadline = time.monotonic() + float(self.cfg.get("gemini.submission_timeout_sec", 15))
+            confirmed = False
+            while time.monotonic() < deadline:
+                try:
+                    messages = self.page.evaluate(JS_USER_MESSAGES) or []
+                    matches = any(normalized in " ".join(str(text).split())
+                                  for text in messages[self._baseline_users:])
+                    if matches or int(self.page.evaluate(JS_COUNT_BLOCKS)) > self._baseline_blocks:
+                        confirmed = True
+                        break
+                except Exception:
+                    pass
+                self.page.wait_for_timeout(300)
+            
+            if confirmed:
+                return
+            
+            if attempt < max_retries:
+                log.warning("Prompt submission not confirmed, will retry")
+                continue
+        
+        raise GeminiSubmissionUncertain("Gemini prompt acceptance could not be verified after retries; automatic resend stopped")
 
     def _new_reply_ready(self) -> bool:
         try:
@@ -1174,13 +1239,37 @@ class GeminiWeb:
             log.debug("dismissed lightbox/modal after generation")
         return dismissed
 
+    def _check_rate_limited(self) -> bool:
+        """Check if Gemini is showing rate limit / quota exceeded messages."""
+        try:
+            # Check for common rate limit indicators
+            text = self.page.locator("body").inner_text(timeout=1000).lower()
+            rate_limit_markers = [
+                "rate limit", "quota exceeded", "too many requests",
+                "try again later", "limit reached", "daily limit",
+                "out of credits", "generation limit"
+            ]
+            return any(marker in text for marker in rate_limit_markers)
+        except Exception:
+            return False
+
     def wait_for_generation(self) -> None:
         deadline = time.monotonic() + float(self.cfg.get("gemini.generation_timeout_sec", 180))
         stop_selector = self._sel("stop_button", 'button[aria-label*="Stop" i]')
         stable = 0
         running = True
+        rate_limit_checked = False
         while time.monotonic() < deadline:
             try:
+                # Check for rate limiting periodically
+                if not rate_limit_checked and time.monotonic() > deadline - 60:
+                    if self._check_rate_limited():
+                        raise GeminiError(
+                            "Gemini rate limit or quota exceeded. "
+                            "Wait before retrying or check your Google AI Studio quota."
+                        )
+                        rate_limit_checked = True
+                
                 controls = self.page.locator(stop_selector)
                 running = any(controls.nth(i).is_visible() for i in range(controls.count()))
                 stable = stable + 1 if self._new_reply_ready() and not running else 0
@@ -1197,6 +1286,12 @@ class GeminiWeb:
             completed_text = False
         if completed_text:
             raise GeminiError("Gemini completed its response without a usable image")
+        # Check for rate limit on timeout too
+        if self._check_rate_limited():
+            raise GeminiError(
+                "Gemini rate limit or quota exceeded. "
+                "Wait before retrying or check your Google AI Studio quota."
+            )
         raise GeminiSubmissionUncertain("Gemini generation completion is uncertain; automatic resend stopped")
 
     def collect_images(self) -> list[dict[str, Any]]:

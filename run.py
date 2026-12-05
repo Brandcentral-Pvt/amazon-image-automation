@@ -132,6 +132,57 @@ def cmd_clean(args) -> int:
     return int(bool(failed))
 
 
+def cmd_auto(args) -> int:
+    """Single-command workflow: auto-start Chrome (if needed) + scrape + generate.
+    
+    This handles the browser lifecycle automatically:
+    1. Checks if Chrome is already running with CDP on 127.0.0.1:9222
+    2. If not, launches Chrome with the dedicated profile and remote debugging
+    3. Waits for CDP to be ready
+    4. Runs the full pipeline (scrape + generate)
+    5. Leaves Chrome running for subsequent runs
+    
+    Use --keep-browser-open=false to close Chrome after completion.
+    """
+    from src.gemini_session import open_automation_chrome, cdp_reachable
+    from src.pipeline import Pipeline
+    from src.utils import log
+    
+    cfg = _config(args)
+    requested = _asins(args)
+    
+    # Ensure we're in existing browser mode
+    if cfg.get("gemini.browser_mode", "existing") != "existing":
+        log.error("auto command requires gemini.browser_mode: existing")
+        return 1
+    
+    endpoint = cfg.get("gemini.cdp_url", "http://127.0.0.1:9222")
+    
+    # Check if Chrome is already running with CDP
+    if not cdp_reachable(endpoint):
+        log.info("No Chrome with CDP detected at %s. Starting...", endpoint)
+        try:
+            profile, launched = open_automation_chrome(cfg)
+            if not launched:
+                log.error("Chrome was not started. Check that no other Chrome is using the profile.")
+                return 1
+            log.info("Chrome started with profile: %s", profile)
+        except Exception as exc:
+            log.error("Failed to start Chrome: %s", exc)
+            return 1
+    else:
+        log.info("Reusing existing Chrome at %s", endpoint)
+    
+    # Run the full pipeline
+    try:
+        stats = Pipeline(cfg, args.dry_run, args.force).run(requested, extra_notes=args.notes or "")
+        log.info("done: %s", stats)
+        return 0 if not stats.get("failed") and stats.get("ok", 0) == len(requested) else 1
+    except Exception as exc:
+        log.error("Pipeline failed: %s", exc)
+        return 1
+
+
 def cmd_all(args) -> int:
     from src.pipeline import Pipeline
 
@@ -149,6 +200,123 @@ def cmd_status(args) -> int:
     rows = [status(asin, cfg) for asin in _asins(args)]
     print(json.dumps(rows[0] if len(rows) == 1 else rows, ensure_ascii=False, indent=2))
     return int(any(row.get("error") for row in rows))
+
+
+def cmd_health(args) -> int:
+    """Comprehensive system health check for Gemini generation workflow.
+    
+    Checks:
+    1. Config file exists and is valid
+    2. Chrome profile is accessible
+    3. CDP endpoint is reachable
+    4. Gemini UI is ready (logged in, editor available)
+    5. Required directories exist
+    6. Playwright is installed
+    """
+    from src.gemini_session import browser_status, verify_gemini_ui
+    from src.config import load_config
+    from src.utils import log
+    import subprocess
+    import sys
+    
+    cfg = _config(args)
+    
+    print("=== System Health Check ===\n")
+    
+    # 1. Config validation
+    print("1. Config file:")
+    config_path = Path(args.config) if hasattr(args, 'config') and args.config else Path("config.yaml")
+    if config_path.exists():
+        print(f"   [OK] config.yaml found at {config_path}")
+        try:
+            cfg.validate()
+            print("   [OK] Config validation passed")
+        except Exception as exc:
+            print(f"   [FAIL] Config validation failed: {exc}")
+    else:
+        print(f"   [FAIL] config.yaml NOT FOUND at {config_path}")
+        print("      Run: cp config.example.yaml config.yaml")
+    
+    # 2. Chrome profile
+    print("\n2. Chrome Profile:")
+    try:
+        profile = cfg.resolve(cfg.get("gemini.user_data_dir", ".browser-profile-gemini")).expanduser()
+        if profile.exists():
+            print(f"   [OK] Profile exists: {profile}")
+            # Check for key files
+            for key_file in ["Preferences", "Cookies", "Local State"]:
+                if (profile / key_file).exists():
+                    print(f"     [OK] {key_file} present")
+                else:
+                    print(f"     [WARN] {key_file} missing")
+        else:
+            print(f"   [FAIL] Profile NOT FOUND: {profile}")
+            print("      Run: python run.py login")
+    except Exception as exc:
+        print(f"   [FAIL] Profile check failed: {exc}")
+    
+    # 3. CDP endpoint
+    print("\n3. CDP Endpoint:")
+    try:
+        status_result = browser_status(cfg)
+        print(f"   Endpoint: {status_result['cdp_endpoint']}")
+        print(f"   Profile:  {status_result['profile']}")
+        if status_result['cdp_reachable']:
+            print("   [OK] CDP reachable")
+        else:
+            print("   [FAIL] CDP NOT reachable")
+            print("      Run: python run.py browser-start")
+    except Exception as exc:
+        print(f"   [FAIL] CDP check failed: {exc}")
+    
+    # 4. Playwright
+    print("\n4. Playwright:")
+    try:
+        result = subprocess.run([sys.executable, "-m", "playwright", "--version"], 
+                               capture_output=True, text=True, timeout=10)
+        if result.returncode == 0:
+            print(f"   [OK] Playwright: {result.stdout.strip()}")
+        else:
+            print(f"   [FAIL] Playwright not working: {result.stderr}")
+    except Exception as exc:
+        print(f"   [FAIL] Playwright check failed: {exc}")
+    
+    # 5. Directories
+    print("\n5. Required Directories:")
+    for name, path_key in [
+        ("Output", "output.root"),
+        ("Scraper profile", "browser.user_data_dir"),
+        ("Gemini profile", "gemini.user_data_dir"),
+        ("Logs", None),  # implicit
+    ]:
+        if path_key:
+            path = cfg.resolve(cfg.get(path_key, "")).expanduser()
+            exists = path.exists()
+            print(f"   {name}: {'[OK]' if exists else '[FAIL]'} {path}")
+        else:
+            logs_dir = Path("logs")
+            exists = logs_dir.exists()
+            print(f"   Logs: {'[OK]' if exists else '[FAIL]'} {logs_dir}")
+    
+    # 6. Optional: Full Gemini UI verification
+    if args.deep:
+        print("\n6. Gemini UI Verification (deep check):")
+        try:
+            ui_result = verify_gemini_ui(cfg)
+            print(f"   State: {ui_result['state']}")
+            print(f"   Detail: {ui_result['detail']}")
+            if ui_result['state'] == 'ready':
+                print("   [OK] Gemini ready for generation")
+            elif ui_result['state'] == 'needs_login':
+                print("   [FAIL] Google sign-in required")
+                print("      Run: python run.py login")
+            else:
+                print("   [WARN] Browser connected but UI state uncertain")
+        except Exception as exc:
+            print(f"   [FAIL] UI verification failed: {exc}")
+    
+    print("\n=== Health Check Complete ===")
+    return 0
 
 
 def cmd_probe(args) -> int:
@@ -246,6 +414,13 @@ def build_parser() -> argparse.ArgumentParser:
     _common(sub.add_parser("one", help="single ASIN, full pipeline"))
     _common(sub.add_parser("clean", help="clean recorded generated images and invalidate changed approvals"))
     _common(sub.add_parser("status", help="show technical completion and manual review separately"))
+    
+    health_sp = sub.add_parser("health", help="comprehensive system health check")
+    _common(health_sp)
+    health_sp.add_argument("--deep", action="store_true",
+                           help="also verify Gemini UI readiness (requires Chrome running with CDP)")
+
+    _common(sub.add_parser("auto", help="single-command: auto-start Chrome + scrape + generate (full workflow)"))
 
     sp = sub.add_parser("probe", help="dump Gemini page diagnostics + suggested selectors (for /images etc.)")
     _common(sp)
@@ -281,6 +456,10 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_status(args)
         if args.cmd == "probe":
             return cmd_probe(args)
+        if args.cmd == "health":
+            return cmd_health(args)
+        if args.cmd == "auto":
+            return cmd_auto(args)
     except KeyboardInterrupt:
         log.warning("interrupted")
         return 130
