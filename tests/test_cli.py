@@ -40,6 +40,17 @@ def test_cli_passes_selected_slots_without_duplicate_arguments():
         assert pipeline.return_value.generate.call_args.kwargs["only_slots"] == ["01_hero_white", "04_craft_story"]
 
 
+def test_cli_network_bind_flags_override_config_and_config_is_fallback():
+    parser = run.build_parser()
+    args = parser.parse_args(["api", "--host", "0.0.0.0", "--port", "9000"])
+    assert run._bind_values(args, Config({"api": {"host": "127.0.0.1", "port": 8000}}), "api", 8000) == ("0.0.0.0", 9000)
+    args = parser.parse_args(["dashboard"])
+    assert args.host is None and args.port is None
+    assert run._bind_values(args, Config({"dashboard": {"host": "0.0.0.0", "port": 5199}}),
+                            "dashboard", 5173) == ("0.0.0.0", 5199)
+    assert run._bind_values(args, Config({}), "dashboard", 5173) == ("127.0.0.1", 5173)
+
+
 def test_bot_errors_are_single_json_and_nonzero(capsys):
     assert bot.main(["generate", "--force"]) == 2
     assert "error" in json.loads(capsys.readouterr().out)

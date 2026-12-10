@@ -55,13 +55,17 @@ gemini:
   image_model_hints: [create images, create image, nano banana, imagen, image generation]
   slot_retries: 2
   slot_retry_delay_sec: [10, 20]
+  parallel_tabs: 8
+  parallel_nav_stagger_sec: [1.0, 2.0]
+  parallel_stagger_sec: [1.2, 2.5]
+  parallel_anchor_first: false
   new_chat_per_slot: false
   send_master_prompt: false
   generation_timeout_sec: 240
   upload_wait_sec: 8
   upload_timeout_sec: 45
   between_slots_sec: [15, 30]
-  block_wait_sec: 120
+  block_wait_sec: 60
   block_markers: [/sorry/, unusual traffic, detected unusual traffic]
   image_check:
     enabled: true
@@ -134,5 +138,16 @@ sheet:
 
 # The API binds to loopback by default. All /api routes require a bearer token.
 # API_TOKEN overrides api.auth_token; otherwise .api-token is generated locally.
+# LAN access: set host to 0.0.0.0 (or run with --host 0.0.0.0) and add the
+# dashboard's exact LAN origin, e.g. http://192.168.1.20:5173, below.
 api:
+  host: 127.0.0.1
+  port: 8000
   allowed_origins: [http://localhost:5173, http://127.0.0.1:5173]
+  # Optional: let any bearer-token client use Chrome connect/verify actions.
+  allow_remote_browser_controls: false
+
+# The dashboard development server also binds to loopback by default.
+dashboard:
+  host: 127.0.0.1
+  port: 5173

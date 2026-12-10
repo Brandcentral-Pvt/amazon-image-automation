@@ -15,7 +15,8 @@ from src.config import Config
 from src.downloader import download_base_images, _allowed_image_url
 from src.gemini_web import (
     GeminiError, GeminiSubmissionUncertain, GeminiWeb,
-    JS_COUNT_BLOCKS, JS_UPLOAD_PENDING, JS_USER_MESSAGES,
+    JS_COUNT_BLOCKS, JS_COUNT_LAST, JS_LAST_TEXT, JS_UPLOAD_PENDING,
+    JS_USER_MESSAGES,
 )
 from src.models import ProductData
 from src.utils import image_fingerprint
@@ -348,6 +349,87 @@ class DriverTests(unittest.TestCase):
         send.click.assert_called_once()
         page.keyboard.press.assert_not_called()
 
+    def test_gemini_error_reply_is_reported_immediately(self):
+        driver = self.driver
+        page = Mock()
+        driver.page = page
+        driver._baseline_blocks = 2
+        clock = [0.0]
+        page.wait_for_timeout.side_effect = lambda milliseconds: clock.__setitem__(0, clock[0] + milliseconds / 1000)
+        error_text = "I encountered an error doing what you asked. Could you try again?"
+
+        def evaluate(script):
+            if script == JS_COUNT_BLOCKS:
+                return 3
+            if script == JS_COUNT_LAST:
+                return 0
+            if script == JS_LAST_TEXT:
+                return error_text
+            return 0
+
+        page.evaluate.side_effect = evaluate
+        stop = Mock()
+        stop.count.return_value = 0
+        page.locator.return_value = stop
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(GeminiError, "I encountered an error doing what you asked"):
+                driver.wait_for_generation()
+        self.assertLess(clock[0], float(self.cfg.get("gemini.generation_timeout_sec", 180)))
+
+    def test_error_reply_is_reported_even_if_stop_button_lingers(self):
+        driver = self.driver
+        page = Mock()
+        driver.page = page
+        driver._baseline_blocks = 0
+        self.cfg.data["gemini"]["generation_timeout_sec"] = 2
+        clock = [0.0]
+        page.wait_for_timeout.side_effect = lambda milliseconds: clock.__setitem__(0, clock[0] + milliseconds / 1000)
+        error_text = "I encountered an error doing what you asked. Could you try again?"
+
+        def evaluate(script):
+            if script == JS_COUNT_BLOCKS:
+                return 1
+            if script == JS_COUNT_LAST:
+                return 0
+            if script == JS_LAST_TEXT:
+                return error_text
+            return 0
+
+        page.evaluate.side_effect = evaluate
+        stop = Mock()
+        stop.count.return_value = 1
+        stop.nth.return_value.is_visible.return_value = True
+        page.locator.return_value = stop
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            with self.assertRaisesRegex(GeminiError, "I encountered an error doing what you asked"):
+                driver.wait_for_generation()
+
+    def test_older_error_history_does_not_fail_a_successful_reply(self):
+        driver = self.driver
+        page = Mock()
+        driver.page = page
+        driver._baseline_blocks = 1
+        driver._dismiss_lightbox = Mock()
+        clock = [0.0]
+        page.wait_for_timeout.side_effect = lambda milliseconds: clock.__setitem__(0, clock[0] + milliseconds / 1000)
+
+        def evaluate(script):
+            if script == JS_COUNT_BLOCKS:
+                return 2
+            if script == JS_COUNT_LAST:
+                return 1
+            if script == JS_LAST_TEXT:
+                return "I encountered an error doing what you asked. Could you try again?"
+            return 0
+
+        page.evaluate.side_effect = evaluate
+        stop = Mock()
+        stop.count.return_value = 0
+        page.locator.return_value = stop
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            driver.wait_for_generation()
+        driver._dismiss_lightbox.assert_called_once()
+
     def test_attachment_mode_leaves_existing_browser_running_on_close(self):
         driver = self.driver
         driver._ctx = Mock()
@@ -367,6 +449,220 @@ class DriverTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "attach failed"):
                 driver.start()
         engine.stop.assert_called_once()
+
+    def test_dedicated_image_singular_route_and_close_images_chip_recognized(self):
+        driver = self.driver
+        driver.page = Mock()
+        driver.page.url = "https://gemini.google.com/image"
+        self.assertTrue(driver._is_dedicated_images_page())
+        self.assertTrue(driver._in_images_workflow())
+        self.assertTrue(driver.ensure_image_model())
+
+        driver.page.url = "https://gemini.google.com/app"
+        driver._images_entry_mode = False
+        def locator(sel):
+            loc = Mock()
+            loc.first.count.return_value = 1 if "close Images" in sel else 0
+            loc.first.is_visible.return_value = "close Images" in sel
+            return loc
+        driver.page.locator.side_effect = locator
+        self.assertTrue(driver._image_mode_active())
+
+    def _make_fake_tab_page(self, clock, payload_bytes, *, uncertain_send=False):
+        import base64
+        from src.gemini_web import JS_COLLECT_LAST, JS_COUNT_IMAGES, JS_UPLOAD_PREVIEWS
+        page = Mock()
+        page.url = "https://gemini.google.com/images"
+        state = {"submitted": False, "text": "", "previews": 0}
+        def goto(_url, **_kwargs):
+            state.update(submitted=False, text="", previews=0)
+        page.goto.side_effect = goto
+        page.wait_for_timeout.side_effect = lambda ms: clock.__setitem__(0, clock[0] + ms / 1000)
+
+        box = Mock()
+        box.is_visible.return_value = True
+        def fill(prompt, timeout=0):
+            state["text"] = prompt
+        box.fill.side_effect = fill
+        box.evaluate.side_effect = (
+            lambda script, timeout=0: True if "isContentEditable" in script else state["text"]
+        )
+
+        send_btn = Mock()
+        send_btn.is_visible.return_value = True
+        send_btn.is_enabled.return_value = True
+        def click_send(timeout=0):
+            if uncertain_send:
+                raise TimeoutError("click timed out")
+            state["submitted"] = True
+        send_btn.click.side_effect = click_send
+
+        file_input = Mock()
+        file_input.set_input_files.side_effect = lambda files: state.__setitem__("previews", len(files))
+
+        def evaluate(script):
+            if script == JS_COUNT_BLOCKS:
+                return 1 if state["submitted"] else 0
+            if script == JS_USER_MESSAGES:
+                return [state["text"]] if state["submitted"] else []
+            if script == JS_UPLOAD_PREVIEWS:
+                return state["previews"]
+            if script == JS_UPLOAD_PENDING:
+                return 0
+            if script == JS_COLLECT_LAST:
+                b64 = base64.b64encode(payload_bytes()).decode("ascii")
+                return [{"src": "blob:https://gemini.google.com/1", "w": 750, "h": 1000, "b64": b64}]
+            if script == JS_COUNT_LAST or script == JS_COUNT_IMAGES:
+                return 1 if state["submitted"] else 0
+            return 0
+
+        page.evaluate.side_effect = evaluate
+
+        def locator(sel):
+            if "Stop" in sel or "model-response" in sel or "message-content" in sel:
+                loc = Mock()
+                loc.count.return_value = 0
+                return loc
+            if "file" in sel:
+                loc = Mock()
+                loc.count.return_value = 1
+                loc.first = file_input
+                return loc
+            if "Send" in sel or "Submit" in sel or "submit" in sel or "gem-icon-button" in sel or ("xpath=" in sel and "span" in sel):
+                loc = Mock()
+                loc.count.return_value = 1
+                loc.nth.return_value = send_btn
+                return loc
+            loc = Mock()
+            loc.count.return_value = 1
+            loc.first = box
+            return loc
+
+        page.locator.side_effect = locator
+        page.frames = [page]
+        return page, state
+
+    def test_generate_parallel_opens_tabs_runs_concurrently_and_closes_extras(self):
+        clock = [0.0]
+        self.cfg.data["gemini"]["parallel_tabs"] = 4
+        self.cfg.data["gemini"]["parallel_stagger_sec"] = [0, 0]
+        colors = ["green", "yellow", "purple", "cyan"]
+        pages = [self._make_fake_tab_page(clock, lambda c=c: picture(c))[0] for c in colors]
+        driver = self.driver
+        driver.page = pages[0]
+        driver._ctx = Mock()
+        driver._ctx.new_page.side_effect = pages[1:]
+        tasks = [
+            {"slot_id": f"0{i+1}_slot", "prompt": f"prompt {i}", "reference_images": [self.ref],
+             "dest": self.root / f"out_{i}.png"}
+            for i in range(4)
+        ]
+        completed = []
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            stats = driver.generate_parallel(
+                tasks, parallel_tabs=4,
+                on_slot_success=lambda sid, res: completed.append((sid, res["path"])),
+            )
+        self.assertEqual(stats, {"ok": 4, "failed": 0})
+        self.assertEqual(len(completed), 4)
+        for i in range(4):
+            self.assertTrue((self.root / f"out_{i}.png").is_file())
+        driver.page.close.assert_not_called()
+        for extra_page in pages[1:]:
+            extra_page.close.assert_called_once()
+
+    def test_generate_parallel_rejects_duplicate_and_retries_failed_tab(self):
+        clock = [0.0]
+        self.cfg.data["gemini"]["parallel_tabs"] = 2
+        self.cfg.data["gemini"]["parallel_stagger_sec"] = [0, 0]
+        self.cfg.data["gemini"]["slot_retries"] = 1
+        self.cfg.data["gemini"]["slot_retry_delay_sec"] = [0, 0]
+        slot2_attempts = [0]
+        def bytes_for_prompt(state):
+            if "prompt 2" in state["text"]:
+                slot2_attempts[0] += 1
+                return picture("green") if slot2_attempts[0] == 1 else picture("orange")
+            return picture("green")
+        p0, s0 = self._make_fake_tab_page(clock, lambda: bytes_for_prompt(s0))
+        p1, s1 = self._make_fake_tab_page(clock, lambda: bytes_for_prompt(s1))
+        driver = self.driver
+        driver.page = p0
+        driver._ctx = Mock()
+        driver._ctx.new_page.return_value = p1
+        tasks = [
+            {"slot_id": "01_slot", "prompt": "prompt 1", "reference_images": [self.ref], "dest": self.root / "s1.png"},
+            {"slot_id": "02_slot", "prompt": "prompt 2", "reference_images": [self.ref], "dest": self.root / "s2.png"},
+        ]
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            stats = driver.generate_parallel(tasks, parallel_tabs=2)
+        self.assertEqual(stats, {"ok": 2, "failed": 0})
+        self.assertEqual(slot2_attempts[0], 2)
+        self.assertTrue((self.root / "s1.png").is_file())
+        self.assertTrue((self.root / "s2.png").is_file())
+
+    def test_generate_parallel_uncertain_submission_halts_unsubmitted_but_finishes_submitted(self):
+        clock = [0.0]
+        self.cfg.data["gemini"]["parallel_tabs"] = 3
+        self.cfg.data["gemini"]["parallel_stagger_sec"] = [0, 0]
+        p0, _ = self._make_fake_tab_page(clock, lambda: picture("green"))
+        p1, _ = self._make_fake_tab_page(clock, lambda: picture("yellow"), uncertain_send=True)
+        p2, s2 = self._make_fake_tab_page(clock, lambda: picture("purple"))
+        driver = self.driver
+        driver.page = p0
+        driver._ctx = Mock()
+        driver._ctx.new_page.side_effect = [p1, p2]
+        tasks = [
+            {"slot_id": "01_slot", "prompt": "prompt 1", "reference_images": [self.ref], "dest": self.root / "u1.png"},
+            {"slot_id": "02_slot", "prompt": "prompt 2", "reference_images": [self.ref], "dest": self.root / "u2.png"},
+            {"slot_id": "03_slot", "prompt": "prompt 3", "reference_images": [self.ref], "dest": self.root / "u3.png"},
+        ]
+        errors = []
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            stats = driver.generate_parallel(
+                tasks, parallel_tabs=3,
+                on_slot_error=lambda sid, exc, _att: errors.append((sid, str(exc))),
+            )
+        self.assertEqual(stats, {"ok": 1, "failed": 2})
+        self.assertTrue((self.root / "u1.png").is_file())
+        self.assertFalse((self.root / "u2.png").exists())
+        self.assertFalse((self.root / "u3.png").exists())
+        self.assertFalse(s2["submitted"])
+        self.assertEqual({sid for sid, _ in errors}, {"02_slot", "03_slot"})
+
+    def test_generate_parallel_uses_single_shared_cooldown_on_sorry_block(self):
+        clock = [0.0]
+        self.cfg.data["gemini"]["parallel_tabs"] = 2
+        self.cfg.data["gemini"]["parallel_nav_stagger_sec"] = [0, 0]
+        self.cfg.data["gemini"]["parallel_stagger_sec"] = [0, 0]
+        self.cfg.data["gemini"]["block_wait_sec"] = 30
+        self.cfg.data["gemini"]["slot_retries"] = 0
+        blocked_tabs = [0, 1]
+        p0, s0 = self._make_fake_tab_page(clock, lambda: picture("green"))
+        p1, s1 = self._make_fake_tab_page(clock, lambda: picture("yellow"))
+        def make_blocked_content(idx):
+            def content():
+                if idx in blocked_tabs:
+                    blocked_tabs.remove(idx)
+                    return "unusual traffic detected"
+                return "ok"
+            return content
+        p0.content.side_effect = make_blocked_content(0)
+        p1.content.side_effect = make_blocked_content(1)
+        driver = self.driver
+        driver.page = p0
+        driver._ctx = Mock()
+        driver._ctx.new_page.return_value = p1
+        tasks = [
+            {"slot_id": "01_slot", "prompt": "prompt 1", "reference_images": [self.ref], "dest": self.root / "b1.png"},
+            {"slot_id": "02_slot", "prompt": "prompt 2", "reference_images": [self.ref], "dest": self.root / "b2.png"},
+        ]
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            stats = driver.generate_parallel(tasks, parallel_tabs=2)
+        self.assertEqual(stats, {"ok": 2, "failed": 0})
+        # Cooldown waited ~30s once, NOT 60s (2x30s)
+        self.assertLess(clock[0], 50.0)
+        self.assertTrue((self.root / "b1.png").is_file())
+        self.assertTrue((self.root / "b2.png").is_file())
 
 
 class SourceAndProfileTests(unittest.TestCase):

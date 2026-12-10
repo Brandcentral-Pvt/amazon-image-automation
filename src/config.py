@@ -120,6 +120,16 @@ class Config:
                 raise ValueError("studio dimensions, studio.panel_aspect and gemini.aspect_ratio must match")
             if not 0 <= int(self.get("gemini.slot_retries", 2)) <= 5:
                 raise ValueError("gemini.slot_retries must be between 0 and 5")
+            if not 1 <= int(self.get("gemini.parallel_tabs", 8)) <= 8:
+                raise ValueError("gemini.parallel_tabs must be between 1 and 8")
+            stagger = self.get("gemini.parallel_stagger_sec", [1.2, 2.5])
+            if not (isinstance(stagger, (list, tuple)) and len(stagger) == 2
+                    and 0 <= float(stagger[0]) <= float(stagger[1]) <= 60):
+                raise ValueError("gemini.parallel_stagger_sec must be [min, max] between 0 and 60 seconds")
+            nav_stagger = self.get("gemini.parallel_nav_stagger_sec", [1.0, 2.0])
+            if not (isinstance(nav_stagger, (list, tuple)) and len(nav_stagger) == 2
+                    and 0 <= float(nav_stagger[0]) <= float(nav_stagger[1]) <= 60):
+                raise ValueError("gemini.parallel_nav_stagger_sec must be [min, max] between 0 and 60 seconds")
             if not 1 <= int(self.get("gemini.max_reference_images", 6)) <= 20:
                 raise ValueError("gemini.max_reference_images must be between 1 and 20")
             if not 0 <= float(self.get("gemini.image_check.aspect_tolerance", 0.03)) <= 0.05:

@@ -46,6 +46,8 @@ class GeminiSettings(StrictModel):
     maxReferenceImages: int | None = Field(default=None, ge=1, le=20)
     attachReferencesEverySlot: bool | None = None
     slotRetries: int | None = Field(default=None, ge=0, le=5)
+    parallelTabs: int | None = Field(default=None, ge=1, le=8)
+    parallelAnchorFirst: bool | None = None
     generationTimeoutSec: int | None = Field(default=None, ge=30, le=900)
     uploadWaitSec: int | None = Field(default=None, ge=1, le=120)
     betweenSlotsSec: tuple[float, float] | None = None
@@ -125,6 +127,8 @@ SETTINGS_MAP = {
         "maxReferenceImages": ("gemini.max_reference_images", 6),
         "attachReferencesEverySlot": ("gemini.attach_references_every_slot", True),
         "slotRetries": ("gemini.slot_retries", 2),
+        "parallelTabs": ("gemini.parallel_tabs", 8),
+        "parallelAnchorFirst": ("gemini.parallel_anchor_first", False),
         "generationTimeoutSec": ("gemini.generation_timeout_sec", 180),
         "uploadWaitSec": ("gemini.upload_wait_sec", 8),
         "betweenSlotsSec": ("gemini.between_slots_sec", [15, 30]),

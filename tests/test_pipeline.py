@@ -300,3 +300,69 @@ def test_materialized_defaults_do_not_invalidate_unchanged_outputs(pipeline_conf
     pipeline_config.data["gemini"]["image_check"].update(enabled=True, aspect_tolerance=0.03,
         reject_reference_echo=True, reject_duplicate_panel=True)
     assert compute_input_digest(pipeline_config, item, ["same-reference"]) == before
+
+
+class ParallelGenerator(Generator):
+    def __init__(self, cfg, **kwargs):
+        super().__init__(cfg, **kwargs)
+        self.parallel_batches = []
+        self.cancel_after_start = False
+
+    def generate_parallel(self, tasks, *, parallel_tabs=None, on_slot_start=None,
+                          on_slot_success=None, on_slot_error=None, check_control=None, get_refs=None):
+        self.parallel_batches.append((parallel_tabs, [t["slot_id"] for t in tasks],
+                                      [list(t["reference_images"]) for t in tasks]))
+        for task in tasks:
+            if check_control:
+                check_control()
+            sid = task["slot_id"]
+            if on_slot_start:
+                on_slot_start(sid)
+            if self.cancel_after_start:
+                raise PipelineCancelled("Cancelled")
+            refs = get_refs() if get_refs else task["reference_images"]
+            result = self.generate_image(task["prompt"], refs, task["dest"])
+            if on_slot_success:
+                on_slot_success(sid, result)
+        return {"ok": len(tasks), "failed": 0}
+
+
+def test_parallel_pipeline_runs_all_8_slots_and_updates_manifest(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    driver = ParallelGenerator(pipeline_config)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    result = Pipeline(pipeline_config).generate([ASIN])
+    assert result == {"ok": 1, "failed": 0, "slots_ok": 8, "slots_failed": 0}
+    assert len(driver.parallel_batches) == 1
+    assert driver.parallel_batches[0][0] == 8
+    assert driver.parallel_batches[0][1] == SLOT_IDS
+
+
+def test_parallel_anchor_first_generates_hero_then_remaining_7_with_anchor(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    product_path = pipeline_config.asin_dir(ASIN) / "product.json"
+    product = read_json(product_path)
+    product["title"] = "Women's cotton kurta"
+    product["category"] = "Clothing"
+    write_json(product_path, product)
+    pipeline_config.data["gemini"]["parallel_anchor_first"] = True
+    driver = ParallelGenerator(pipeline_config)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    result = Pipeline(pipeline_config).generate([ASIN])
+    assert result == {"ok": 1, "failed": 0, "slots_ok": 8, "slots_failed": 0}
+    assert len(driver.parallel_batches) == 2
+    assert driver.parallel_batches[0][1] == [SLOT_IDS[0]]
+    assert driver.parallel_batches[1][1] == SLOT_IDS[1:]
+    hero = pipeline_config.asin_dir(ASIN) / "generated" / f"{SLOT_IDS[0]}.png"
+    assert all(hero in refs for refs in driver.parallel_batches[1][2])
+
+
+def test_parallel_cancellation_reverts_generating_slots_to_pending(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    driver = ParallelGenerator(pipeline_config)
+    driver.cancel_after_start = True
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    with pytest.raises(PipelineCancelled):
+        Pipeline(pipeline_config).generate([ASIN])
+    manifest = Pipeline(pipeline_config).load_manifest(ASIN)
+    assert manifest["slots"][SLOT_IDS[0]]["status"] == "pending"

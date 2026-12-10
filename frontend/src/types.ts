@@ -120,6 +120,8 @@ export interface Settings {
     maxReferenceImages: number;
     attachReferencesEverySlot: boolean;
     slotRetries: number;
+    parallelTabs: number;
+    parallelAnchorFirst: boolean;
     generationTimeoutSec: number;
     uploadWaitSec: number;
     betweenSlotsSec: [number, number];

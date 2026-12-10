@@ -15,6 +15,8 @@ Statuses reported for the manifest:
 from __future__ import annotations
 
 import json
+import os
+import shutil
 import subprocess
 import sys
 import time
@@ -57,6 +59,53 @@ def _resolve_python(cfg: Config, engine_dir: str) -> str:
         if cand.exists():
             return str(cand)
     return sys.executable   # last resort: current interpreter
+
+
+def _venv_site_packages(venv_root: Path) -> Path | None:
+    win = venv_root / "Lib" / "site-packages"
+    if win.is_dir():
+        return win
+    lib = venv_root / "lib"
+    if lib.is_dir():
+        for candidate in sorted(lib.glob("python*/site-packages")):
+            if candidate.is_dir():
+                return candidate
+    return None
+
+
+def _broken_venv_fallback(python_path: str) -> tuple[str, dict[str, str]] | None:
+    """Recover when a configured venv's pyvenv.cfg points to a moved/missing base Python."""
+    candidate = Path(python_path)
+    if candidate.parent.name not in ("Scripts", "bin"):
+        return None
+    venv_root = candidate.parent.parent
+    cfg_file = venv_root / "pyvenv.cfg"
+    if not cfg_file.is_file():
+        return None
+    meta: dict[str, str] = {}
+    try:
+        for line in cfg_file.read_text(encoding="utf-8", errors="replace").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                meta[k.strip().lower()] = v.strip()
+    except OSError:
+        return None
+    home = meta.get("home")
+    exe = meta.get("executable")
+    home_ok = bool(home and Path(home).is_dir())
+    exe_ok = bool(exe and Path(exe).is_file())
+    if home_ok and (not exe or exe_ok):
+        return None
+    site_packages = _venv_site_packages(venv_root)
+    if site_packages is None:
+        return None
+    fallback = sys.executable if sys.executable and Path(sys.executable).is_file() else (
+        getattr(sys, "_base_executable", None) or shutil.which("python") or sys.executable
+    )
+    env = dict(os.environ)
+    existing = env.get("PYTHONPATH", "")
+    env["PYTHONPATH"] = f"{site_packages}{os.pathsep}{existing}" if existing else str(site_packages)
+    return str(fallback), env
 
 
 def _resolve_model(cfg: Config, engine_dir: str) -> Path:
@@ -113,13 +162,30 @@ def clean_generated_image(path: Path, cfg: Config) -> dict[str, Any]:
             detail += f"; restoring the original failed: {exc}"
         return {"status": "error", "detail": str(detail)[:500],
                 "input_sha256": before, "seconds": round(time.monotonic() - started, 2)}
-    command = [_resolve_python(cfg, engine_dir), str(WORKER), str(path), engine_dir,
-               str(model), str(path.parent / "_with_watermark"),
-               str(cfg.get("watermark.device", "cpu")), str(int(cfg.get("watermark.threads", 0)))]
+    python_bin = _resolve_python(cfg, engine_dir)
+    worker_args = [str(WORKER), str(path), engine_dir, str(model),
+                   str(path.parent / "_with_watermark"),
+                   str(cfg.get("watermark.device", "cpu")), str(int(cfg.get("watermark.threads", 0)))]
+    worker_env: dict[str, str] | None = None
+    broken = _broken_venv_fallback(python_bin)
+    if broken is not None:
+        python_bin, worker_env = broken
+    command = [python_bin, *worker_args]
     try:
         process = subprocess.run(command, capture_output=True, text=True, encoding="utf-8",
                                  errors="replace", timeout=int(cfg.get("watermark.timeout_sec", 180)),
-                                 cwd=str(WORKER.parent.parent))
+                                 cwd=str(WORKER.parent.parent), env=worker_env)
+        if process.returncode == 103 and "did not find executable" in (process.stderr or "") and worker_env is None:
+            site_packages = _venv_site_packages(Path(python_bin).parent.parent)
+            if site_packages is not None:
+                fallback = getattr(sys, "_base_executable", None) or sys.executable
+                env = dict(os.environ)
+                existing = env.get("PYTHONPATH", "")
+                env["PYTHONPATH"] = f"{site_packages}{os.pathsep}{existing}" if existing else str(site_packages)
+                process = subprocess.run([str(fallback), *worker_args], capture_output=True, text=True,
+                                         encoding="utf-8", errors="replace",
+                                         timeout=int(cfg.get("watermark.timeout_sec", 180)),
+                                         cwd=str(WORKER.parent.parent), env=env)
     except subprocess.TimeoutExpired:
         return failed("Watermark worker timed out")
     except OSError as exc:

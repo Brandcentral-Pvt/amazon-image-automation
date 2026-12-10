@@ -8,13 +8,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import yaml
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from src.api_server import create_app
+from src.api_server import _lan_dashboard_origins, create_app
 from src.config import Config
 from src.models import ProductData
 from src.pipeline import compute_input_digest, compute_source_digest
@@ -390,6 +390,42 @@ class APIContracts(unittest.TestCase):
                 self.assertEqual(token_file.read_text().strip(), token)
 
 
+
+    def test_lan_bind_trusts_detected_dashboard_origins(self):
+        cfg = Config({"api": {"host": "0.0.0.0"}, "dashboard": {"port": 5173}})
+        probe = Mock()
+        probe.getsockname.return_value = ("192.168.1.20", 12345)
+        socket_mock = Mock()
+        socket_mock.__enter__ = Mock(return_value=probe)
+        socket_mock.__exit__ = Mock(return_value=False)
+        with patch("src.api_server.socket.getaddrinfo",
+                   return_value=[(None, None, None, None, ("10.0.0.5", 0))]), \
+             patch("src.api_server.socket.socket", return_value=socket_mock):
+            self.assertEqual(_lan_dashboard_origins(cfg),
+                             ["http://10.0.0.5:5173", "http://192.168.1.20:5173"])
+        self.assertEqual(_lan_dashboard_origins(Config({"api": {"host": "127.0.0.1"}})), [])
+
+    def test_remote_browser_controls_require_explicit_configuration(self):
+        profile = self.root / "remote-gemini-profile"
+        profile.mkdir()
+        self.raw["gemini"]["user_data_dir"] = str(profile)
+        self.raw["api"] = {"allow_remote_browser_controls": False}
+        self.save_raw()
+        app = create_app(config_loader=self.load, project_root=self.root, token=TOKEN, start_worker=False)
+        with TestClient(app, client=("192.168.1.50", 50000)) as client:
+            response = client.post("/api/gemini/start", json={}, headers=self.headers)
+        self.assertEqual(response.status_code, 403)
+        self.assertIn("only on the computer", response.json()["error"])
+
+        self.raw["api"]["allow_remote_browser_controls"] = True
+        self.save_raw()
+        app = create_app(config_loader=self.load, project_root=self.root, token=TOKEN, start_worker=False)
+        with patch("src.api_server.open_automation_chrome",
+                   side_effect=RuntimeError("remote action allowed")), \
+             TestClient(app, client=("192.168.1.50", 50000)) as client:
+            response = client.post("/api/gemini/start", json={}, headers=self.headers)
+        self.assertEqual(response.status_code, 409)
+        self.assertIn("remote action allowed", response.json()["error"])
 
     def test_gemini_connection_requires_auth_and_local_profile(self):
         for route in ("/api/gemini/connection",):

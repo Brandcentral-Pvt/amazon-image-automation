@@ -51,6 +51,8 @@ const settings: Settings = {
     maxReferenceImages: 6,
     attachReferencesEverySlot: false,
     slotRetries: 1,
+    parallelTabs: 8,
+    parallelAnchorFirst: false,
     generationTimeoutSec: 180,
     uploadWaitSec: 20,
     betweenSlotsSec: [15, 30],

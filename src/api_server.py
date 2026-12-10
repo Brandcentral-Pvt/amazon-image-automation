@@ -13,6 +13,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import threading
 import time
 import urllib.error
@@ -118,6 +119,27 @@ def _safe_detail(value: Any) -> str:
     text = re.sub(r"(?i)(authorization|api[_-]?key|token|password)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", text)
     text = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[redacted]@", text)
     return text
+
+
+def _lan_dashboard_origins(cfg: Config) -> list[str]:
+    """Concrete dashboard origins for this PC when the API is bound to the LAN."""
+    if str(cfg.get("api.host", "127.0.0.1")) in {"127.0.0.1", "::1", "localhost"}:
+        return []
+    port = int(cfg.get("dashboard.port", 5173))
+    addresses: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addresses.append(info[4][0])
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("8.8.8.8", 80))
+            addresses.append(probe.getsockname()[0])
+    except OSError:
+        pass
+    return [f"http://{ip}:{port}" for ip in dict.fromkeys(addresses)
+            if ip and not ip.startswith("127.")]
 
 
 def _asin_dir(cfg: Config, asin: str) -> Path:
@@ -462,6 +484,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     origins = initial_config.get("api.allowed_origins", ["http://127.0.0.1:5173", "http://localhost:5173"])
     if not isinstance(origins, list) or not all(isinstance(origin, str) and origin.startswith(("http://", "https://")) and "*" not in origin for origin in origins):
         raise ValueError("api.allowed_origins must contain explicit HTTP(S) origins, never wildcards.")
+    origins = list(dict.fromkeys([*origins, *_lan_dashboard_origins(initial_config)]))
     application.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False,
                                allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
 
@@ -681,9 +704,10 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                        "reviewPending": pending, "reviewApproved": approved, "reviewRejected": rejected})
 
     def require_local_gemini_action(request: Request) -> None:
-        """Only the computer running this API can launch Chrome processes."""
+        """Allow Chrome process controls only when explicitly configured."""
         client_host = request.client.host if request.client else ""
-        if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
+        allow_remote = bool(cfg().get("api.allow_remote_browser_controls", False))
+        if not allow_remote and client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
             raise HTTPException(403, "Gemini browser controls are available only on the computer running this API.")
         if manager(request).store.active_count():
             raise HTTPException(409, "Finish or cancel current jobs before changing or verifying the Gemini browser.")
@@ -826,4 +850,7 @@ app = create_app()
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run(app, host="127.0.0.1", port=8000, workers=1)
+
+    startup_config = load_config()
+    uvicorn.run(app, host=str(startup_config.get("api.host", "127.0.0.1")),
+                port=int(startup_config.get("api.port", 8000)), workers=1)

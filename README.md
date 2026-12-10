@@ -215,7 +215,7 @@ python run.py generate --asin B0DEMO1234 --notes "Keep the supplied trim pattern
 
 Resume requires current, decodable files with the recorded hashes, exact configured output format and dimensions, and matching input/prompt provenance. A manifest entry alone is insufficient. `--force` replaces selected completed slots and invalidates their prior review. `--dry-run` suppresses Gemini generation; `all --dry-run` can still scrape Amazon because prompt planning needs product inputs.
 
-Generation starts a verified empty chat for each ASIN batch. References are validated before upload, and the exact completed attachment count must match. Per-slot reference, model, and new-chat settings are honored. Prompts are sent once; an ambiguous submission outcome fails that attempt without an automatic resend. Subsequent retry or resume seeds the identity context from an accepted panel when available. The configured spacing between requests is applied even after a submitted request fails.
+Generation starts a verified empty chat for each ASIN batch. With `gemini.parallel_tabs` (default `8`, range `1`–`8`), pending slots open up to eight independent Gemini tabs concurrently on the Playwright thread, stagger reference uploads and prompt submissions via `gemini.parallel_stagger_sec`, and capture/validate results as each tab completes. Setting `gemini.parallel_anchor_first: true` generates the hero panel first to anchor model identity before launching the remaining tabs in parallel; setting `gemini.parallel_tabs: 1` runs sequentially in one chat. References are validated before upload, and the exact completed attachment count must match. Per-slot reference, model, and new-chat settings are honored. Prompts are sent once; an ambiguous submission outcome fails that attempt without an automatic resend (halting unsubmitted tabs while allowing already-submitted parallel tabs to finish). Subsequent retry or resume seeds the identity context from an accepted panel when available. The configured spacing between requests is applied even after a submitted request fails.
 
 ### Browser diagnostics
 
@@ -265,13 +265,41 @@ npm run dev
 
 Open `http://127.0.0.1:5173` and connect to the local API URL. The token stays in that tab's `sessionStorage` and is sent as an Authorization header. Image previews and downloads use authenticated fetches. `VITE_API_URL` can set the initial API address. Configure exact dashboard origins in `api.allowed_origins` if you change the frontend URL.
 
+### LAN access from another device
+
+Bind both servers to all LAN interfaces. Either pass the flags:
+
+```sh
+python run.py api --host 0.0.0.0
+python run.py dashboard --host 0.0.0.0
+```
+
+or set the defaults in `config.yaml`:
+
+```yaml
+api:
+  host: 0.0.0.0
+  port: 8000
+  allowed_origins:
+    - http://127.0.0.1:5173
+    # Add http://<hostname>:5173 only if you use a hostname instead of an IP.
+  allow_remote_browser_controls: true
+dashboard:
+  host: 0.0.0.0
+  port: 5173
+```
+
+When `api.host` is non-loopback, the API automatically trusts dashboard origins for this PC's detected LAN IPv4 addresses on the configured `dashboard.port`. The startup output lists them. Open `http://<this-PC-IP>:5173` from the other device and connect to `http://<this-PC-IP>:8000` with the same bearer token. Add a hostname origin to `api.allowed_origins` only if you browse via a hostname.
+
+Remote clients can review images and run pipeline jobs. Chrome connect/verify actions remain local-only unless `api.allow_remote_browser_controls: true` is set; enabling it lets any client with the bearer token launch or verify the Chrome session on this PC. Keep the token private, use this only on a trusted LAN, and do not expose either port directly to the internet. The dashboard's Vite proxy also forwards `/api` to `127.0.0.1:8000`, so entering the dashboard address (`http://<this-PC-IP>:5173`) as the API URL works without a CORS entry; the proxy forwards the real client address so the local-only browser check still applies.
+
 The dashboard provides product scraping, slot selection, generation jobs, image review, optional cleanup, settings, and real job controls. SQLite stores jobs in `data/jobs.sqlite3` by default, configurable with `api.jobs_db`. Use one API worker process; a process lock prevents conflicting workers from sharing its job database. CLI/API file mutations also share an output-directory operation lock.
 
 Pause and cancel take effect at safe checkpoints. They do not interrupt an external browser call already in progress. After a process shutdown, interrupted jobs remain visible; the operator chooses Retry, which resumes from validated outputs. Settings persist atomically, preserve private values, and cannot be changed while jobs are queued or active.
 
 A slot becomes technically complete after its file checks pass. Approval or rejection is a separate explicit decision bound to the current file hash. Regeneration or cleanup that changes the file invalidates that decision. Health reports browser endpoint observations; it does not claim verified Google authentication or live generation success.
 
-The shipped configuration is for local operation. Public hosting requires a separate deployment design covering authentication, TLS, browser access, and filesystem isolation. Do not run multiple Uvicorn workers against this local worker design.
+The shipped configuration is for local or trusted-LAN operation. Public internet hosting requires a separate deployment design covering TLS, authentication, browser access, and filesystem isolation. Do not run multiple Uvicorn workers against this local worker design.
 
 ## Optional watermark cleanup
 

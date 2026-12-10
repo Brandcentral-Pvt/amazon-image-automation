@@ -151,3 +151,18 @@ def test_example_has_operator_confirmed_dedicated_images_selectors():
     assert cfg.get("gemini.url") == "https://gemini.google.com/images"
     assert cfg.get("gemini.selectors.images_prompt_box") == DEFAULT_IMAGES_PROMPT_XPATH
     assert cfg.get("gemini.selectors.images_send_button") == DEFAULT_IMAGES_SEND_XPATH
+    assert cfg.get("gemini.parallel_tabs") == 8
+
+
+def test_parallel_tabs_and_stagger_validation(pipeline_config):
+    import copy
+    for key, value in (("parallel_tabs", 0), ("parallel_tabs", 9),
+                       ("parallel_stagger_sec", [5, 1]), ("parallel_nav_stagger_sec", [-1, 2])):
+        data = copy.deepcopy(pipeline_config.data)
+        data.setdefault("gemini", {})[key] = value
+        try:
+            Config(data).validate()
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError(f"Invalid parallel config accepted: {key}={value!r}")

@@ -342,9 +342,122 @@ class Pipeline:
             raise ValueError("At least two reference attachments are required to preserve the established model across a fresh chat")
         return refs[:limit]
 
+    def _accept_slot_result(self, asin: str, item: dict, destination: Path, result: dict[str, Any],
+                            manifest: dict[str, Any], reference_hashes: set[str], seen: set[str],
+                            accepted: list[Path], client: Any, attempt: int) -> None:
+        sid = item["slot_id"]
+        saved = Path(result["path"]).resolve()
+        if saved != destination or not result.get("ok", True):
+            raise ValueError("Gemini did not return the canonical output file")
+        watermark = clean_generated_image(saved, self.cfg)
+        if self.cfg.get("watermark.enabled", False) and (
+                watermark.get("status") not in {"removed", "no-mark"} or watermark.get("ghost")):
+            raise RuntimeError(f"Watermark cleaning/check failed: {watermark.get('detail') or watermark.get('status')}")
+        check = self._gate(saved, reference_hashes, seen)
+        if not check["ok"]:
+            raise ValueError(f"Final image check failed: {check['reason']}")
+        record = manifest["slots"][sid]
+        record.update(status="ok", file=f"generated/{item['target_file']}",
+                      file_sha256=check["sha256"], image_fingerprint=check["fingerprint"],
+                      watermark=watermark, attempts=attempt, at=utc_now(), review_status="pending")
+        record.pop("error", None)
+        record.pop("review", None)
+        seen.add(check["fingerprint"])
+        accepted.append(saved)
+        self.save_manifest(asin, manifest)
+        client.set_completed_images(accepted)
+
+    def _run_pending_parallel(self, client, asin, product, pending, refs, manifest,
+                              accepted, reference_hashes, seen, cached, parallel_tabs: int) -> dict[str, int]:
+        items_by_id = {item["slot_id"]: item for item in pending}
+        destinations = {
+            item["slot_id"]: safe_child(self.asin_dir(asin), "generated", item["target_file"])
+            for item in pending
+        }
+        ok, failed = cached, 0
+        client.set_completed_images(accepted)
+
+        def make_task(item: dict) -> dict[str, Any]:
+            return {
+                "slot_id": item["slot_id"],
+                "prompt": item["prompt"],
+                "reference_images": self._batch_refs(refs, accepted, product),
+                "dest": destinations[item["slot_id"]],
+            }
+
+        def on_start(sid: str) -> None:
+            manifest["slots"][sid].update(status="generating", at=utc_now())
+            self.save_manifest(asin, manifest)
+            self._event("slot_start", asin=asin, slot_id=sid)
+
+        def on_success(sid: str, result: dict[str, Any]) -> None:
+            nonlocal ok
+            attempt = int(result.get("attempts") or 1)
+            self._accept_slot_result(asin, items_by_id[sid], destinations[sid], result,
+                                     manifest, reference_hashes, seen, accepted, client, attempt)
+            ok += 1
+            self._event("slot_complete", asin=asin, slot_id=sid, status="ok", error="")
+
+        def on_error(sid: str, exc: Exception, attempt: int) -> None:
+            nonlocal failed
+            manifest["slots"][sid].update(status="failed", error=str(exc)[:600],
+                                          attempts=attempt, at=utc_now())
+            self.save_manifest(asin, manifest)
+            failed += 1
+            self._event("slot_complete", asin=asin, slot_id=sid, status="failed",
+                        error=manifest["slots"][sid]["error"])
+
+        try:
+            anchor_first = (bool(self.cfg.get("gemini.parallel_anchor_first", False))
+                            and not accepted and local_casting(product, self.cfg)["model_required"]
+                            and len(pending) > 1)
+            if anchor_first:
+                client.generate_parallel(
+                    [make_task(pending[0])],
+                    parallel_tabs=1,
+                    on_slot_start=on_start,
+                    on_slot_success=on_success,
+                    on_slot_error=on_error,
+                    check_control=self._checkpoint,
+                    get_refs=lambda: self._batch_refs(refs, accepted, product),
+                )
+                remaining = [make_task(item) for item in pending[1:]]
+                if remaining:
+                    client.generate_parallel(
+                        remaining,
+                        parallel_tabs=parallel_tabs,
+                        on_slot_start=on_start,
+                        on_slot_success=on_success,
+                        on_slot_error=on_error,
+                        check_control=self._checkpoint,
+                        get_refs=lambda: self._batch_refs(refs, accepted, product),
+                    )
+            else:
+                client.generate_parallel(
+                    [make_task(item) for item in pending],
+                    parallel_tabs=parallel_tabs,
+                    on_slot_start=on_start,
+                    on_slot_success=on_success,
+                    on_slot_error=on_error,
+                    check_control=self._checkpoint,
+                    get_refs=lambda: self._batch_refs(refs, accepted, product),
+                )
+        except PipelineCancelled:
+            for sid in items_by_id:
+                slot = manifest["slots"].get(sid, {})
+                if slot.get("status") == "generating":
+                    slot.update(status="pending", error="Cancelled at a checkpoint", at=utc_now())
+            self.save_manifest(asin, manifest)
+            raise
+        return self._finish(asin, product, manifest, ok, failed)
+
     def _run_pending(self, client, asin, product, pending, refs, manifest,
                      accepted, reference_hashes, seen, cached) -> dict[str, int]:
         self._checkpoint()
+        parallel_tabs = int(self.cfg.get("gemini.parallel_tabs", 8))
+        if parallel_tabs > 1 and len(pending) > 1 and hasattr(client, "generate_parallel"):
+            return self._run_pending_parallel(client, asin, product, pending, refs, manifest,
+                                              accepted, reference_hashes, seen, cached, parallel_tabs)
         batch_refs = self._batch_refs(refs, accepted, product)
         client.begin_batch(reference_images=batch_refs)
         client.set_completed_images(accepted)
@@ -377,25 +490,8 @@ class Pipeline:
                             client.set_completed_images(accepted)
                         result = client.generate_image(prompt=item["prompt"], reference_images=batch_refs,
                                                        dest=destination, dry_run=False)
-                        saved = Path(result["path"]).resolve()
-                        if saved != destination or not result.get("ok", True):
-                            raise ValueError("Gemini did not return the canonical output file")
-                        watermark = clean_generated_image(saved, self.cfg)
-                        if self.cfg.get("watermark.enabled", False) and (
-                                watermark.get("status") not in {"removed", "no-mark"} or watermark.get("ghost")):
-                            raise RuntimeError(f"Watermark cleaning/check failed: {watermark.get('detail') or watermark.get('status')}")
-                        check = self._gate(saved, reference_hashes, seen)
-                        if not check["ok"]:
-                            raise ValueError(f"Final image check failed: {check['reason']}")
-                        record.update(status="ok", file=f"generated/{item['target_file']}",
-                                      file_sha256=check["sha256"], image_fingerprint=check["fingerprint"],
-                                      watermark=watermark, attempts=attempt, at=utc_now(), review_status="pending")
-                        record.pop("error", None)
-                        record.pop("review", None)
-                        seen.add(check["fingerprint"])
-                        accepted.append(saved)
-                        self.save_manifest(asin, manifest)
-                        client.set_completed_images(accepted)
+                        self._accept_slot_result(asin, item, destination, result, manifest,
+                                                 reference_hashes, seen, accepted, client, attempt)
                         ok += 1
                         last_error = None
                         break

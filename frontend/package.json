@@ -4,10 +4,10 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "dev": "vite --host 127.0.0.1",
+    "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "typecheck": "tsc --noEmit",
-    "preview": "vite preview --host 127.0.0.1",
+    "preview": "vite preview",
     "test": "vitest run",
     "test:watch": "vitest",
     "test:api": "python scripts/run_api_integration.py"

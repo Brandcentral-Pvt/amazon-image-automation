@@ -5,7 +5,9 @@ Everything is defensive: one missing selector must not fail the whole job.
 """
 from __future__ import annotations
 
+import ast
 import datetime as dt
+import json
 import re
 import time
 from typing import Any
@@ -27,7 +29,7 @@ class BlockedError(RuntimeError):
 _IMG_RE = re.compile(
     r"^(https://(?:(?:[A-Za-z0-9-]+\.)?media-amazon\.com|"
     r"(?:[A-Za-z0-9-]+\.)?ssl-images-amazon\.com)/images/I/"
-    r"[A-Za-z0-9+\-_]+)(?:\._[A-Za-z0-9_,\-]+_)?\.(jpg|jpeg|png|webp)$",
+    r"[A-Za-z0-9+\-_]+)(?:\._?[A-Za-z0-9_,\-]+_)?\.(jpg|jpeg|png|webp)$",
     re.I,
 )
 
@@ -46,6 +48,20 @@ def validate_asin(asin: str) -> str:
     return cleaned
 
 
+def canonical_image_url(url: str) -> str:
+    """Strip Amazon's varying resize modifier from an image URL.
+
+    Every gallery item uses a different modifier (._SY741_, ._SL1500_,
+    ._AC_UY218_, ...), so the suffix must be removed structurally rather than
+    replacing one known value.
+    """
+    cleaned = url.strip().split(" ", 1)[0]
+    match = _IMG_RE.fullmatch(cleaned)
+    if not match:
+        return cleaned
+    return f"{match.group(1)}.{match.group(2).lower()}"
+
+
 def hires_candidates(url: str) -> list[str]:
     """Prefer canonical full-size Amazon images; fall back to safe CDN variants.
 
@@ -60,7 +76,7 @@ def hires_candidates(url: str) -> list[str]:
         return [url]
     base, ext = match.group(1), match.group(2).lower()
     options = [
-        f"{base}.{ext}",
+        canonical_image_url(url),
         f"{base}._SL2000_.{ext}",
         f"{base}._AC_SL2000_.{ext}",
         f"{base}._SL1500_.{ext}",
@@ -69,6 +85,96 @@ def hires_candidates(url: str) -> list[str]:
         url,
     ]
     return list(dict.fromkeys(options))
+
+
+_GALLERY_INITIAL_RE = re.compile(
+    r"(?:['\"]colorImages['\"]|colorImages)\s*:\s*\{\s*"
+    r"(?:['\"]initial['\"]|initial)\s*:\s*"
+)
+_PARSE_JSON_RE = re.compile(r"(?:[A-Za-z_$][\w$]*\.)*parseJSON\s*\(\s*")
+
+
+def _js_string_end(script: str, start: int) -> int:
+    """Find a JS string's closing quote without evaluating any page code."""
+    quote = script[start]
+    index = start + 1
+    while index < len(script):
+        if script[index] == "\\":
+            index += 2
+            continue
+        if script[index] == quote:
+            return index
+        index += 1
+    return -1
+
+
+def _amazon_gallery_url(value: Any) -> str | None:
+    if not isinstance(value, str) or "/images/I/" not in value:
+        return None
+    if "media-amazon.com/" in value or "ssl-images-amazon.com/" in value:
+        return value
+    return None
+
+
+def _gallery_entry_url(entry: dict[str, Any]) -> str | None:
+    """Select one real gallery asset, not its independently generated thumbnail."""
+    if str(entry.get("variant") or "").upper().startswith("VIDEO"):
+        return None
+    main = entry.get("main")
+    best_main = None
+    if isinstance(main, dict) and main:
+        def main_area(url: str) -> int:
+            try:
+                width, height = main[url][:2]
+                return int(width) * int(height)
+            except (TypeError, ValueError, IndexError):
+                return 0
+        best_main = max(main, key=main_area)
+    for value in (entry.get("hiRes"), best_main, entry.get("large"),
+                  entry.get("thumb"), entry.get("lowRes")):
+        url = _amazon_gallery_url(value)
+        if url:
+            return url
+    return None
+
+
+def embedded_gallery_images(scripts: list[str]) -> list[str]:
+    """Read ImageBlockATF's current-colour gallery, including parseJSON wrappers.
+
+    Amazon often uses different image IDs for 38x50 thumbnails and their original
+    photos, so removing thumbnail modifiers cannot recover the full-size gallery.
+    """
+    images: list[str] = []
+    seen: set[str] = set()
+    decoder = json.JSONDecoder()
+    for script in scripts:
+        if not isinstance(script, str) or "colorImages" not in script:
+            continue
+        for match in _GALLERY_INITIAL_RE.finditer(script):
+            start = match.end()
+            wrapper = _PARSE_JSON_RE.match(script, start)
+            if wrapper:
+                start = wrapper.end()
+            try:
+                if start < len(script) and script[start] in "'\"":
+                    end = _js_string_end(script, start)
+                    if end < 0:
+                        continue
+                    entries = json.loads(ast.literal_eval(script[start:end + 1]))
+                else:
+                    entries, _ = decoder.raw_decode(script, start)
+            except (ValueError, TypeError, SyntaxError):
+                continue
+            if not isinstance(entries, list):
+                continue
+            for entry in entries:
+                if not isinstance(entry, dict):
+                    continue
+                url = _gallery_entry_url(entry)
+                if url and url not in seen:
+                    seen.add(url)
+                    images.append(url)
+    return images
 
 
 # --------------------------------------------------------------------- js extractors
@@ -126,7 +232,10 @@ _JS_EXTRACT = r"""
 
   // ---- gallery images: dynamic JSON (best source) + thumbnails
   const urls = [];
-  const push = (u) => { if (u && typeof u === 'string' && u.includes('media-amazon.com')) urls.push(u); };
+  const push = (u) => {
+    if (u && typeof u === 'string' &&
+        (u.includes('media-amazon.com') || u.includes('ssl-images-amazon.com'))) urls.push(u);
+  };
 
   const landing = document.querySelector('#landingImage');
   if (landing) {
@@ -147,6 +256,11 @@ _JS_EXTRACT = r"""
   // Page-wide hiRes scans can include other colours, variants and recommendations.
 
   out.images = Array.from(new Set(urls));
+  // ImageBlockATF maps thumbnails to different, genuinely high-resolution assets.
+  // Return the data as text; Python parses it without executing page scripts.
+  out.gallery_scripts = all('script')
+    .map(script => script.textContent || '')
+    .filter(text => text.includes('colorImages') && text.includes('initial'));
   out.canonical = document.querySelector('link[rel="canonical"]')?.href || location.href;
   return out;
 }
@@ -233,7 +347,13 @@ def scrape_asin(page, asin: str, cfg: Config) -> ProductData:
 def product_from_raw(raw: dict[str, Any], asin: str, cfg: Config, fallback_url: str = "") -> ProductData:
     """Build ProductData from the JS extractor output (pure function -> unit testable)."""
     seen_ids, candidates = set(), []
-    for u in raw.get("images") or []:
+    image_values = embedded_gallery_images(raw.get("gallery_scripts") or [])
+    if not image_values:
+        image_values = raw.get("images") or []
+    for raw_url in image_values:
+        if not isinstance(raw_url, str):
+            continue
+        u = canonical_image_url(raw_url)
         m = re.search(r"/images/I/([A-Za-z0-9+\-_]+)", u)
         img_id = m.group(1) if m else u
         if img_id in seen_ids:

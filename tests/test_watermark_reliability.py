@@ -233,3 +233,20 @@ def test_retro_clean_rebases_only_unchanged_verified_generation(tmp_path):
     with patch("src.wm_clean.clean_generated_image", return_value=result):
         assert clean_bundle(adir, cfg)["failed"] == 1
     assert cmd_status(asin, cfg)["slots_stale"] == 1
+
+
+def test_broken_venv_base_python_falls_back_with_site_packages(tmp_path):
+    from src.wm_clean import _broken_venv_fallback
+    venv = tmp_path / ".venv"
+    scripts = venv / "Scripts"
+    site_pkgs = venv / "Lib" / "site-packages"
+    scripts.mkdir(parents=True)
+    site_pkgs.mkdir(parents=True)
+    py_exe = scripts / "python.exe"
+    py_exe.write_bytes(b"")
+    (venv / "pyvenv.cfg").write_text("home = Z:\\MissingPython314\nexecutable = Z:\\MissingPython314\\python.exe\n", encoding="utf-8")
+    fallback = _broken_venv_fallback(str(py_exe))
+    assert fallback is not None
+    exe, env = fallback
+    assert exe == sys.executable
+    assert str(site_pkgs) in env["PYTHONPATH"]

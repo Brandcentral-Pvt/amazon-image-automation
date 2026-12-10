@@ -34,6 +34,52 @@ def _config(args):
     return cfg
 
 
+_LOOPBACK = {"127.0.0.1", "::1", "localhost"}
+
+
+def _lan_ipv4s() -> list[str]:
+    """Best-effort IPv4 addresses other LAN devices can use for this computer."""
+    import socket
+
+    addresses: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            addresses.append(info[4][0])
+    except OSError:
+        pass
+    try:
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.connect(("8.8.8.8", 80))
+            addresses.append(probe.getsockname()[0])
+    except OSError:
+        pass
+    return list(dict.fromkeys(ip for ip in addresses if ip and not ip.startswith("127.")))
+
+
+def _bind_values(args, cfg, section: str, default_port: int) -> tuple[str, int]:
+    host = str(args.host or cfg.get(f"{section}.host", "127.0.0.1"))
+    port = int(args.port if args.port is not None else cfg.get(f"{section}.port", default_port))
+    return host, port
+
+
+def _print_network_hint(host: str, port: int, dashboard_port: int | None = None) -> None:
+    if host in _LOOPBACK:
+        print(f"  Local URL: http://127.0.0.1:{port}")
+        return
+    print(f"  Bind address: http://{host}:{port}")
+    addresses = _lan_ipv4s()
+    for ip in addresses:
+        print(f"  Network URL: http://{ip}:{port}")
+    if dashboard_port:
+        if addresses:
+            origins = ", ".join(f"http://{ip}:{dashboard_port}" for ip in addresses)
+            print("  Trusted LAN dashboard origins (added automatically):")
+            print(f"    {origins}")
+            print("  Add a hostname origin to api.allowed_origins if you use one.")
+        else:
+            print(f"  Add http://<this-PC-IP>:{dashboard_port} to api.allowed_origins in config.yaml.")
+
+
 def _asins(args) -> list[str]:
     items: list[str] = []
     if getattr(args, "asin", None):
@@ -320,14 +366,13 @@ def cmd_health(args) -> int:
 
 
 def cmd_api(args) -> int:
-    """Start the local API server for the dashboard.
-    
-    The API server runs on http://127.0.0.1:8000 and provides REST endpoints
-    for the web dashboard. It requires a valid API token (from API_TOKEN env
-    var or .api-token file).
-    
-    In production, run behind a reverse proxy with TLS. For local development,
-    this command starts the server in the foreground.
+    """Start the API server for the web dashboard.
+
+    The default bind is loopback only. Use ``--host 0.0.0.0`` (or
+    ``api.host: 0.0.0.0`` in config.yaml) to expose it to the LAN. Every
+    request still requires the bearer token. In production, run behind a
+    reverse proxy with TLS. For local development, this command starts the
+    server in the foreground.
     """
     import uvicorn
     from src.api_server import create_app
@@ -335,20 +380,27 @@ def cmd_api(args) -> int:
     cfg = _config(args)
     cfg.validate()
     cfg.out_root().mkdir(parents=True, exist_ok=True)
+    host, port = _bind_values(args, cfg, "api", 8000)
+    dashboard_port = int(cfg.get("dashboard.port", 5173))
+    cfg.data.setdefault("api", {})["host"] = host
+    cfg.data.setdefault("api", {})["port"] = port
     
-    print(f"Starting API server on http://127.0.0.1:8000")
+    print(f"Starting API server on http://{host}:{port}")
+    _print_network_hint(host, port, dashboard_port)
     print("Press Ctrl+C to stop")
     
     app = create_app(config_loader=lambda: cfg, start_worker=True)
-    uvicorn.run(app, host="127.0.0.1", port=8000, workers=1, log_level="info")
+    uvicorn.run(app, host=host, port=port, workers=1, log_level="info",
+                proxy_headers=True, forwarded_allow_ips="127.0.0.1")
     return 0
 
 
 def cmd_dashboard(args) -> int:
     """Start the frontend dashboard development server.
-    
+
     Requires the API server to be running first (python run.py api).
-    The dashboard will be available at http://127.0.0.1:5173
+    Use ``--host 0.0.0.0`` (or ``dashboard.host: 0.0.0.0`` in config.yaml)
+    to open the dashboard from other devices on the LAN.
     """
     import subprocess
     import os
@@ -358,6 +410,8 @@ def cmd_dashboard(args) -> int:
     if not frontend_dir.exists():
         print("Frontend directory not found. Run from repository root.")
         return 1
+    cfg = _config(args)
+    host, port = _bind_values(args, cfg, "dashboard", 5173)
     
     # Use full npm path on Windows
     if sys.platform == "win32":
@@ -373,11 +427,17 @@ def cmd_dashboard(args) -> int:
             print("Failed to install dependencies")
             return 1
     
-    print(f"Starting dashboard on http://127.0.0.1:5173")
+    print(f"Starting dashboard on http://{host}:{port}")
+    _print_network_hint(host, port)
     print("Press Ctrl+C to stop")
+    environment = {
+        **os.environ,
+        "VITE_API_PROXY": f"http://127.0.0.1:{int(cfg.get('api.port', 8000))}",
+    }
     
     try:
-        subprocess.run([npm_cmd, "run", "dev"], cwd=frontend_dir, check=True)
+        subprocess.run([npm_cmd, "run", "dev", "--", "--host", host, "--port", str(port)],
+                       cwd=frontend_dir, check=True, env=environment)
     except subprocess.CalledProcessError:
         return 1
     except KeyboardInterrupt:
@@ -490,11 +550,13 @@ def build_parser() -> argparse.ArgumentParser:
 
     api_sp = sub.add_parser("api", help="start the local API server for the web dashboard")
     _common(api_sp)
-    api_sp.add_argument("--port", type=int, default=8000, help="API server port")
+    api_sp.add_argument("--host", default=None, help="bind address (default: api.host or 127.0.0.1; use 0.0.0.0 for LAN)")
+    api_sp.add_argument("--port", type=int, default=None, help="API server port (default: api.port or 8000)")
 
     dashboard_sp = sub.add_parser("dashboard", help="start the frontend dashboard dev server")
     _common(dashboard_sp)
-    dashboard_sp.add_argument("--port", type=int, default=5173, help="Dashboard server port")
+    dashboard_sp.add_argument("--host", default=None, help="bind address (default: dashboard.host or 127.0.0.1; use 0.0.0.0 for LAN)")
+    dashboard_sp.add_argument("--port", type=int, default=None, help="Dashboard server port (default: dashboard.port or 5173)")
 
     sp = sub.add_parser("probe", help="dump Gemini page diagnostics + suggested selectors (for /images etc.)")
     _common(sp)

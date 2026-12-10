@@ -68,6 +68,19 @@ const fields: Record<Group, Field[]> = {
       max: 5,
     },
     {
+      key: "parallelTabs",
+      label: "Parallel Gemini tabs (1-8)",
+      type: "number",
+      min: 1,
+      max: 8,
+      help: "Opens up to 8 Gemini tabs simultaneously to generate slots in parallel.",
+    },
+    {
+      key: "parallelAnchorFirst",
+      label: "Generate hero panel first to anchor model identity before parallel tabs",
+      type: "check",
+    },
+    {
       key: "betweenSlotsSec",
       label: "Delay between images (min / max seconds)",
       type: "pair",

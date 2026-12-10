@@ -59,8 +59,8 @@ export function ConnectionScreen() {
         <KeyRound size={24} className="accent" />
         <h2>Connect to your server</h2>
         <p className="muted">
-          Start the local API and use its access token. Your token stays in this
-          browser tab's session storage.
+          Start the API on the computer running the pipeline, then use its access
+          token. The token stays in this browser tab's session storage.
         </p>
         <form onSubmit={submit}>
           <label>

@@ -1,8 +1,11 @@
 import type { Connection, Envelope } from "../types";
 
 export const CONNECTION_KEY = "image-studio.connection.v1";
+const dashboardLocation =
+  typeof window !== "undefined" ? window.location : undefined;
 export const DEFAULT_API_URL =
-  import.meta.env.VITE_API_URL || "http://127.0.0.1:8000";
+  import.meta.env.VITE_API_URL ||
+  `${dashboardLocation?.protocol || "http:"}//${dashboardLocation?.hostname || "127.0.0.1"}:8000`;
 
 export class ApiError extends Error {
   constructor(

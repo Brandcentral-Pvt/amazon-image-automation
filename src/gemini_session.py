@@ -182,6 +182,7 @@ def classify_gemini_page(page, prompt_selector: str) -> dict[str, str]:
     for candidate in (
         'discovery-images-page rich-textarea [contenteditable="true"]',
         'discovery-images-page rich-textarea',
+        'div[contenteditable="true"][aria-label="Enter a prompt for Gemini"]',
         prompt_selector,
     ):
         try:

@@ -17,11 +17,12 @@ import datetime as dt
 import hashlib
 import io
 import os
+import random
 import tempfile
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -145,6 +146,19 @@ class GeminiSubmissionUncertain(GeminiError):
     """The send action may have reached Gemini; automatic resend is unsafe."""
 
     unsafe_to_retry = True
+
+
+_GENERATION_ERROR_MARKERS = (
+    "i encountered an error doing what you asked",
+    "encountered an error doing what you asked",
+    "something went wrong",
+    "an error occurred",
+    "couldn't generate",
+    "could not generate",
+    "failed to generate",
+    "unable to generate",
+    "error generating",
+)
 
 
 # ---------------------------------------------------------------------------
@@ -318,6 +332,7 @@ class GeminiWeb:
         # download routing: every image Gemini hands us must land at its related place
         self._pending_dest: Path | None = None      # output/<ASIN>/generated/<slot file>
         self._handled_download: Path | None = None
+        self._expecting_download = False
 
     # ------------------------------------------------------------- lifecycle
     def __enter__(self) -> "GeminiWeb":
@@ -399,7 +414,7 @@ class GeminiWeb:
         try:
             url = urlsplit(str(self.page.url or ""))
             return (url.scheme == "https" and url.hostname == "gemini.google.com"
-                    and url.path.rstrip("/") == "/images")
+                    and url.path.rstrip("/") in {"/images", "/image"})
         except (AttributeError, TypeError, ValueError):
             return False
 
@@ -416,6 +431,8 @@ class GeminiWeb:
             'discovery-images-page rich-textarea [role="textbox"]',
             f'xpath={xpath}',
             'discovery-images-page [contenteditable="true"]',
+            'div[contenteditable="true"][aria-label="Enter a prompt for Gemini"]',
+            'rich-textarea div[contenteditable="true"]',
             self._sel("prompt_box", 'div[contenteditable="true"][role="textbox"]'),
         ]
 
@@ -450,6 +467,8 @@ class GeminiWeb:
             'discovery-images-page gem-icon-button button[aria-label*="Send" i]',
             'discovery-images-page gem-icon-button button[aria-label*="Submit" i]',
             'discovery-images-page button[type="submit"]',
+            'button[aria-label="Send message"]',
+            'button.send-button',
             self._sel("send_button", 'button[aria-label*="Send" i]'),
             f'xpath={xpath}',
         ]
@@ -488,6 +507,8 @@ class GeminiWeb:
     # ------------------------------------------------------------- downloads -> related place
     def _on_download(self, download) -> None:
         """Quarantine unsolicited downloads; only an explicit capture can finalize a slot."""
+        if getattr(self, "_expecting_download", False):
+            return
         try:
             name = Path(download.suggested_filename or "gemini.png").name
             suffix = Path(name).suffix or ".png"
@@ -653,6 +674,7 @@ class GeminiWeb:
         """CSS selectors tried, in order, to open the file picker."""
         configured = self.cfg.get("gemini.selectors.attach_buttons") or []
         defaults = [
+            'button[aria-label="Upload & tools"]',
             'button[aria-label*="Add files" i]',
             'button[aria-label*="Upload" i]',
             'button[aria-label*="Attach" i]',
@@ -674,6 +696,8 @@ class GeminiWeb:
         """After clicking +, Google often shows a menu: Upload files / Drive / Photos."""
         configured = self.cfg.get("gemini.selectors.upload_menu_items") or []
         defaults = [
+            'button[data-test-id="hidden-local-image-upload-button"]',
+            'button[data-test-id="hidden-local-file-upload-button"]',
             'text="Upload files"',
             'text="Upload file"',
             '[role="menuitem"]:has-text("Upload")',
@@ -681,6 +705,7 @@ class GeminiWeb:
             'button:has-text("Upload file")',
             'text="Upload images"',
             'text="From this device"',
+            'button[aria-label="Files"]',
             '[role="menuitem"]:has-text("Files")',
         ]
         return [s for s in [*configured, *defaults] if s]
@@ -726,8 +751,8 @@ class GeminiWeb:
                 raise GeminiError(f"Reference image cannot be decoded: {path.name}") from exc
         return requested
 
-    def upload_images(self, paths: list[Path]) -> int:
-        """Require the exact number of completed composer attachments, never chooser success alone."""
+    def _begin_upload(self, paths: list[Path]) -> int:
+        """Validate references and trigger file upload without waiting for preview completion."""
         paths = self._validated_references(paths)
         self._pending_files = paths
         self._chooser_fired = self._files_set = False
@@ -740,39 +765,60 @@ class GeminiWeb:
             self._pending_files = []
             raise GeminiError("Composer already contains attachments; start a fresh batch before uploading")
         self._attachments_ready = False
+        direct = self.find_file_input()
+        started = False
+        if direct is not None:
+            try:
+                direct.set_input_files([str(path) for path in paths])
+                started = True
+            except Exception as exc:
+                log.debug("Direct reference upload unavailable: %s", exc)
+        if not started:
+            if not self._click_first(self._attach_candidates()):
+                raise GeminiError("No reference attachment control is available")
+            if not self._chooser_fired:
+                self._click_first(self._menu_item_candidates())
+            if not self._chooser_fired:
+                delayed = self.find_file_input()
+                if delayed is not None:
+                    try:
+                        delayed.set_input_files([str(path) for path in paths])
+                    except Exception as exc:
+                        log.debug("Post-menu file input upload unavailable: %s", exc)
+        return baseline
+
+    def _poll_upload_step(self, baseline: int, expected_count: int) -> str:
+        """One non-blocking upload readiness check: 'ready' or 'pending'."""
+        count = self._preview_count()
         try:
-            direct = self.find_file_input()
-            started = False
-            if direct is not None:
-                try:
-                    direct.set_input_files([str(path) for path in paths])
-                    started = True
-                except Exception as exc:
-                    log.debug("Direct reference upload unavailable: %s", exc)
-            if not started:
-                if not self._click_first(self._attach_candidates()):
-                    raise GeminiError("No reference attachment control is available")
-                if not self._chooser_fired:
-                    self._click_first(self._menu_item_candidates())
+            pending = int(self.page.evaluate(JS_UPLOAD_PENDING))
+        except Exception as exc:
+            raise GeminiError("Unable to confirm reference upload completion") from exc
+        if count > baseline + expected_count:
+            raise GeminiError("Unexpected extra reference attachments; start a fresh batch")
+        if self._upload_error:
+            raise GeminiError(f"Reference upload failed: {self._upload_error}")
+        if count == baseline + expected_count and pending == 0:
+            return "ready"
+        return "pending"
+
+    def upload_images(self, paths: list[Path]) -> int:
+        """Require the exact number of completed composer attachments, never chooser success alone."""
+        paths = self._validated_references(paths)
+        baseline = 0
+        try:
+            baseline = self._begin_upload(paths)
             deadline = time.monotonic() + float(self.cfg.get("gemini.upload_timeout_sec", 30))
             stable = 0
             while time.monotonic() < deadline:
-                count = self._preview_count()
-                try:
-                    pending = int(self.page.evaluate(JS_UPLOAD_PENDING))
-                except Exception as exc:
-                    raise GeminiError("Unable to confirm reference upload completion") from exc
-                if count > baseline + len(paths):
-                    raise GeminiError("Unexpected extra reference attachments; start a fresh batch")
-                if count == baseline + len(paths) and pending == 0:
+                state = self._poll_upload_step(baseline, len(paths))
+                if state == "ready":
                     stable += 1
                     if stable >= 2:
                         self._refs_attached = self._attachments_ready = True
                         return len(paths)
                 else:
                     stable = 0
-                if self._upload_error:
-                    raise GeminiError(f"Reference upload failed: {self._upload_error}")
                 self.page.wait_for_timeout(500)
             raise GeminiError(f"Reference upload incomplete: expected {len(paths)}, "
                               f"observed {max(0, self._preview_count() - baseline)}")
@@ -809,6 +855,9 @@ class GeminiWeb:
         if isinstance(candidates, str):
             candidates = [candidates]
         candidates = [*candidates,
+            'button[aria-label="close Images" i]',
+            'button[aria-label*="close Images" i]',
+            'discovery-images-page',
             'input-companion-chip:has-text("Create image")',
             'input-companion-chip:has-text("Create images")',
             '[data-test-id*="input-companion" i]:has-text("Create image")',
@@ -1044,8 +1093,8 @@ class GeminiWeb:
         self.begin_batch(reference_images=reference_images or self._reference_images)
         self._seen_hashes = accepted
 
-    def new_chat(self) -> None:
-        """Fail closed unless a clean response history and empty composer are observable."""
+    def _navigate_new_chat(self) -> None:
+        """Open a fresh Gemini URL and handle overlays/new-chat button."""
         self.page.goto(self._gemini_url(), wait_until="domcontentloaded")
         self.page.wait_for_timeout(1500)
         self._cool_down_on_block()
@@ -1057,26 +1106,35 @@ class GeminiWeb:
                 '[data-test-id*="new-chat" i]',
             ]
             self._click_first(selectors, per_selector_ms=800)
+
+    def _poll_clean_chat_step(self) -> bool:
+        """One non-blocking check that response history, composer, and previews are empty."""
+        try:
+            blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
+            users = self.page.evaluate(JS_USER_MESSAGES)
+            box = self._find_prompt_box()
+            if box is None or not box.is_visible():
+                return False
+            text = box.evaluate("el => el.value !== undefined ? el.value : el.innerText", timeout=1000) or ""
+            previews = self._preview_count()
+            if blocks == 0 and not users and not text.strip() and previews == 0:
+                self._refs_attached = self._attachments_ready = False
+                self._pending_files = []
+                self._pending_dest = self._handled_download = None
+                return True
+        except Exception:
+            pass
+        return False
+
+    def new_chat(self) -> None:
+        """Fail closed unless a clean response history and empty composer are observable."""
+        self._navigate_new_chat()
         # On /images, visiting the page is the entry action; generic New chat
         # controls may switch to /app and accidentally lose image-generation mode.
         deadline = time.monotonic() + float(self.cfg.get("gemini.new_chat_timeout_sec", 15))
         while time.monotonic() < deadline:
-            try:
-                blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
-                users = self.page.evaluate(JS_USER_MESSAGES)
-                box = self._find_prompt_box()
-                if box is None or not box.is_visible():
-                    self.page.wait_for_timeout(500)
-                    continue
-                text = box.evaluate("el => el.value !== undefined ? el.value : el.innerText", timeout=1000) or ""
-                previews = self._preview_count()
-                if blocks == 0 and not users and not text.strip() and previews == 0:
-                    self._refs_attached = self._attachments_ready = False
-                    self._pending_files = []
-                    self._pending_dest = self._handled_download = None
-                    return
-            except Exception:
-                pass
+            if self._poll_clean_chat_step():
+                return
             self.page.wait_for_timeout(500)
         raise GeminiError("A clean Gemini conversation could not be verified; batch isolation failed")
 
@@ -1153,10 +1211,12 @@ class GeminiWeb:
             try:
                 button.click(timeout=5000)
             except Exception as exc:
-                if attempt < max_retries:
-                    log.warning("Send click failed, will retry: %s", exc)
-                    continue
-                raise GeminiSubmissionUncertain("Gemini send action did not confirm; automatic resend stopped") from exc
+                # A timed-out click may already have reached Gemini, so retrying
+                # risks sending the same prompt twice. Report it instead.
+                log.warning("Send click did not confirm: %s", exc)
+                raise GeminiSubmissionUncertain(
+                    "Gemini send action did not confirm; automatic resend stopped"
+                ) from exc
             
             # Wait for submission confirmation
             deadline = time.monotonic() + float(self.cfg.get("gemini.submission_timeout_sec", 15))
@@ -1253,6 +1313,26 @@ class GeminiWeb:
         except Exception:
             return False
 
+    def _latest_reply_text(self) -> str:
+        """Return the newest model reply text, collapsed and bounded for errors."""
+        try:
+            return " ".join(str(self.page.evaluate(JS_LAST_TEXT) or "").split())[:600]
+        except Exception:
+            return ""
+
+    def _new_generation_error(self) -> str | None:
+        """Detect a completed error reply without mistaking old chat history for it."""
+        try:
+            if int(self.page.evaluate(JS_COUNT_BLOCKS)) <= self._baseline_blocks:
+                return None
+        except Exception:
+            return None
+        text = self._latest_reply_text()
+        lowered = text.casefold().replace("\u2019", "'")
+        if any(marker in lowered for marker in _GENERATION_ERROR_MARKERS):
+            return text
+        return None
+
     def wait_for_generation(self) -> None:
         deadline = time.monotonic() + float(self.cfg.get("gemini.generation_timeout_sec", 180))
         stop_selector = self._sel("stop_button", 'button[aria-label*="Stop" i]')
@@ -1268,24 +1348,36 @@ class GeminiWeb:
                             "Gemini rate limit or quota exceeded. "
                             "Wait before retrying or check your Google AI Studio quota."
                         )
-                        rate_limit_checked = True
-                
+                    rate_limit_checked = True
+
                 controls = self.page.locator(stop_selector)
                 running = any(controls.nth(i).is_visible() for i in range(controls.count()))
-                stable = stable + 1 if self._new_reply_ready() and not running else 0
+                reply_ready = self._new_reply_ready()
+                if not running and not reply_ready:
+                    error = self._new_generation_error()
+                    if error:
+                        raise GeminiError(f"Gemini reported a generation error: {error}")
+                stable = stable + 1 if reply_ready and not running else 0
                 if stable >= 3:
                     self._dismiss_lightbox()
                     return
+            except GeminiError:
+                raise
             except Exception:
                 stable = 0
             self.page.wait_for_timeout(1000)
+        error = self._new_generation_error()
+        if error:
+            raise GeminiError(f"Gemini reported a generation error: {error}")
         try:
             completed_text = (int(self.page.evaluate(JS_COUNT_BLOCKS)) > self._baseline_blocks
                               and not running)
         except Exception:
             completed_text = False
         if completed_text:
-            raise GeminiError("Gemini completed its response without a usable image")
+            detail = self._latest_reply_text()
+            suffix = f": {detail}" if detail else ""
+            raise GeminiError(f"Gemini completed its response without a usable image{suffix}")
         # Check for rate limit on timeout too
         if self._check_rate_limited():
             raise GeminiError(
@@ -1331,8 +1423,10 @@ class GeminiWeb:
             return None
         response = containers.last
         try:
-            response.locator("img").last.hover(timeout=3000)
-            self.page.wait_for_timeout(300)
+            img = response.locator("img").last
+            img.scroll_into_view_if_needed(timeout=2000)
+            img.hover(timeout=3000)
+            self.page.wait_for_timeout(500)
         except Exception:
             pass
         selector = self._sel("download_button", 'button[aria-label*="Download" i]')
@@ -1343,6 +1437,7 @@ class GeminiWeb:
             return None
         candidate = dest.parent / f".tmp_download_{uuid.uuid4().hex}"
         try:
+            self._expecting_download = True
             with self.page.expect_download(timeout=30000) as pending:
                 button.click(timeout=5000)
             pending.value.save_as(str(candidate))
@@ -1354,6 +1449,7 @@ class GeminiWeb:
             log.warning("Gemini image download failed: %s", exc)
             return None
         finally:
+            self._expecting_download = False
             candidate.unlink(missing_ok=True)
 
     def dump_diagnostics(self, tag: str = "probe") -> dict[str, Any]:
@@ -1523,3 +1619,500 @@ class GeminiWeb:
             self._pending_files = []
             if self._submission_attempted:
                 human_delay(self.cfg.get("gemini.between_slots_sec", [15, 30]), "between slots")
+
+    def _capture_generated_output(self, dest: Path) -> dict[str, Any]:
+        """Collect or download and strictly validate the newest generated image."""
+        self._dismiss_lightbox()
+        rejected = []
+        for image in sorted(self.collect_images(), key=lambda item: len(item["bytes"]), reverse=True):
+            try:
+                digest = self._save_candidate(image["bytes"], dest)
+                self._slots_generated = getattr(self, "_slots_generated", 0) + 1
+                return {"ok": True, "path": str(dest), "sha256": digest}
+            except GeminiError as exc:
+                rejected.append(str(exc))
+        try:
+            self.page.bring_to_front()
+        except Exception:
+            pass
+        saved = self.download_via_button(dest)
+        if saved is None:
+            raise GeminiError("No validated image captured" + (": " + "; ".join(rejected) if rejected else ""))
+        self._slots_generated = getattr(self, "_slots_generated", 0) + 1
+        return {"ok": True, "path": str(saved)}
+
+    def _poll_generation_step(self, *, check_rate_limit: bool = False) -> str:
+        """One non-blocking generation progress check: 'running', 'ready', or raises GeminiError."""
+        if check_rate_limit and self._check_rate_limited():
+            raise GeminiError(
+                "Gemini rate limit or quota exceeded. "
+                "Wait before retrying or check your Google AI Studio quota."
+            )
+        stop_selector = self._sel("stop_button", 'button[aria-label*="Stop" i]')
+        controls = self.page.locator(stop_selector)
+        running = any(controls.nth(i).is_visible() for i in range(controls.count()))
+        reply_ready = self._new_reply_ready()
+        if not running and not reply_ready:
+            error = self._new_generation_error()
+            if error:
+                raise GeminiError(f"Gemini reported a generation error: {error}")
+        return "ready" if reply_ready and not running else "running"
+
+    def _poll_submission_confirmed(self, normalized: str) -> bool:
+        try:
+            messages = self.page.evaluate(JS_USER_MESSAGES) or []
+            matches = any(normalized in " ".join(str(text).split())
+                          for text in messages[self._baseline_users:])
+            return bool(matches or int(self.page.evaluate(JS_COUNT_BLOCKS)) > self._baseline_blocks)
+        except Exception:
+            return False
+
+    def _submit_prompt_single_attempt(self, prompt: str) -> str:
+        """Fill prompt box and click send once; raises GeminiSubmissionUncertain if click fails."""
+        if not prompt.strip():
+            raise GeminiError("An empty image prompt cannot be submitted")
+        stop_selector = self._sel("stop_button", 'button[aria-label*="Stop" i]')
+        deadline = time.monotonic() + 30
+        while time.monotonic() < deadline:
+            stop = self.page.locator(stop_selector)
+            if not any(stop.nth(i).is_visible() for i in range(stop.count())):
+                break
+            self.page.wait_for_timeout(500)
+        else:
+            raise GeminiError("Gemini is still generating the previous response")
+
+        self._baseline_images = int(self.page.evaluate(JS_COUNT_IMAGES))
+        self._baseline_blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
+        users = self.page.evaluate(JS_USER_MESSAGES) or []
+        self._baseline_users = len(users)
+        box = self._find_prompt_box()
+        if box is None:
+            raise GeminiError(
+                "Gemini Images prompt editor is unavailable. Confirm the dedicated "
+                "/images page and update gemini.selectors.images_prompt_box."
+            )
+        normalized = " ".join(prompt.split())
+        box.fill(prompt, timeout=15000)
+        actual = box.evaluate("el => el.value !== undefined ? el.value : el.innerText") or ""
+        if " ".join(actual.split()) != normalized:
+            raise GeminiError("Gemini composer contents do not match the requested prompt")
+        if self._in_images_workflow():
+            button = self._find_images_send_button()
+        else:
+            buttons = self.page.locator(self._sel("send_button", 'button[aria-label*="Send" i]'))
+            button = next((buttons.nth(i) for i in range(buttons.count())
+                           if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()), None)
+        if button is None:
+            raise GeminiError("No enabled Gemini send button is available")
+        self._submission_attempted = True
+        self._attachments_ready = False
+        try:
+            button.click(timeout=5000)
+        except Exception as exc:
+            log.warning("Send click did not confirm: %s", exc)
+            raise GeminiSubmissionUncertain(
+                "Gemini send action did not confirm; automatic resend stopped"
+            ) from exc
+        return normalized
+
+    def generate_parallel(
+        self,
+        tasks: list[dict[str, Any]],
+        *,
+        parallel_tabs: int | None = None,
+        on_slot_start: Callable[[str], None] | None = None,
+        on_slot_success: Callable[[str, dict[str, Any]], None] | None = None,
+        on_slot_error: Callable[[str, Exception, int], None] | None = None,
+        check_control: Callable[[], None] | None = None,
+        get_refs: Callable[[], list[Path]] | None = None,
+    ) -> dict[str, int]:
+        """Run pending slots concurrently across up to 8 browser tabs on the Playwright thread."""
+        if not tasks:
+            return {"ok": 0, "failed": 0}
+        configured_tabs = int(self.cfg.get("gemini.parallel_tabs", 8))
+        n_tabs = max(1, min(8, parallel_tabs or configured_tabs, len(tasks)))
+        if n_tabs > 1 and self._ctx is None:
+            raise GeminiError("Parallel generation requires an active browser context")
+
+        retries = int(self.cfg.get("gemini.slot_retries", 2))
+        nav_stagger_cfg = self.cfg.get("gemini.parallel_nav_stagger_sec", [1.0, 2.0])
+        nav_lo, nav_hi = float(nav_stagger_cfg[0]), float(nav_stagger_cfg[1])
+        stagger_cfg = self.cfg.get("gemini.parallel_stagger_sec", [1.2, 2.5])
+        stagger_lo, stagger_hi = float(stagger_cfg[0]), float(stagger_cfg[1])
+        retry_delay_cfg = self.cfg.get("gemini.slot_retry_delay_sec", [10, 20])
+        clean_timeout = float(self.cfg.get("gemini.new_chat_timeout_sec", 15))
+        upload_timeout = float(self.cfg.get("gemini.upload_timeout_sec", 30))
+        submit_timeout = float(self.cfg.get("gemini.submission_timeout_sec", 15))
+        gen_timeout = float(self.cfg.get("gemini.generation_timeout_sec", 180))
+        block_wait_sec = float(self.cfg.get("gemini.block_wait_sec", 45))
+
+        tab_drivers: list[GeminiWeb] = [self]
+        extra_tabs: list[_GeminiTab] = []
+        queue: list[tuple[dict[str, Any], int, float]] = [(dict(t), 1, 0.0) for t in tasks]
+        states: list[dict[str, Any]] = []
+        stats = {"ok": 0, "failed": 0}
+        unsafe_halted = False
+        next_nav_at = 0.0
+        next_upload_at = 0.0
+        next_submit_at = 0.0
+        cooldown_until = 0.0
+        cooldown_used = False
+
+        def _cleanup_tab_state(st: dict[str, Any]) -> None:
+            drv = st["driver"]
+            drv._pending_dest = drv._handled_download = None
+            drv._pending_files = []
+
+        def _assign_next(st: dict[str, Any], now: float) -> bool:
+            if unsafe_halted or not queue:
+                st["task"] = None
+                st["phase"] = "idle"
+                return False
+            # Pick the earliest task whose retry backoff has elapsed
+            idx = next((i for i, (_t, _att, ready_at) in enumerate(queue) if ready_at <= now), None)
+            if idx is None:
+                st["task"] = None
+                st["phase"] = "idle"
+                return False
+            task, attempt, _ = queue.pop(idx)
+            refs = self._validated_references(get_refs() if get_refs else task["reference_images"])
+            task["reference_images"] = refs
+            st["driver"]._reference_images = refs
+            st["driver"]._ref_hashes = {image_fingerprint(p) for p in refs}
+            st.update(
+                task=task,
+                attempt=attempt,
+                phase="navigating",
+                deadline=0.0,
+                stable=0,
+                normalized="",
+                baseline=0,
+                rate_checked=False,
+                not_before=0.0,
+                upload_started_at=0.0,
+                upload_retried=False,
+            )
+            if attempt == 1 and on_slot_start:
+                on_slot_start(task["slot_id"])
+            return True
+
+        def _fail_or_retry(st: dict[str, Any], exc: Exception) -> None:
+            nonlocal unsafe_halted
+            task = st["task"]
+            attempt = st["attempt"]
+            slot_id = task["slot_id"]
+            _cleanup_tab_state(st)
+            log.error("parallel %s attempt %s: %s", slot_id, attempt, exc)
+            if getattr(exc, "unsafe_to_retry", False):
+                unsafe_halted = True
+                stats["failed"] += 1
+                if on_slot_error:
+                    on_slot_error(slot_id, exc, attempt)
+                st["task"] = None
+                st["phase"] = "idle"
+                return
+            if not unsafe_halted and attempt <= retries:
+                delay = random.uniform(float(retry_delay_cfg[0]), float(retry_delay_cfg[1]))
+                queue.append((task, attempt + 1, time.monotonic() + delay))
+                st["task"] = None
+                st["phase"] = "idle"
+                return
+            stats["failed"] += 1
+            if on_slot_error:
+                on_slot_error(slot_id, exc, attempt)
+            st["task"] = None
+            st["phase"] = "idle"
+
+        try:
+            for _ in range(n_tabs - 1):
+                extra = _GeminiTab(self, self._ctx.new_page())
+                extra_tabs.append(extra)
+                tab_drivers.append(extra)
+
+            log.info("Starting Gemini parallel generation across %d tab(s) for %d slot(s)",
+                     n_tabs, len(tasks))
+            states = [{"driver": drv, "task": None, "phase": "idle", "attempt": 1,
+                       "deadline": 0.0, "stable": 0, "normalized": "", "baseline": 0,
+                       "rate_checked": False, "not_before": 0.0,
+                       "upload_started_at": 0.0, "upload_retried": False} for drv in tab_drivers]
+
+            now = time.monotonic()
+            for st in states:
+                _assign_next(st, now)
+
+            while any(st["task"] is not None for st in states) or queue:
+                if check_control:
+                    check_control()
+                now = time.monotonic()
+
+                if unsafe_halted:
+                    # Cancel queued and not-yet-submitted tasks; let already-submitted tabs finish.
+                    for q_task, q_attempt, _ in queue:
+                        stats["failed"] += 1
+                        if on_slot_error:
+                            on_slot_error(
+                                q_task["slot_id"],
+                                RuntimeError("Batch stopped after ambiguous Gemini submission; inspect the live chat before retrying"),
+                                q_attempt,
+                            )
+                    queue.clear()
+                    for st in states:
+                        if st["task"] is not None and st["phase"] in {"navigating", "cooling_down", "verifying_clean", "uploading", "submitting"}:
+                            slot_id = st["task"]["slot_id"]
+                            att = st["attempt"]
+                            _cleanup_tab_state(st)
+                            stats["failed"] += 1
+                            if on_slot_error:
+                                on_slot_error(
+                                    slot_id,
+                                    RuntimeError("Batch stopped after ambiguous Gemini submission; inspect the live chat before retrying"),
+                                    att,
+                                )
+                            st["task"] = None
+                            st["phase"] = "idle"
+
+                for st in states:
+                    if st["task"] is None:
+                        _assign_next(st, now)
+
+                if not any(st["task"] is not None for st in states):
+                    if queue:
+                        self.page.wait_for_timeout(250)
+                        continue
+                    break
+
+                # Phase progression per active tab
+                for st in states:
+                    task = st["task"]
+                    if task is None:
+                        continue
+                    if unsafe_halted and st["phase"] in {"navigating", "cooling_down", "verifying_clean", "uploading", "submitting"}:
+                        continue
+                    drv: GeminiWeb = st["driver"]
+                    now = time.monotonic()
+                    try:
+                        if st["phase"] == "navigating":
+                            if now < max(next_nav_at, cooldown_until):
+                                continue
+                            drv.page.goto(drv._gemini_url(), wait_until="domcontentloaded")
+                            st["phase"] = "verifying_clean"
+                            st["rate_checked"] = False
+                            st["not_before"] = now + 1.2
+                            st["deadline"] = now + 1.2 + clean_timeout
+                            next_nav_at = now + random.uniform(nav_lo, nav_hi)
+                        elif st["phase"] == "cooling_down":
+                            if now >= cooldown_until:
+                                st["phase"] = "navigating"
+                        elif st["phase"] == "verifying_clean":
+                            if "accounts.google.com" in str(drv.page.url or ""):
+                                drv._assert_logged_in(attempt_recovery=False)
+                            if now < max(st["not_before"], cooldown_until):
+                                continue
+                            if not st["rate_checked"]:
+                                if drv._looks_blocked():
+                                    if cooldown_used and now >= cooldown_until:
+                                        unsafe_halted = True
+                                        raise GeminiError(
+                                            "Google is still blocking automated traffic (/sorry page). "
+                                            "Slow down pacing (gemini.between_slots_sec / parallel_nav_stagger_sec) or try later."
+                                        )
+                                    if not cooldown_used:
+                                        cooldown_used = True
+                                        cooldown_until = now + block_wait_sec
+                                        log.warning("Google traffic block (/sorry) - shared cooldown for %.0fs while active tabs finish", block_wait_sec)
+                                        try:
+                                            out = ensure_dir(PROJECT_ROOT / "logs" / "gemini")
+                                            stamp = dt.datetime.now().strftime("%Y%m%d_%H%M%S")
+                                            drv.page.screenshot(path=str(out / f"blocked_{stamp}.png"))
+                                        except Exception:  # noqa: BLE001
+                                            pass
+                                    st["phase"] = "cooling_down"
+                                    continue
+                                drv._dismiss_overlays()
+                                drv._images_entry_mode = drv._is_dedicated_images_page()
+                                if not drv._images_entry_mode:
+                                    selectors = drv.cfg.get("gemini.selectors.new_chat_button") or [
+                                        'button[aria-label*="New chat" i]', 'button:has-text("New chat")',
+                                        '[data-test-id*="new-chat" i]',
+                                    ]
+                                    drv._click_first(selectors, per_selector_ms=800)
+                                st["rate_checked"] = True
+                            if drv._poll_clean_chat_step():
+                                if now < max(next_upload_at, cooldown_until):
+                                    continue
+                                drv._assert_logged_in(attempt_recovery=False)
+                                try:
+                                    drv.page.bring_to_front()
+                                except Exception:
+                                    pass
+                                refs = task["reference_images"]
+                                st["baseline"] = drv._begin_upload(refs)
+                                st["stable"] = 0
+                                st["upload_started_at"] = time.monotonic()
+                                st["upload_retried"] = False
+                                st["phase"] = "uploading"
+                                st["deadline"] = st["upload_started_at"] + upload_timeout
+                                next_upload_at = st["upload_started_at"] + 0.8
+                            elif now >= st["deadline"]:
+                                drv._assert_logged_in(attempt_recovery=False)
+                                raise GeminiError("A clean Gemini conversation could not be verified; batch isolation failed")
+                        elif st["phase"] == "uploading":
+                            refs = task["reference_images"]
+                            up_state = drv._poll_upload_step(st["baseline"], len(refs))
+                            if up_state == "ready":
+                                st["stable"] += 1
+                                if st["stable"] >= 2:
+                                    drv._refs_attached = drv._attachments_ready = True
+                                    drv._pending_files = []
+                                    if drv.cfg.get("gemini.ensure_image_model", False) and not drv.ensure_image_model():
+                                        raise GeminiError("Could not confirm Gemini image generation mode")
+                                    st["phase"] = "submitting"
+                            else:
+                                st["stable"] = 0
+                                if (not st["upload_retried"] and drv._preview_count() == 0
+                                        and (now - st["upload_started_at"]) >= 6.0
+                                        and now >= next_upload_at):
+                                    st["upload_retried"] = True
+                                    try:
+                                        drv.page.bring_to_front()
+                                    except Exception:
+                                        pass
+                                    drv._begin_upload(refs)
+                                    next_upload_at = time.monotonic() + 0.8
+                                elif now >= st["deadline"]:
+                                    raise GeminiError(f"Reference upload incomplete: expected {len(refs)}, "
+                                                      f"observed {max(0, drv._preview_count() - st['baseline'])}")
+                        elif st["phase"] == "submitting":
+                            if now < max(next_submit_at, next_upload_at, cooldown_until):
+                                continue
+                            try:
+                                drv.page.bring_to_front()
+                            except Exception:
+                                pass
+                            st["normalized"] = drv._submit_prompt_single_attempt(task["prompt"])
+                            st["phase"] = "confirming_send"
+                            st["deadline"] = time.monotonic() + submit_timeout
+                            next_submit_at = time.monotonic() + random.uniform(stagger_lo, stagger_hi)
+                        elif st["phase"] == "confirming_send":
+                            if drv._poll_submission_confirmed(st["normalized"]):
+                                st["phase"] = "generating"
+                                st["stable"] = 0
+                                st["rate_checked"] = False
+                                st["deadline"] = time.monotonic() + gen_timeout
+                            elif now >= st["deadline"]:
+                                raise GeminiSubmissionUncertain(
+                                    "Gemini prompt acceptance could not be verified; automatic resend stopped"
+                                )
+                        elif st["phase"] == "generating":
+                            check_rl = not st["rate_checked"] and now > (st["deadline"] - 60)
+                            if check_rl:
+                                st["rate_checked"] = True
+                            gen_state = drv._poll_generation_step(check_rate_limit=check_rl)
+                            if gen_state == "ready":
+                                st["stable"] += 1
+                                if st["stable"] >= 3:
+                                    drv._pending_dest = task["dest"]
+                                    result = drv._capture_generated_output(task["dest"])
+                                    result["attempts"] = st["attempt"]
+                                    if on_slot_success:
+                                        on_slot_success(task["slot_id"], result)
+                                    stats["ok"] += 1
+                                    _cleanup_tab_state(st)
+                                    _assign_next(st, time.monotonic())
+                            else:
+                                st["stable"] = 0
+                                if now >= st["deadline"]:
+                                    error = drv._new_generation_error()
+                                    if error:
+                                        raise GeminiError(f"Gemini reported a generation error: {error}")
+                                    try:
+                                        stop_sel = drv._sel("stop_button", 'button[aria-label*="Stop" i]')
+                                        controls = drv.page.locator(stop_sel)
+                                        running = any(controls.nth(i).is_visible() for i in range(controls.count()))
+                                        completed_text = int(drv.page.evaluate(JS_COUNT_BLOCKS)) > drv._baseline_blocks and not running
+                                    except Exception:
+                                        completed_text = False
+                                    if completed_text:
+                                        detail = drv._latest_reply_text()
+                                        suffix = f": {detail}" if detail else ""
+                                        raise GeminiError(f"Gemini completed its response without a usable image{suffix}")
+                                    if drv._check_rate_limited():
+                                        raise GeminiError(
+                                            "Gemini rate limit or quota exceeded. "
+                                            "Wait before retrying or check your Google AI Studio quota."
+                                        )
+                                    raise GeminiSubmissionUncertain(
+                                        "Gemini generation completion is uncertain; automatic resend stopped"
+                                    )
+                    except Exception as exc:  # noqa: BLE001
+                        _fail_or_retry(st, exc)
+
+                self.page.wait_for_timeout(400)
+
+            return stats
+        finally:
+            for st in states:
+                _cleanup_tab_state(st)
+            for extra in extra_tabs:
+                extra.close_tab()
+
+
+class _GeminiTab(GeminiWeb):
+    """Per-tab driver sharing reference/seen hash sets and pixel gate with the parent GeminiWeb."""
+
+    def __init__(self, parent: GeminiWeb, page: Any):
+        self.cfg = parent.cfg
+        self.headless = parent.headless
+        self._parent = parent
+        self.page = page
+        self._ctx = parent._ctx
+        self._pw = parent._pw
+        self._attached_browser = parent._attached_browser
+        self._pending_files = []
+        self._chooser_fired = False
+        self._files_set = False
+        self._upload_error = ""
+        self._baseline_images = 0
+        self._baseline_blocks = 0
+        self._baseline_users = 0
+        self._refs_attached = False
+        self._attachments_ready = False
+        self._submission_attempted = False
+        self._images_entry_mode = False
+        self._pending_dest = None
+        self._handled_download = None
+        self._expecting_download = False
+        self._reference_images = []
+        self._slots_generated = 0
+        self.page.on("filechooser", self._on_filechooser)
+        self.page.on("download", self._on_download)
+
+    @property
+    def _ref_hashes(self) -> set[str]:
+        return self._parent._ref_hashes
+
+    @_ref_hashes.setter
+    def _ref_hashes(self, value: set[str]) -> None:
+        self._parent._ref_hashes = value
+
+    @property
+    def _seen_hashes(self) -> set[str]:
+        return self._parent._seen_hashes
+
+    @_seen_hashes.setter
+    def _seen_hashes(self, value: set[str]) -> None:
+        self._parent._seen_hashes = value
+
+    def _save_candidate(self, raw: bytes, dest: Path) -> str:
+        return self._parent._save_candidate(raw, dest)
+
+    def close_tab(self) -> None:
+        try:
+            self.page.remove_listener("filechooser", self._on_filechooser)
+            self.page.remove_listener("download", self._on_download)
+        except Exception:
+            pass
+        try:
+            self.page.close()
+        except Exception:
+            pass
