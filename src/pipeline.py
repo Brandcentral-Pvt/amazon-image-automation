@@ -1,4 +1,4 @@
-"""Gemini-only orchestration with verified resume and durable per-slot state."""
+"""Website-provider orchestration with verified resume and durable per-slot state."""
 from __future__ import annotations
 
 import hashlib
@@ -7,6 +7,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import Config
+from .backends import get_driver, image_check_cfg, provider_name
 from .casting import CAST_VERSION, MODEL_SLOT_IDS, local_casting
 from .downloader import download_base_images
 from .models import ProductData
@@ -40,15 +41,24 @@ def compute_input_digest(cfg: Config, item: dict, ref_hashes: list[str], *, incl
     studio = {key: cfg.get(f"studio.{key}", default) for key, default in {
         "panel_width": 1536, "panel_height": 2048, "panel_aspect": "3:4",
         "model_policy": "fresh", "background_policy": "consistent"}.items()}
-    image_check = {key: cfg.get(f"gemini.image_check.{key}", default) for key, default in {
+    checks = image_check_cfg(cfg)
+    image_check = {key: checks.get(key, default) for key, default in {
         "enabled": True, "min_long_side_px": 1000, "aspect_tolerance": 0.03,
         "reject_reference_echo": True, "reject_duplicate_panel": True}.items()}
     dynamic = bool(cfg.get("studio.dynamic_prompts", True))
+    provider = provider_name(cfg)
+    provider_contract = ({"url": cfg.get("chatgpt.url", "https://chatgpt.com/"),
+                          "max_reference_images": cfg.get("chatgpt.max_reference_images", 6)}
+                         if provider == "chatgpt" else
+                         {"url": cfg.get("gemini.url", "https://gemini.google.com/images"),
+                          "max_reference_images": cfg.get("gemini.max_reference_images", 6)})
     data = {"version": PROMPT_VERSION, "cast_version": CAST_VERSION, "gallery_version": GALLERY_VERSION,
             "brief_version": BRIEF_VERSION,
-            "provider": "gemini", "prompt": item["prompt"],
+            "provider": provider, "provider_contract": provider_contract, "prompt": item["prompt"],
             "references": ref_hashes, "studio": studio,
             "dynamic_prompts": dynamic,
+            "ai_planning": bool(cfg.get("studio.ai_planning",
+                                         cfg.get("studio.gemini_planning", True))),
             "casting": cfg.get("casting.overrides", {}),
             "gallery": {"enabled": cfg.get("gallery.enabled", True),
                         "exclude_categories": sorted({"SYSTEM TASK CODE", *cfg.get("gallery.exclude_categories", [])})},
@@ -107,7 +117,7 @@ class Pipeline:
 
     def load_manifest(self, asin: str) -> dict[str, Any]:
         manifest = read_json(self.manifest_path(asin), {}) or {}
-        manifest.update(asin=asin, provider="gemini", expected_slots=list(SLOT_IDS))
+        manifest.update(asin=asin, provider=provider_name(self.cfg), expected_slots=list(SLOT_IDS))
         manifest.setdefault("created_at", utc_now())
         manifest.setdefault("stages", {})
         manifest.setdefault("slots", {})
@@ -214,10 +224,11 @@ class Pipeline:
         return products
 
     def _gate(self, path: Path, refs: set[str], seen: set[str]) -> dict:
+        checks = image_check_cfg(self.cfg)
         return verify_generated_image(
             path, targets=aspect_targets(self.cfg),
-            min_long_side=max(1000, int(self.cfg.get("gemini.image_check.min_long_side_px", 1000))),
-            aspect_tol=float(self.cfg.get("gemini.image_check.aspect_tolerance", 0.03)),
+            min_long_side=max(1000, int(checks.get("min_long_side_px", 1000))),
+            aspect_tol=float(checks.get("aspect_tolerance", 0.03)),
             ref_hashes=refs, seen_hashes=seen,
             expected_size=(int(self.cfg.get("studio.panel_width", 1536)),
                            int(self.cfg.get("studio.panel_height", 2048))),
@@ -250,41 +261,45 @@ class Pipeline:
 
     def _ensure_plan(self, asin: str, product: ProductData, refs: list[Path],
                      extra_notes: str) -> dict[str, Any] | None:
-        """Return a current Gemini plan, creating one only when its inputs changed."""
-        if self.dry_run or not refs or not self.cfg.get("studio.gemini_planning", True):
+        """Return a current selected-provider plan, creating one only when inputs changed."""
+        planning_enabled = self.cfg.get("studio.ai_planning",
+                                        self.cfg.get("studio.gemini_planning", True))
+        if self.dry_run or not refs or not planning_enabled:
             return None
         from . import planning
+        provider = provider_name(self.cfg)
         fingerprints = [image_fingerprint(p) for p in refs]
-        digest = planning.plan_input_digest(self.cfg, product, fingerprints, extra_notes)
-        path = planning.plan_path(self.asin_dir(asin))
-        cached = planning.load_plan(path, asin, digest)
+        digest = planning.plan_input_digest(self.cfg, product, fingerprints,
+                                            extra_notes, provider=provider)
+        path = planning.plan_path(self.asin_dir(asin), provider=provider)
+        cached = planning.load_plan(path, asin, digest, provider=provider)
         if cached:
-            log.info("%s: reusing Gemini prompt plan", asin)
+            log.info("%s: reusing %s prompt plan", asin, provider.capitalize())
             return cached
-        from .gemini_web import GeminiWeb
-        # Offline/fake drivers do not implement planning; local prompts remain
-        # the fallback without opening a browser just to detect that.
-        if not getattr(GeminiWeb, "supports_planning", False):
+        driver_class = get_driver(self.cfg)
+        if not getattr(driver_class, "supports_planning", False):
             return None
         casting = local_casting(product, self.cfg, extra_notes)
         brief = product_brief(product, casting, self.cfg)
         request = planning.build_plan_request(product, casting, brief, self.cfg,
                                               extra_notes)
-        self._event("planning_start", asin=asin)
+        self._event("planning_start", asin=asin, provider=provider)
         try:
-            with GeminiWeb(self.cfg, headless=self.cfg.get("browser.headless", False)) as planner:
+            with driver_class(self.cfg, headless=self.cfg.get("browser.headless", False)) as planner:
                 text = planner.plan_prompts(request, refs)
             plan = planning.create_plan(text, asin=asin, input_digest=digest,
-                                        model_required=casting["model_required"])
+                                        model_required=casting["model_required"],
+                                        provider=provider)
         except PipelineCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
-            planning.log_plan_fallback(asin, exc)
-            self._event("planning_fallback", asin=asin, error=str(exc)[:600])
+            planning.log_plan_fallback(asin, exc, provider=provider)
+            self._event("planning_fallback", asin=asin, provider=provider,
+                        error=str(exc)[:600])
             return None
         planning.save_plan(path, plan)
-        log.info("%s: Gemini prompt plan saved", asin)
-        self._event("planning_complete", asin=asin)
+        log.info("%s: %s prompt plan saved", asin, provider.capitalize())
+        self._event("planning_complete", asin=asin, provider=provider)
         return plan
 
     def generate(self, asins: list[str], only_slots: list[str] | None = None,
@@ -414,8 +429,8 @@ class Pipeline:
         if not pending:
             return self._finish(asin, product, manifest, cached, 0)
         if client is None:
-            from .gemini_web import GeminiWeb
-            with GeminiWeb(self.cfg, headless=self.cfg.get("browser.headless", False)) as generator:
+            driver_class = get_driver(self.cfg)
+            with driver_class(self.cfg, headless=self.cfg.get("browser.headless", False)) as generator:
                 return self._run_pending(generator, asin, product, pending, refs, manifest,
                                          accepted, reference_hashes, seen, cached, state)
         return self._run_pending(client, asin, product, pending, refs, manifest,
@@ -423,7 +438,8 @@ class Pipeline:
 
     def _batch_refs(self, refs: list[Path], accepted: list[Path], product: ProductData,
                     anchor: dict[str, Any] | None = None) -> list[Path]:
-        limit = int(self.cfg.get("gemini.max_reference_images", 6))
+        provider = provider_name(self.cfg)
+        limit = int(self.cfg.get(f"{provider}.max_reference_images", 6))
         model_required = bool(local_casting(product, self.cfg)["model_required"])
         # The established model panel is the identity anchor. For hard goods the
         # earliest accepted panel still anchors product appearance across restarts.

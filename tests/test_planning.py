@@ -129,7 +129,7 @@ def test_build_bundle_wraps_each_planned_body_with_the_fidelity_contract(pipelin
     for item in bundle:
         assert "Planned panel" in item["prompt"]
         assert "SOURCE OF TRUTH:" in item["prompt"]
-        assert "OUTPUT: One 3:4 portrait image" in item["prompt"]
+        assert "OUTPUT: Compose one portrait image at approximately 3:4" in item["prompt"]
     saved = pipeline_config.asin_dir(product.asin) / "prompts" / "prompts.json"
     document = json.loads(saved.read_text(encoding="utf-8"))
     assert document["planned_by"] == "gemini"

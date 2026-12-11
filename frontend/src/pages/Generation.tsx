@@ -3,7 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Play } from "lucide-react";
 import { useApi, useResource, useSession } from "../context";
-import type { GeminiConnection } from "../types";
+import type { GeminiConnection, Settings } from "../types";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
 import { parseAsins, SLOT_LABELS } from "../lib/api";
 import { ErrorNotice, Heading, Notice, Panel } from "../components/Common";
@@ -13,6 +13,7 @@ export function GenerationPage() {
   const api = useApi(),
     { output } = useSession(),
     queries = useQueryClient(),
+    settings = useResource<Settings>("/api/settings"),
     gemini = useResource<GeminiConnection>("/api/gemini/connection", 12000),
     [params] = useSearchParams();
   const [asins, setAsins] = useState(params.get("asins") || ""),
@@ -22,12 +23,15 @@ export function GenerationPage() {
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
   const [error, setError] = useState<unknown>();
-  const geminiUnavailable = Boolean(gemini.data && typeof gemini.data.state === "string" && gemini.data.state !== "ready");
+  const provider = settings.data?.generation?.provider || "gemini";
+  const providerUnavailable = provider === "gemini" && Boolean(
+    gemini.data && typeof gemini.data.state === "string" && gemini.data.state !== "ready",
+  );
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError(null);
     setMessage("");
-    if (geminiUnavailable) {
+    if (providerUnavailable) {
       setError(new Error("Connect Gemini and verify its prompt editor before starting generation."));
       return;
     }
@@ -66,11 +70,19 @@ export function GenerationPage() {
   return (
     <>
       <Heading
-        eyebrow="GEMINI GENERATION"
+        eyebrow={`${provider.toUpperCase()} GENERATION`}
         title="Build the product image set"
         description="Use scraped references. Completed images are reused unless you choose to replace them."
       />
-      <GeminiConnectionPanel compact />
+      {provider === "gemini" ? (
+        <GeminiConnectionPanel compact />
+      ) : (
+        <Notice>
+          ChatGPT website mode requires chatgpt.com to be signed in within the
+          Chrome profile attached to the local CDP session. Browser reachability
+          alone does not verify image-generation access.
+        </Notice>
+      )}
       <Panel title="New generation job">
         <form onSubmit={submit}>
           <div className="form-grid">
@@ -143,13 +155,15 @@ export function GenerationPage() {
           {message && <Notice success>{message}</Notice>}
           <div className="form-footer">
             <p className="muted small-text">
-              {geminiUnavailable
+              {providerUnavailable
                 ? "Connect Gemini above before queueing images. Your Google session stays in the saved Chrome profile."
-                : "Generation uses your saved Gemini Chrome profile. Keep Chrome open while jobs run."}
+                : provider === "chatgpt"
+                  ? "Generation uses the signed-in ChatGPT website in the saved Chrome profile. Keep Chrome open while jobs run."
+                  : "Generation uses your saved Gemini Chrome profile. Keep Chrome open while jobs run."}
             </p>
-            <button className="button primary" type="submit" disabled={busy || geminiUnavailable}>
+            <button className="button primary" type="submit" disabled={busy || providerUnavailable}>
               <Play size={16} />
-              {busy ? "Queueing..." : "Queue Gemini generation"}
+              {busy ? "Queueing..." : "Queue image generation"}
             </button>
           </div>
         </form>

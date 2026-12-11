@@ -89,6 +89,14 @@ export interface Stats {
 }
 export interface Health {
   scraper: { status: string; detail: string };
+  provider: {
+    name: string;
+    status: string;
+    browserMode: string;
+    cdpReachable: boolean | null;
+    authentication: string;
+    detail: string;
+  };
   gemini: {
     status: string;
     browserMode: string;
@@ -113,7 +121,7 @@ export interface WatermarkRow {
   generatedAt?: string;
 }
 export interface Settings {
-  generation: { provider: "gemini" };
+  generation: { provider: "gemini" | "chatgpt" };
   gemini: {
     browserMode: "existing" | "isolated";
     cdpUrl: string;
@@ -128,7 +136,13 @@ export interface Settings {
     newChatPerSlot: boolean;
     aspectRatio: string;
   };
-  studio: { panelWidth: number; panelHeight: number; panelCount: number };
+  chatgpt: {
+    maxReferenceImages: number;
+    generationTimeoutSec: number;
+    planningTimeoutSec: number;
+    uploadTimeoutSec: number;
+  };
+  studio: { panelWidth: number; panelHeight: number; panelCount: number; aiPlanning: boolean };
   scraper: {
     domain: string;
     locale: string;

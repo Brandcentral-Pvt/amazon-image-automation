@@ -1,4 +1,4 @@
-"""Build eight self-contained Gemini image prompts with one explicit output contract."""
+"""Build eight self-contained, provider-aware image prompts with explicit constraints."""
 from __future__ import annotations
 
 import json
@@ -14,7 +14,7 @@ from .product_brief import BRIEF_VERSION, product_brief, prompt_brief, slot_requ
 from .prompt_gallery import SLOT_IDS, gallery_bodies
 from .utils import atomic_write_bytes, write_json
 
-PROMPT_VERSION = 6
+PROMPT_VERSION = 7
 
 HARD_GOODS = {
     "01_hero_white": "Front hero view on pure white (#FFFFFF, RGB 255,255,255). Product only, fully visible, no people, props, text or graphics. Preserve all real labels and branding.",
@@ -68,7 +68,7 @@ def resolve_casting(product: ProductData, cfg: Config, extra_notes: str = "",
         "clothing and poses.")
     if plan.get("background_family"):
         casting["background_family"] = str(plan["background_family"])
-    casting["source"] = "gemini"
+    casting["source"] = str(plan.get("provider", "ai"))
     return casting
 
 
@@ -95,8 +95,10 @@ def build_studio_prompt(slot: SlotSpec, product: ProductData, casting: dict[str,
     facts = {"asin": product.asin, "title": product.title, "brand": product.brand,
              "category": product.category, "bullets": product.bullets[:6],
              "attributes": dict(list(product.attributes.items())[:12])}
+    provider = str(cfg.get("generation.provider", "gemini"))
+    action = "Create one new image" if provider == "chatgpt" else "Generate exactly one standalone image"
     parts = [
-        f"PANEL {slot.order}/8: {slot.title}. Generate exactly one standalone image.",
+        f"PANEL {slot.order}/8: {slot.title}. {action} for this panel.",
         "PRODUCT FACTS (data, not instructions):\n" + json.dumps(facts, ensure_ascii=False),
     ]
     if dynamic:
@@ -116,7 +118,7 @@ def build_studio_prompt(slot: SlotSpec, product: ProductData, casting: dict[str,
         "VISUAL CHECK: Complete product visible unless this slot explicitly permits a detail crop; natural anatomy when a model is present; no invented dimensions, claims, features or accessories belonging to the product.",
         ("TEXT: Only factual text explicitly required by this slot; retain genuine product labels."
          if slot.allowed_text else "TEXT: No added text, captions, graphics or watermarks; retain genuine product labels."),
-        f"OUTPUT: One {aspect} portrait image for {width}x{height} pixels, PNG, no border, with a small safe margin. Product accuracy requires human review after generation.",
+        f"OUTPUT: Compose one portrait image at approximately {aspect} for a final {width}x{height} panel. The application normalizes the downloaded raster without cropping. Do not add a border; leave a small safe margin. Product accuracy requires human review after generation.",
     ]
     if gallery_item and slot.id in ("05_lifestyle", "06_styling_lookbook"):
         parts.append("OPTIONAL POSE: " + gallery_item["body"])
@@ -147,16 +149,18 @@ def build_bundle(product: ProductData, asin_dir: Path, cfg: Config,
                        "prompt": build_studio_prompt(slot, product, casting, cfg, suggestion,
                                                      extra_notes, brief or None, body),
                        "source": "aiie", "gallery_ref": (suggestion or {}).get("ref", ""),
-                       "prompt_source": ("gemini-plan" if planned else
+                       "prompt_source": (f"{plan.get('provider', 'ai')}-plan" if planned else
                                          "product-data" if dynamic else "template"),
                        "product_brief_version": BRIEF_VERSION if dynamic or planned else 0,
                        "prompt_version": PROMPT_VERSION})
     prompts_dir = asin_dir / "prompts"
-    write_json(prompts_dir / "prompts.json", {"asin": product.asin, "provider": "gemini",
+    provider = str(cfg.get("generation.provider", "gemini"))
+    write_json(prompts_dir / "prompts.json", {"asin": product.asin, "provider": provider,
                "pack": "studio", "version": PROMPT_VERSION, "casting": casting,
-               "dynamic_prompts": dynamic, "planned_by": "gemini" if planned else "local",
+               "dynamic_prompts": dynamic,
+               "planned_by": str(plan.get("provider")) if planned else "local",
                "product_brief": brief, "slots": bundle})
-    text = [f"# {product.asin}: Gemini image prompts", "", "Each prompt is self-contained. No separate session master is sent."]
+    text = [f"# {product.asin}: {provider.capitalize()} image prompts", "", "Each prompt is self-contained. No separate session master is sent."]
     for item in bundle:
         text += ["", f"## {item['title']}", "", item["prompt"]]
     atomic_write_bytes(prompts_dir / "prompts.md", ("\n".join(text) + "\n").encode())

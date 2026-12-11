@@ -1,8 +1,8 @@
 # Amazon Image Automation
 
-A local pipeline for turning Amazon product references into eight image panels using the Gemini website. It scrapes product facts and images, builds prompts locally, controls an authenticated Gemini browser session, saves verified PNG files, and records a separate manual review decision. The dashboard uses the same Python pipeline through an authenticated local API.
+A local pipeline for turning Amazon product references into eight image panels using either the Gemini or ChatGPT website. It scrapes product facts and images, prepares provider-aware prompts, controls an authenticated local browser session, saves verified PNG files, and records a separate manual review decision. The dashboard uses the same Python pipeline through an authenticated local API.
 
-**Gemini is the only image generation provider.** Product classification, model casting, and product-derived prompt planning run locally. No generation API key, external planning model, or Redis server is required.
+Choose `generation.provider: gemini` or `chatgpt`. Both providers use signed-in website sessions through local Chrome; **ChatGPT website mode is not an OpenAI API integration and requires no API key**. The optional AI prompt planner asks the selected website model for a structured eight-panel plan, validates it, then wraps each panel in local product-fidelity and output constraints. If planning fails or is disabled, deterministic local product-derived prompts are used. No Redis server is required.
 
 The code verifies file decoding, output geometry, reference echoes, exact pixel duplicates, recorded provenance, and resume state. Those checks do not establish product fidelity, text accuracy, model identity, or marketplace compliance. Inspect every panel before using it in a listing. This repository has offline regression tests; a successful live generation run in your Google account is a separate prerequisite for operational use.
 
@@ -29,7 +29,7 @@ The historic prompt gallery is optional and disabled by default (`gallery.enable
 
 With `studio.dynamic_prompts: true` (the default), each panel body is composed from the scraped listing instead of a static slot template. `src/product_brief.py` deterministically extracts the visible product type, main colour, materials, pattern/finish, garment details (neckline, sleeves, length, fit, closure, pockets), verified feature bullets, measurements, care data, and a suitable use context. Other sellable colour variants are not treated as the product shown in the gallery.
 
-The brief is recorded in `prompts/prompts.json` for audit and embedded into each prompt as data. Slot 07 labels only the sourced feature facts; slot 08 chooses one sourced size/fit/care guide and otherwise falls back to a visible detail close-up. The module never calls an external planner. Set `studio.dynamic_prompts: false` to fall back to the static `prompts/aiie_studio.yaml` bodies for comparison or recovery. Dynamic planning improves product specificity but does not replace manual review for product fidelity, text accuracy, or marketplace compliance.
+The brief is recorded in `prompts/prompts.json` for audit and embedded into each prompt as data. Slot 07 labels only the sourced feature facts; slot 08 chooses one sourced size/fit/care guide and otherwise falls back to a visible detail close-up. With `studio.ai_planning: true` (default), the selected signed-in website model also proposes a structured plan; its result is validated and cached per ASIN, references, provider, and notes. Invalid/unavailable plans fall back to local prompts. Set `studio.ai_planning: false` to use only the deterministic local planner; set `studio.dynamic_prompts: false` to fall back to static slot bodies. Neither approach replaces manual review for product fidelity, text accuracy, or marketplace compliance.
 
 ## Install
 
@@ -132,7 +132,7 @@ https://developer.chrome.com/blog/remote-debugging-port/
 
 **Security:** The debugging endpoint allows local processes to control the
 attached Chrome session. Keep it bound to 127.0.0.1, do not expose the port
-to a network, and use the dedicated profile only for Gemini. Chrome login
+to a network, and use the dedicated profile only for the provider websites you intend to automate. Chrome login
 and browser-start do not confirm image-generation entitlement or quota.
 An already-active debugging endpoint cannot itself prove which Chrome
 profile owns it; use a single dedicated profile and avoid other debuggers
@@ -172,6 +172,14 @@ the outcome is uncertain.
 Image-only mode bypasses the old `ensure_image_model` setting even if it
 remains enabled in an existing local config. Other Gemini routes still use the
 explicit mode-selection logic.
+
+### ChatGPT website provider
+
+Set `generation.provider: chatgpt` in `config.yaml`, or choose **ChatGPT** under **Settings > Generation provider**. This selects browser automation of `https://chatgpt.com/`; it does not call an OpenAI endpoint and does not use an API key. Sign in to ChatGPT in the same dedicated Chrome profile that exposes the configured loopback CDP endpoint (`gemini.cdp_url`). The existing `login` / `browser-start` commands manage that profile; sign in to both sites in normal Chrome before closing the profile and starting its saved CDP session.
+
+The ChatGPT driver opens a separate ChatGPT tab, checks for the composer, attaches and verifies the reference set, submits once, and captures the latest assistant image. It runs sequentially and starts a fresh conversation for each prompt. The optional prompt planner uses the same signed-in ChatGPT website to produce JSON for all eight panels; every planned body is wrapped with local source-of-truth, audience, slot, text, and output requirements. Planner failures fall back to deterministic local prompts. The final image is normalized to the configured PNG dimensions and still passes the standard duplicate, reference-echo, provenance, and manual-review workflow.
+
+ChatGPT's web interface, login, image entitlement, image ratio choices, and generated-image DOM are controlled by OpenAI and can change. The current selectors are configurable under `chatgpt.selectors`. A visible composer is only a basic preflight, not proof of image-generation access. Run a small authenticated test batch, inspect the saved images and local logs, and update selectors as needed before production use. An ambiguous submission is not automatically resent. The browser's saved session remains local; the application does not read or store the ChatGPT password or cookies.
 
 ### Connect Gemini directly from the frontend
 
@@ -227,14 +235,14 @@ python run.py generate --asins "B0DEMO1234,B0DEMO5678" --limit 2
 
 The ASINs shown here are examples. Replace them with real product ASINs.
 
-`scrape` collects product facts and the currently selected gallery, validates downloaded image contents, and atomically refreshes the base image set. It stops a CAPTCHA attempt with an explicit failure. Scraping uses the `browser` profile settings, while generation uses the `gemini` settings. Marketplace localization follows the page and browser session; postal-code selection is not automated.
+`scrape` collects product facts and the currently selected gallery, validates downloaded image contents, and atomically refreshes the base image set. It stops a CAPTCHA attempt with an explicit failure. Scraping uses the `browser` profile settings, while generation uses the provider selected in `generation.provider` and its matching settings. Marketplace localization follows the page and browser session; postal-code selection is not automated.
 
 `generate` requires a successful `product.json` and valid product references. `all` and `one` scrape first, then generate. Failures remain in batch totals. Exit status is `0` for the requested operation succeeding, `1` for operational or partial failure, `2` for invalid input or setup, and `130` for interruption. A generated bundle still requires manual review.
 
 ### Resume, selected slots, and prompt preparation
 
 ```sh
-# Prepare prompts from already-scraped local inputs without contacting Gemini:
+# Prepare prompts from already-scraped inputs without contacting the selected website:
 python run.py generate --asin B0DEMO1234 --dry-run
 
 # Regenerate a selected panel:
@@ -247,9 +255,9 @@ python run.py generate --asin B0DEMO1234 --slots 02_back_view,03_side_view
 python run.py generate --asin B0DEMO1234 --notes "Keep the supplied trim pattern visible"
 ```
 
-Resume requires current, decodable files with the recorded hashes, exact configured output format and dimensions, and matching input/prompt provenance. A manifest entry alone is insufficient. `--force` replaces selected completed slots and invalidates their prior review. `--dry-run` suppresses Gemini generation; `all --dry-run` can still scrape Amazon because prompt planning needs product inputs.
+Resume requires current, decodable files with the recorded hashes, exact configured output format and dimensions, and matching input/prompt provenance. A manifest entry alone is insufficient. `--force` replaces selected completed slots and invalidates their prior review. `--dry-run` suppresses website generation and AI planning; `all --dry-run` can still scrape Amazon because prompt preparation needs product inputs.
 
-Generation starts a verified empty chat for each ASIN batch. With `gemini.parallel_tabs` (default `8`, range `1`-`8`), pending slots open up to eight independent Gemini tabs concurrently on the Playwright thread, stagger reference uploads and prompt submissions via `gemini.parallel_stagger_sec`, and capture/validate results as each tab completes. For apparel, the default `gemini.parallel_anchor_first: true` generates the first model-bearing panel (the hero) alone so it can anchor model identity before launching the remaining tabs; set it to `false` to launch every slot concurrently. Setting `gemini.parallel_tabs: 1` runs sequentially in one chat and still generates the first model panel before the rest. References are validated before upload, and the exact completed attachment count must match. Per-slot reference, model, and new-chat settings are honored. Prompts are sent once; an ambiguous submission outcome fails that attempt without an automatic resend (halting unsubmitted tabs while allowing already-submitted parallel tabs to finish). Resume reuses every completed slot that still matches its recorded provenance and generates only the missing or invalid slots; `--force` regenerates all selected slots. Subsequent retry or resume seeds the identity context from the accepted model anchor.
+With the Gemini provider, generation starts a verified empty chat for each ASIN batch. With `gemini.parallel_tabs` (default `8`, range `1`-`8`), pending slots open up to eight independent Gemini tabs concurrently on the Playwright thread, stagger reference uploads and prompt submissions via `gemini.parallel_stagger_sec`, and capture/validate results as each tab completes. ChatGPT website mode is sequential and uses one fresh conversation per request. For apparel, the default `gemini.parallel_anchor_first: true` generates the first model-bearing panel (the hero) alone so it can anchor model identity before launching the remaining tabs; set it to `false` to launch every slot concurrently. Setting `gemini.parallel_tabs: 1` runs sequentially in one chat and still generates the first model panel before the rest. References are validated before upload, and the exact completed attachment count must match. Per-slot reference, model, and new-chat settings are honored. Prompts are sent once; an ambiguous submission outcome fails that attempt without an automatic resend (halting unsubmitted tabs while allowing already-submitted parallel tabs to finish). Resume reuses every completed slot that still matches its recorded provenance and generates only the missing or invalid slots; `--force` regenerates all selected slots. Subsequent retry or resume seeds the identity context from the accepted model anchor.
 
 ### Browser diagnostics
 

@@ -45,8 +45,8 @@ it("reads actual products, image metadata, output counts, and honest health", as
   expect(stats.totalImagesGenerated).toBe(1);
   expect(stats.reviewPending).toBe(1);
   const health = await api.get<Health>("/api/health");
-  expect(health.gemini.authentication).toBe("unverified");
-  expect(health.gemini.status).toBe("unverified");
+  expect(health.provider.authentication).toBe("unverified");
+  expect(health.provider.status).toBe("unverified");
   expect(health.watermark.status).toBe("disabled");
 });
 
@@ -62,6 +62,7 @@ it("round-trips the frontend's full settings payload and rejects invalid geometr
     panelWidth: 1536,
     panelHeight: 2048,
     panelCount: 8,
+    aiPlanning: true,
   });
   await expect(
     api.post("/api/settings", {

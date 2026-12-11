@@ -7,7 +7,7 @@ export function HelpPage() {
       <Heading
         eyebrow="OPERATOR GUIDE"
         title="Run, inspect, improve"
-        description="A practical guide to this local Gemini image workflow."
+        description="A practical guide to this local website-based image workflow."
       />
       <div className="help-grid">
         <Panel title="Start a product">
@@ -55,6 +55,27 @@ export function HelpPage() {
             The browser controls are local only and require your API token. A
             reachable Chrome debugger is not proof that Gemini can generate
             an image or that your account has quota remaining.
+          </p>
+        </Panel>
+        <Panel title="Use ChatGPT website generation">
+          <p>
+            In <Link to="/settings">Settings</Link>, choose ChatGPT under
+            Generation provider. Sign in to chatgpt.com in the dedicated local
+            Chrome profile that exposes the CDP endpoint. This website mode does
+            not use an OpenAI API key; the dashboard never stores passwords or
+            browser cookies.
+          </p>
+          <p>
+            ChatGPT uses one fresh conversation per prompt, attaches verified
+            product references, and runs sequentially. The optional AI prompt
+            planner requests a structured plan for all eight panels; local
+            product-fidelity and slot rules are still appended to every prompt.
+            A failed plan falls back to local product-derived prompts.
+          </p>
+          <p className="muted">
+            ChatGPT's web UI and image access can change. Browser reachability
+            does not confirm sign-in or image-generation entitlement. Test a
+            small batch and review every panel before production use.
           </p>
         </Panel>
         <Panel title="Pause, cancel and retry">

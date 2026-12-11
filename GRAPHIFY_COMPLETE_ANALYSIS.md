@@ -1,6 +1,6 @@
 # Repository architecture and maintenance context
 
-This document replaces the obsolete generated analysis. The implementation is a local Gemini-only product-image workflow. It does not automatically publish images to Amazon.
+This document summarizes the repository's local website-based product-image workflow (Gemini or ChatGPT). It does not automatically publish images to Amazon. ChatGPT mode automates the signed-in ChatGPT website and is not an OpenAI API integration.
 
 ## Runtime components
 
@@ -16,14 +16,14 @@ This document replaces the obsolete generated analysis. The implementation is a 
 | `src/casting.py` | Deterministic local product/audience classification and seller overrides |
 | `src/prompts.py`, `prompts/aiie_studio.yaml` | Eight self-contained prompts with product, audience and output constraints |
 | `src/prompt_gallery.py` | Optional constrained pose hints, with no raw external prompt injection |
-| `src/gemini_web.py`, `src/browser.py` | Explicit browser ownership, attachment verification, safe submission and image capture |
+| `src/gemini_web.py`, `src/chatgpt_web.py`, `src/browser.py` | Provider-selected website automation, reference upload verification, safe submission and image capture |
 | `src/wm_clean.py`, `src/wm_worker.py` | Optional separately installed cleaning engine and provenance |
 | `src/tracker.py` | Atomic CSV or optional Google Sheets tracking |
 | `frontend/` | Vite, React and React Router dashboard using the real API |
 
 ## Generation contract
 
-Gemini is the sole generative service. Product planning uses local rules. There is no external language-model planner and no alternative image backend.
+Gemini and ChatGPT website automation are selectable image providers. With `studio.ai_planning` enabled, the selected website model proposes a structured eight-panel prompt plan; the plan is validated and wrapped with local fidelity constraints. Planning failures fall back to deterministic local rules. ChatGPT mode uses the signed-in `chatgpt.com` website, not an OpenAI API key.
 
 The standard bundle consists of eight canonical PNG files at 1536 by 2048 pixels, which is a true 3:4 aspect ratio. The first panel is a pure-white hero. The other panels cover supported rear/side views, visible finish, lifestyle, styling, verified features and a supported guide. Unsupported hidden construction, size measurements and care instructions must not be invented.
 
@@ -35,7 +35,7 @@ Per-ASIN data lives under the configured output root. Product data, references, 
 
 Resume checks compare the prompt, product references, output/cleaning contract and final file digest. Changed or corrupted inputs invalidate prior success and approval. Missing product inputs and failed source refreshes count as failures. Selective regeneration uses canonical slot IDs. An uncertain prompt submission stops the ASIN batch; the system never silently resends it.
 
-The API queue uses SQLite and a single process lock. The pipeline also serializes mutating CLI/API operations. JSON and CSV writes are atomic. Pause and cancel apply at checkpoints; they cannot retract a prompt already submitted to Gemini. Interrupted jobs are retained for explicit retry.
+The API queue uses SQLite and a single process lock. The pipeline also serializes mutating CLI/API operations. JSON and CSV writes are atomic. Pause and cancel apply at checkpoints; they cannot retract a prompt already submitted to the selected website provider. Interrupted jobs are retained for explicit retry.
 
 ## Operational boundaries
 
@@ -47,6 +47,6 @@ The optional cleaner and its model are external prerequisites. An enabled cleane
 
 ## Validation
 
-The repository CI runs the full offline Python regression suite on Linux and Windows plus frontend interaction tests, typechecking and a production build. It does not claim a live authenticated Gemini or Windows Chrome smoke test. Browser selectors and account access remain runtime-dependent.
+The repository CI runs the full offline Python regression suite on Linux and Windows plus frontend interaction tests, typechecking and a production build. It does not claim a live authenticated Gemini or ChatGPT run, nor a Windows Chrome smoke test. Browser selectors and account access remain runtime-dependent.
 
 The historic prompt collection remains as source reference material. Utility instructions and embedded access-code metadata were removed from the current files. Removing a value from the current tree does not remove it from Git history; any still-active external access code requires rotation by its owner.

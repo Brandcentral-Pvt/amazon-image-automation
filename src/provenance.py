@@ -91,9 +91,13 @@ def current_proof(cfg: Config, asin: str, manifest: dict, *,
             return True, {}
         template = cfg.resolve(cfg.get("studio.templates", "prompts/aiie_studio.yaml"))
         gallery = cfg.resolve(cfg.get("gallery.path", "DOCUMENTATION/all_prompts_compilation.json"))
-        contract = {"studio": cfg.get("studio", {}), "casting": cfg.get("casting", {}),
+        contract = {"generation": cfg.get("generation", {}),
+                    "studio": cfg.get("studio", {}), "casting": cfg.get("casting", {}),
                     "watermark": cfg.get("watermark", {}), "gallery": cfg.get("gallery", {}),
-                    "gemini": {"image_check": cfg.get("gemini.image_check", {})}}
+                    "gemini": {"image_check": cfg.get("gemini.image_check", {})},
+                    "chatgpt": {"url": cfg.get("chatgpt.url", "https://chatgpt.com/"),
+                                "max_reference_images": cfg.get("chatgpt.max_reference_images", 6),
+                                "image_check": cfg.get("chatgpt.image_check", {})}}
         config_json = json.dumps(contract, sort_keys=True)
         template_stamp = _file_stamp(template)
         gallery_stamp = _file_stamp(gallery) if cfg.get("gallery.enabled", True) else ()

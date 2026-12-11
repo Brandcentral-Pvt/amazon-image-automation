@@ -139,13 +139,16 @@ class APIContracts(unittest.TestCase):
         self.assertNotIn("private_integration", before)
         self.assertEqual(before["generation"]["provider"], "gemini")
         self.assertEqual(self.client.post("/api/settings", json=before, headers=self.headers).status_code, 422)
-        for settings in ({"generation": {"provider": "chatgpt"}}, {"gemini": {"cdpUrl": "http://169.254.169.254:80"}},
+        for settings in ({"generation": {"provider": "unknown"}}, {"gemini": {"cdpUrl": "http://169.254.169.254:80"}},
                          {"gemini": {"cdpUrl": "http://127.0.0.1:9222@remote.example:80"}}, {"studio": {"panelCount": 6}},
                          {"studio": {"panelWidth": 1600, "panelHeight": 1920}}, {"api": {"auth_token": "replace"}},
                          {"output": {"keepBaseImages": False}}):
             response = self.client.post("/api/settings", json={"settings": settings}, headers=self.headers)
             self.assertEqual(response.status_code, 422, response.text)
-        response = self.client.post("/api/settings", json={"settings": {"gemini": {"slotRetries": 3}}}, headers=self.headers)
+        response = self.client.post("/api/settings", json={"settings": {"generation": {"provider": "chatgpt"}}}, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.json()["data"]["generation"]["provider"], "chatgpt")
+        response = self.client.post("/api/settings", json={"settings": {"generation": {"provider": "gemini"}, "gemini": {"slotRetries": 3}}}, headers=self.headers)
         self.assertEqual(response.status_code, 200, response.text)
         self.assertEqual(response.json()["data"]["gemini"]["slotRetries"], 3)
         raw = yaml.safe_load(self.config_path.read_text())

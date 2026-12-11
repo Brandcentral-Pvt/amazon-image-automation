@@ -851,9 +851,32 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         settings = cfg()
         mode = settings.get("gemini.browser_mode", "existing")
         reachable = _probe_cdp(settings.get("gemini.cdp_url", "http://127.0.0.1:9222")) if mode == "existing" else None
-        verified = bool(reachable and gemini_check.get("state") == "ready"
-                        and gemini_check.get("checkedMonotonic") is not None
-                        and time.monotonic() - gemini_check["checkedMonotonic"] <= 120)
+        provider = str(settings.get("generation.provider", "gemini")).lower()
+        gemini_verified = bool(reachable and gemini_check.get("state") == "ready"
+                               and gemini_check.get("checkedMonotonic") is not None
+                               and time.monotonic() - gemini_check["checkedMonotonic"] <= 120)
+        verified = provider == "gemini" and gemini_verified
+        provider_label = "ChatGPT" if provider == "chatgpt" else "Gemini"
+        gemini_detail = (
+            "Gemini editor was verified recently. Quota and future login validity are not guaranteed."
+            if gemini_verified else
+            "Chrome is reachable. Open Gemini connection to check the signed-in editor."
+            if reachable else
+            "Gemini Chrome is disconnected. Open Settings to connect."
+            if mode == "existing" else
+            "Isolated browser mode is configured. Browser authentication has not been tested.")
+        provider_detail = (
+            "Chrome is reachable. Sign in to chatgpt.com in this dedicated profile; the ChatGPT editor is not verified by this health check."
+            if provider == "chatgpt" and reachable else
+            "The local Chrome session is disconnected. Start the saved browser session."
+            if provider == "chatgpt" else
+            "Gemini editor was verified recently. Quota and future login validity are not guaranteed."
+            if verified else
+            "Chrome is reachable. Open Gemini connection to check the signed-in editor."
+            if reachable else
+            "Gemini Chrome is disconnected. Open Settings to connect."
+            if mode == "existing" else
+            "Isolated browser mode is configured. Browser authentication has not been tested.")
         engine = Path(_engine_dir(settings))
         model = _resolve_model(settings, str(engine))
         engine_ok = (engine / "wm_core.py").is_file() and model.is_file()
@@ -861,9 +884,15 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         usage = shutil.disk_usage(settings.out_root())
         jobs = list(manager(request).store.records(unfinished=True))
         return api_ok({"scraper": {"status": "unverified", "detail": "Configuration loaded. No live Amazon scrape was performed by this health check."},
+                       "provider": {"name": provider_label,
+                                   "status": "reachable" if reachable else "unreachable" if mode == "existing" else "unverified",
+                                   "browserMode": mode, "cdpReachable": reachable,
+                                   "authentication": "ui_ready" if verified else "unverified",
+                                   "detail": provider_detail},
                        "gemini": {"status": "reachable" if reachable else "unreachable" if mode == "existing" else "unverified",
-                                  "browserMode": mode, "cdpReachable": reachable, "authentication": "ui_ready" if verified else "unverified",
-                                  "detail": "Gemini editor was verified recently. Quota and future login validity are not guaranteed." if verified else "Chrome is reachable. Open Gemini connection to check the signed-in editor." if reachable else "Gemini Chrome is disconnected. Open Settings to connect." if mode == "existing" else "Isolated browser mode is configured. Browser authentication has not been tested."},
+                                  "browserMode": mode, "cdpReachable": reachable,
+                                  "authentication": "ui_ready" if gemini_verified else "unverified",
+                                  "detail": gemini_detail},
                        "watermark": {"status": "disabled" if not enabled else "available" if engine_ok else "unavailable",
                                      "detail": "Watermark cleanup disabled." if not enabled else "Engine and model files found; execution has not been tested." if engine_ok else "Watermark engine or model file is missing."},
                        "storage": {"status": "healthy" if usage.free > 1024 ** 3 else "warning", "freeBytes": usage.free, "totalBytes": usage.total},
