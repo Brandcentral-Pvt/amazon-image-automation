@@ -1,5 +1,16 @@
 #!/usr/bin/env python3
-"""End-to-end Playwright test for the complete Gemini workflow.
+"""Live end-to-end Playwright checks for the complete Gemini workflow.
+
+These checks launch Chrome, scrape a real Amazon ASIN, and may generate real
+Gemini images, so they are opt-in. The offline regression suite runs with
+``python -m pytest -q``; run this module explicitly with::
+
+    set AMZ_LIVE_E2E=1            # Windows
+    export AMZ_LIVE_E2E=1         # macOS / Linux
+    python -m pytest -q tests/test_e2e_workflow.py
+
+or execute it directly with ``python tests/test_e2e_workflow.py`` and the
+variable already set in the environment.
 
 This test validates:
 1. Chrome launches with CDP debugging
@@ -9,6 +20,16 @@ This test validates:
 5. Auto command (scrape + generate) works
 6. Images are generated and saved correctly
 """
+
+import os
+
+import pytest
+
+if os.environ.get("AMZ_LIVE_E2E") != "1":
+    pytest.skip(
+        "Live Chrome/Gemini end-to-end checks are opt-in; set AMZ_LIVE_E2E=1 to run.",
+        allow_module_level=True,
+    )
 
 import sys
 import time
@@ -22,7 +43,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 from playwright.sync_api import sync_playwright
 from src.config import load_config
 from src.gemini_session import cdp_reachable, open_automation_chrome
-from src.utils import log, setup_logging
+from src.utils import setup_logging
 
 # Setup logging
 setup_logging(log_file=Path("logs/test_e2e.log"))
@@ -57,14 +78,14 @@ def test_chrome_launch_and_cdp():
             break
         time.sleep(0.5)
     else:
-        print(f"[FAIL] CDP NOT reachable after 10 seconds")
+        print("[FAIL] CDP NOT reachable after 10 seconds")
         return False
     
     # Test Playwright connection
     try:
         with sync_playwright() as pw:
             browser = pw.chromium.connect_over_cdp(CDP_ENDPOINT, timeout=10000)
-            print(f"[OK] Playwright connected to Chrome")
+            print("[OK] Playwright connected to Chrome")
             print(f"  Browser version: {browser.version}")
             print(f"  Contexts: {len(browser.contexts)}")
             for ctx in browser.contexts:
@@ -110,7 +131,7 @@ def test_gemini_page_load():
                 title = title.encode('ascii', 'replace').decode('ascii')
                 print(f"  Title: {title}")
             except Exception:
-                print(f"  Title: [encoding issue]")
+                print("  Title: [encoding issue]")
             
             # Check for prompt box
             prompt_box = gemini_page.locator('div[contenteditable="true"][aria-label="Enter a prompt for Gemini"]').first

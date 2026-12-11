@@ -46,9 +46,16 @@ python -m pip install -r requirements.txt
 python -m playwright install chromium
 ```
 
-Copy `config.example.yaml` to `config.yaml` and adjust paths and marketplace settings. The example is portable and contains no personal Chrome paths or credentials. If `config.yaml` is absent, the loader uses the example. `--config other.yaml` selects another file. Relative configured paths resolve from the repository root.
+Copy `config.example.yaml` to `config.yaml` and adjust paths and marketplace settings. The example is portable and contains no personal Chrome paths or credentials. If `config.yaml` is absent, the loader uses `config.example.yaml` automatically, so a fresh clone can at least run the offline commands and tests. `--config other.yaml` selects another file. Relative configured paths resolve from the repository root.
 
 On Windows, use `Copy-Item config.example.yaml config.yaml`. On macOS or Linux, use `cp config.example.yaml config.yaml`.
+
+After installing, verify the clone without touching Amazon or Gemini:
+
+```sh
+python run.py health
+python -m pytest -q
+```
 
 `requirements.txt` includes the API dependencies. Development tools are in `requirements-dev.txt`. An optional `.env` can supply `API_TOKEN` or Google Sheets credential environment variables. Generation uses your Google browser session.
 
@@ -238,7 +245,7 @@ The probe writes local DOM inventories, HTML, screenshots, and suggested selecto
 
 ```bat
 run.bat generate --asin B0DEMO1234
-scrape.bat --asins data\asins.txt
+scrape.bat --asins data\asin.txt
 ```
 
 For a local script integration:
@@ -368,5 +375,14 @@ npm run build
 ```
 
 The Python suite exercises orchestration, reference and duplicate rejection, atomic writes, browser ownership, upload confirmation, uncertain submissions, resume invalidation, provenance, tracking, API authentication, persistent jobs, review, and CLI failure reporting. Frontend tests exercise real request shapes and UI behavior; the separate HTTP integration suite starts a temporary Python API with fixture files and its external worker disabled. These tests do not scrape Amazon, authenticate to Google, or generate a live image.
+
+The live end-to-end checks in `tests/test_e2e_workflow.py` launch Chrome, scrape a real ASIN, and can generate real Gemini images, so they are skipped by default. Enable them deliberately with `AMZ_LIVE_E2E=1` and an authenticated Gemini profile:
+
+```sh
+# Windows PowerShell
+$env:AMZ_LIVE_E2E = "1"; python -m pytest -q tests/test_e2e_workflow.py
+# macOS / Linux
+AMZ_LIVE_E2E=1 python -m pytest -q tests/test_e2e_workflow.py
+```
 
 Before using the pipeline for a production batch, complete one real ASIN end to end in your configured browser and inspect all eight panels, retry behavior, product details, source/model consistency, text, and review decisions. Account availability and a changing web interface remain external dependencies.
