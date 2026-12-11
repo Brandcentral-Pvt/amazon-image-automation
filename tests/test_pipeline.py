@@ -1,6 +1,5 @@
 """Pipeline regressions use real images and the public orchestration path."""
 import hashlib
-from pathlib import Path
 
 from PIL import Image
 import pytest
@@ -30,6 +29,7 @@ class Generator:
         self.baselines = []
         self.error = None
         self.duplicate = False
+        self.fail_slots = set()
 
     def __enter__(self):
         return self
@@ -47,6 +47,8 @@ class Generator:
 
     def generate_image(self, prompt, reference_images, dest, **kwargs):
         self.calls.append(dest.name)
+        if dest.stem in self.fail_slots:
+            raise RuntimeError(f"forced failure for {dest.name}")
         if self.error:
             raise self.error
         color = (100, 150, 200) if self.duplicate else tuple(hashlib.sha256(prompt.encode()).digest()[:3])
@@ -321,7 +323,12 @@ class ParallelGenerator(Generator):
             if self.cancel_after_start:
                 raise PipelineCancelled("Cancelled")
             refs = get_refs() if get_refs else task["reference_images"]
-            result = self.generate_image(task["prompt"], refs, task["dest"])
+            try:
+                result = self.generate_image(task["prompt"], refs, task["dest"])
+            except Exception as exc:
+                if on_slot_error:
+                    on_slot_error(sid, exc, 1)
+                continue
             if on_slot_success:
                 on_slot_success(sid, result)
         return {"ok": len(tasks), "failed": 0}
@@ -355,6 +362,139 @@ def test_parallel_anchor_first_generates_hero_then_remaining_7_with_anchor(pipel
     assert driver.parallel_batches[1][1] == SLOT_IDS[1:]
     hero = pipeline_config.asin_dir(ASIN) / "generated" / f"{SLOT_IDS[0]}.png"
     assert all(hero in refs for refs in driver.parallel_batches[1][2])
+
+
+def test_model_anchor_first_is_default_for_parallel_apparel(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    product_path = pipeline_config.asin_dir(ASIN) / "product.json"
+    product = read_json(product_path)
+    product["title"] = "Women's cotton kurta"
+    product["category"] = "Clothing"
+    write_json(product_path, product)
+    driver = ParallelGenerator(pipeline_config)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    assert Pipeline(pipeline_config).generate([ASIN])["slots_ok"] == 8
+    assert len(driver.parallel_batches) == 2
+    assert driver.parallel_batches[0][1] == [SLOT_IDS[0]]
+    hero = pipeline_config.asin_dir(ASIN) / "generated" / f"{SLOT_IDS[0]}.png"
+    assert all(hero in refs for refs in driver.parallel_batches[1][2])
+    manifest = Pipeline(pipeline_config).load_manifest(ASIN)
+    assert manifest["model_anchor"]["slot_id"] == SLOT_IDS[0]
+
+
+def test_sequential_apparel_establishes_model_before_remaining_slots(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    product_path = pipeline_config.asin_dir(ASIN) / "product.json"
+    product = read_json(product_path)
+    product["title"] = "Women's cotton kurta"
+    product["category"] = "Clothing"
+    write_json(product_path, product)
+    driver = Generator(pipeline_config)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    pipeline = Pipeline(pipeline_config)
+    assert pipeline.generate([ASIN])["slots_ok"] == 8
+    assert driver.calls[0] == f"{SLOT_IDS[0]}.png"
+    hero = pipeline_config.asin_dir(ASIN) / "generated" / f"{SLOT_IDS[0]}.png"
+    assert any(hero in batch for batch in driver.batches)
+    manifest = pipeline.load_manifest(ASIN)
+    assert manifest["model_anchor"]["slot_id"] == SLOT_IDS[0]
+
+
+def test_sequential_apparel_skips_model_panels_when_anchor_fails(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    product_path = pipeline_config.asin_dir(ASIN) / "product.json"
+    product = read_json(product_path)
+    product["title"] = "Women's cotton kurta"
+    product["category"] = "Clothing"
+    write_json(product_path, product)
+    driver = Generator(pipeline_config)
+    driver.fail_slots = {SLOT_IDS[0]}
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    pipeline = Pipeline(pipeline_config)
+    result = pipeline.generate([ASIN])
+    manifest = pipeline.load_manifest(ASIN)
+    for sid in (SLOT_IDS[0], SLOT_IDS[2], SLOT_IDS[4], SLOT_IDS[5]):
+        assert manifest["slots"][sid]["status"] == "failed"
+    for sid in (SLOT_IDS[1], SLOT_IDS[3], SLOT_IDS[6], SLOT_IDS[7]):
+        assert manifest["slots"][sid]["status"] == "ok"
+    assert result["slots_ok"] == 4 and result["slots_failed"] == 4
+    assert manifest["slots"][SLOT_IDS[2]]["attempts"] == 0
+    assert len(driver.calls) == 5
+
+
+def test_parallel_apparel_skips_model_panels_when_anchor_fails(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    product_path = pipeline_config.asin_dir(ASIN) / "product.json"
+    product = read_json(product_path)
+    product["title"] = "Women's cotton kurta"
+    product["category"] = "Clothing"
+    write_json(product_path, product)
+    driver = ParallelGenerator(pipeline_config)
+    driver.fail_slots = {SLOT_IDS[0]}
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    pipeline = Pipeline(pipeline_config)
+    result = pipeline.generate([ASIN])
+    assert driver.parallel_batches[0][1] == [SLOT_IDS[0]]
+    assert driver.parallel_batches[1][1] == [SLOT_IDS[1], SLOT_IDS[3], SLOT_IDS[6], SLOT_IDS[7]]
+    manifest = pipeline.load_manifest(ASIN)
+    for sid in (SLOT_IDS[0], SLOT_IDS[2], SLOT_IDS[4], SLOT_IDS[5]):
+        assert manifest["slots"][sid]["status"] == "failed"
+    assert result["slots_ok"] == 4 and result["slots_failed"] == 4
+
+
+def test_partial_bundle_generates_only_missing_slots(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    product_path = pipeline_config.asin_dir(ASIN) / "product.json"
+    product = read_json(product_path)
+    product["title"] = "Women's cotton kurta"
+    product["category"] = "Clothing"
+    write_json(product_path, product)
+    driver = ParallelGenerator(pipeline_config)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    pipeline = Pipeline(pipeline_config)
+    assert pipeline.generate([ASIN])["slots_ok"] == 8
+    missing = [SLOT_IDS[2], SLOT_IDS[4], SLOT_IDS[6]]
+    for sid in missing:
+        (pipeline_config.asin_dir(ASIN) / "generated" / f"{sid}.png").unlink()
+    assert pipeline.generate([ASIN])["slots_ok"] == 8
+    assert len(driver.calls) == 11  # the original eight plus only the three missing
+    assert driver.parallel_batches[-1][1] == missing
+    hero = pipeline_config.asin_dir(ASIN) / "generated" / f"{SLOT_IDS[0]}.png"
+    assert hero.exists()
+    assert all(hero in refs for refs in driver.parallel_batches[-1][2])
+
+
+def test_force_regenerates_all_eight_completed_slots(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    product_path = pipeline_config.asin_dir(ASIN) / "product.json"
+    product = read_json(product_path)
+    product["title"] = "Women's cotton kurta"
+    product["category"] = "Clothing"
+    write_json(product_path, product)
+    driver = ParallelGenerator(pipeline_config)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    pipeline = Pipeline(pipeline_config)
+    pipeline.generate([ASIN])
+    pipeline.force = True
+    assert pipeline.generate([ASIN])["slots_ok"] == 8
+    assert len(driver.calls) == 16
+    assert sorted(driver.parallel_batches[-2][1] + driver.parallel_batches[-1][1]) == sorted(SLOT_IDS)
+
+
+def test_existing_complete_files_are_reused_when_manifest_is_lost(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    product_path = pipeline_config.asin_dir(ASIN) / "product.json"
+    product = read_json(product_path)
+    product["title"] = "Women's cotton kurta"
+    product["category"] = "Clothing"
+    write_json(product_path, product)
+    driver = ParallelGenerator(pipeline_config)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    pipeline = Pipeline(pipeline_config)
+    pipeline.generate([ASIN])
+    (pipeline.asin_dir(ASIN) / "manifest.json").unlink()
+    pipeline.generate([ASIN])
+    assert len(driver.calls) == 8  # no second generation pass
 
 
 def test_parallel_cancellation_reverts_generating_slots_to_pending(pipeline_config, monkeypatch):

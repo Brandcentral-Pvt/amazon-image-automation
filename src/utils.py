@@ -356,9 +356,11 @@ def read_asins(source: str) -> list[str]:
         ".txt", ".csv", ".list", ".md")
     if looks_like_path:
         hint = ""
-        sample = PROJECT_ROOT / "data" / "asins.sample.txt"
-        if sample.exists():
-            hint = f" (a template exists at {sample})"
+        for name in ("asins.sample.txt", "asin.txt", "asins.txt"):
+            sample = PROJECT_ROOT / "data" / name
+            if sample.exists():
+                hint = f" (a list exists at {sample})"
+                break
         raise FileNotFoundError(
             f"ASIN file not found: {p.resolve()}{hint} - create it with one ASIN per line, "
             f'or pass ASINs directly: --asins "B0CP9MK37V,B0CLRPLR4D"'

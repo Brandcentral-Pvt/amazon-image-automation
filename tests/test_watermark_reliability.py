@@ -1,6 +1,7 @@
 """Cleanup provenance and failure reconciliation without the external engine."""
 import io
 import json
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 

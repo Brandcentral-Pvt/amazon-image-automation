@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import Config
-from .casting import CAST_VERSION, local_casting
+from .casting import CAST_VERSION, MODEL_SLOT_IDS, local_casting
 from .downloader import download_base_images
 from .models import ProductData
+from .product_brief import BRIEF_VERSION
 from .prompt_gallery import GALLERY_VERSION, SLOT_IDS
 from .prompts import PROMPT_VERSION, build_bundle
 from .tracker import build_tracker
@@ -42,9 +43,12 @@ def compute_input_digest(cfg: Config, item: dict, ref_hashes: list[str], *, incl
     image_check = {key: cfg.get(f"gemini.image_check.{key}", default) for key, default in {
         "enabled": True, "min_long_side_px": 1000, "aspect_tolerance": 0.03,
         "reject_reference_echo": True, "reject_duplicate_panel": True}.items()}
+    dynamic = bool(cfg.get("studio.dynamic_prompts", True))
     data = {"version": PROMPT_VERSION, "cast_version": CAST_VERSION, "gallery_version": GALLERY_VERSION,
+            "brief_version": BRIEF_VERSION,
             "provider": "gemini", "prompt": item["prompt"],
             "references": ref_hashes, "studio": studio,
+            "dynamic_prompts": dynamic,
             "casting": cfg.get("casting.overrides", {}),
             "gallery": {"enabled": cfg.get("gallery.enabled", True),
                         "exclude_categories": sorted({"SYSTEM TASK CODE", *cfg.get("gallery.exclude_categories", [])})},
@@ -222,6 +226,28 @@ class Pipeline:
     def _input_digest(self, item: dict, ref_hashes: list[str]) -> str:
         return compute_input_digest(self.cfg, item, ref_hashes)
 
+    def _identity_anchor(self, manifest: dict[str, Any], asin: str,
+                         product: ProductData) -> dict[str, Any] | None:
+        """Return the first completed model panel that is still valid on disk."""
+        if not local_casting(product, self.cfg)["model_required"]:
+            return None
+        record = manifest.get("model_anchor") or {}
+        preferred = record.get("slot_id")
+        order = ([preferred] if preferred in MODEL_SLOT_IDS else []) + [
+            sid for sid in MODEL_SLOT_IDS if sid != preferred]
+        for sid in order:
+            slot = manifest.get("slots", {}).get(sid, {})
+            if slot.get("status") != "ok":
+                continue
+            try:
+                path = safe_child(self.asin_dir(asin), slot.get("file", ""))
+            except (TypeError, ValueError):
+                continue
+            if path.is_file():
+                return {"slot_id": sid, "path": path, "file": slot.get("file", ""),
+                        "sha256": slot.get("file_sha256")}
+        return None
+
     def generate(self, asins: list[str], only_slots: list[str] | None = None,
                  extra_notes: str = "") -> dict[str, Any]:
         asins = self._asins(asins)
@@ -301,26 +327,48 @@ class Pipeline:
                     "generation_digest": compute_input_digest(self.cfg, item, fingerprints, include_watermark=False)}
             destination = safe_child(gen_dir, item["target_file"])
             previous = manifest["slots"].get(sid, {})
+            force_this = self.force and sid in selected
+            check = None
             valid = False
-            if (previous.get("status") == "ok" and previous.get("input_digest") == item["input_digest"]
-                    and previous.get("file") == f"generated/{item['target_file']}"
-                    and not (self.force and sid in selected)):
-                result = self._gate(destination, reference_hashes, seen)
-                valid = result["ok"] and previous.get("file_sha256") == result["sha256"]
-                if valid:
-                    accepted.append(destination)
-                    seen.add(result["fingerprint"])
-            if not valid:
-                # Failed/corrupt/changed inputs must never retain an old human approval.
-                manifest["slots"][sid] = {"status": "pending" if sid in selected else "stale",
-                                         "review_status": "pending", "input_digest": item["input_digest"],
-                                         "generation_digest": item["generation_digest"],
-                                         "file": f"generated/{item['target_file']}"}
+            if destination.is_file() and not force_this:
+                check = self._gate(destination, reference_hashes, seen)
+                if check["ok"]:
+                    recorded_sha = previous.get("file_sha256")
+                    digest_ok = previous.get("input_digest") in (None, item["input_digest"])
+                    file_ok = previous.get("file") in (None, f"generated/{item['target_file']}")
+                    status_ok = previous.get("status") in (None, "ok", "pending")
+                    sha_ok = recorded_sha is None or recorded_sha == check["sha256"]
+                    valid = digest_ok and file_ok and status_ok and sha_ok
+            if valid:
+                record = manifest["slots"].setdefault(sid, {})
+                reused_without_proof = previous.get("status") != "ok" or not previous.get("file_sha256")
+                record.update(status="ok", file=f"generated/{item['target_file']}",
+                              file_sha256=check["sha256"], image_fingerprint=check["fingerprint"],
+                              input_digest=item["input_digest"],
+                              generation_digest=item["generation_digest"])
+                if reused_without_proof:
+                    record["review_status"] = "pending"
+                    record.pop("review", None)
+                accepted.append(destination)
+                seen.add(check["fingerprint"])
                 if sid in selected:
-                    pending.append(item)
-            elif sid in selected:
-                cached += 1
-                self._event("slot_complete", asin=asin, slot_id=sid, status="ok", cached=True)
+                    cached += 1
+                    self._event("slot_complete", asin=asin, slot_id=sid, status="ok", cached=True)
+                continue
+            # Failed/corrupt/changed inputs must never retain an old human approval.
+            manifest["slots"][sid] = {"status": "pending" if sid in selected else "stale",
+                                     "review_status": "pending", "input_digest": item["input_digest"],
+                                     "generation_digest": item["generation_digest"],
+                                     "file": f"generated/{item['target_file']}"}
+            if sid in selected:
+                pending.append(item)
+        state = {"anchor": self._identity_anchor(manifest, asin, product),
+                 "model_required": bool(local_casting(product, self.cfg)["model_required"])}
+        if state["anchor"]:
+            manifest["model_anchor"] = {key: state["anchor"][key]
+                                        for key in ("slot_id", "file", "sha256")}
+        else:
+            manifest.pop("model_anchor", None)
         self.save_manifest(asin, manifest)
         if not pending:
             return self._finish(asin, product, manifest, cached, 0)
@@ -328,23 +376,30 @@ class Pipeline:
             from .gemini_web import GeminiWeb
             with GeminiWeb(self.cfg, headless=self.cfg.get("browser.headless", False)) as generator:
                 return self._run_pending(generator, asin, product, pending, refs, manifest,
-                                         accepted, reference_hashes, seen, cached)
+                                         accepted, reference_hashes, seen, cached, state)
         return self._run_pending(client, asin, product, pending, refs, manifest,
-                                 accepted, reference_hashes, seen, cached)
+                                 accepted, reference_hashes, seen, cached, state)
 
-    def _batch_refs(self, refs: list[Path], accepted: list[Path], product: ProductData) -> list[Path]:
+    def _batch_refs(self, refs: list[Path], accepted: list[Path], product: ProductData,
+                    anchor: dict[str, Any] | None = None) -> list[Path]:
         limit = int(self.cfg.get("gemini.max_reference_images", 6))
-        # A successful earlier panel anchors identity after resume/restart. At least
-        # one original photograph is always retained as product ground truth.
-        if accepted and limit >= 2:
-            return [*refs[:limit - 1], accepted[0]]
-        if accepted and local_casting(product, self.cfg)["model_required"]:
+        model_required = bool(local_casting(product, self.cfg)["model_required"])
+        # The established model panel is the identity anchor. For hard goods the
+        # earliest accepted panel still anchors product appearance across restarts.
+        continuation = anchor.get("path") if anchor else None
+        if continuation is None and not model_required and accepted:
+            continuation = accepted[0]
+        # At least one original photograph is always retained as product ground truth.
+        if continuation is not None and limit >= 2:
+            return [*refs[:limit - 1], continuation]
+        if continuation is not None and model_required:
             raise ValueError("At least two reference attachments are required to preserve the established model across a fresh chat")
         return refs[:limit]
 
     def _accept_slot_result(self, asin: str, item: dict, destination: Path, result: dict[str, Any],
                             manifest: dict[str, Any], reference_hashes: set[str], seen: set[str],
-                            accepted: list[Path], client: Any, attempt: int) -> None:
+                            accepted: list[Path], client: Any, attempt: int,
+                            state: dict[str, Any] | None = None) -> None:
         sid = item["slot_id"]
         saved = Path(result["path"]).resolve()
         if saved != destination or not result.get("ok", True):
@@ -364,11 +419,18 @@ class Pipeline:
         record.pop("review", None)
         seen.add(check["fingerprint"])
         accepted.append(saved)
+        if (state is not None and state.get("model_required") and state.get("anchor") is None
+                and sid in MODEL_SLOT_IDS):
+            state["anchor"] = {"slot_id": sid, "path": saved,
+                               "file": f"generated/{item['target_file']}", "sha256": check["sha256"]}
+            manifest["model_anchor"] = {key: state["anchor"][key]
+                                        for key in ("slot_id", "file", "sha256")}
         self.save_manifest(asin, manifest)
         client.set_completed_images(accepted)
 
     def _run_pending_parallel(self, client, asin, product, pending, refs, manifest,
-                              accepted, reference_hashes, seen, cached, parallel_tabs: int) -> dict[str, int]:
+                              accepted, reference_hashes, seen, cached, state,
+                              parallel_tabs: int) -> dict[str, int]:
         items_by_id = {item["slot_id"]: item for item in pending}
         destinations = {
             item["slot_id"]: safe_child(self.asin_dir(asin), "generated", item["target_file"])
@@ -381,7 +443,7 @@ class Pipeline:
             return {
                 "slot_id": item["slot_id"],
                 "prompt": item["prompt"],
-                "reference_images": self._batch_refs(refs, accepted, product),
+                "reference_images": self._batch_refs(refs, accepted, product, state["anchor"]),
                 "dest": destinations[item["slot_id"]],
             }
 
@@ -394,7 +456,7 @@ class Pipeline:
             nonlocal ok
             attempt = int(result.get("attempts") or 1)
             self._accept_slot_result(asin, items_by_id[sid], destinations[sid], result,
-                                     manifest, reference_hashes, seen, accepted, client, attempt)
+                                     manifest, reference_hashes, seen, accepted, client, attempt, state)
             ok += 1
             self._event("slot_complete", asin=asin, slot_id=sid, status="ok", error="")
 
@@ -407,41 +469,51 @@ class Pipeline:
             self._event("slot_complete", asin=asin, slot_id=sid, status="failed",
                         error=manifest["slots"][sid]["error"])
 
+        def run(tasks: list[dict[str, Any]], tabs: int) -> None:
+            client.generate_parallel(
+                tasks,
+                parallel_tabs=tabs,
+                on_slot_start=on_start,
+                on_slot_success=on_success,
+                on_slot_error=on_error,
+                check_control=self._checkpoint,
+                get_refs=lambda: self._batch_refs(refs, accepted, product, state["anchor"]),
+            )
+
         try:
-            anchor_first = (bool(self.cfg.get("gemini.parallel_anchor_first", False))
-                            and not accepted and local_casting(product, self.cfg)["model_required"]
+            # A model cannot be consistent across tabs that started before the
+            # first model panel existed. Generate one model panel alone, then
+            # launch the rest with that accepted image as the identity anchor.
+            anchor_first = (bool(self.cfg.get("gemini.parallel_anchor_first", True))
+                            and state["model_required"] and state["anchor"] is None
                             and len(pending) > 1)
-            if anchor_first:
-                client.generate_parallel(
-                    [make_task(pending[0])],
-                    parallel_tabs=1,
-                    on_slot_start=on_start,
-                    on_slot_success=on_success,
-                    on_slot_error=on_error,
-                    check_control=self._checkpoint,
-                    get_refs=lambda: self._batch_refs(refs, accepted, product),
-                )
-                remaining = [make_task(item) for item in pending[1:]]
+            anchor_index = (next((i for i, item in enumerate(pending)
+                                  if item["slot_id"] in MODEL_SLOT_IDS), None)
+                            if anchor_first else None)
+            if anchor_index is not None:
+                run([make_task(pending[anchor_index])], 1)
+                remaining = [item for i, item in enumerate(pending) if i != anchor_index]
+                if state["anchor"] is None:
+                    # Never launch the other model panels without an anchor:
+                    # they would each invent a different person. Leave them
+                    # failed so a retry establishes one consistent model.
+                    message = ("Skipped: the first model panel did not complete; retry so "
+                               "every panel uses one consistent model")
+                    blocked = [item for item in remaining if item["slot_id"] in MODEL_SLOT_IDS]
+                    remaining = [item for item in remaining if item["slot_id"] not in MODEL_SLOT_IDS]
+                    for item in blocked:
+                        sid = item["slot_id"]
+                        manifest["slots"][sid].update(status="failed", error=message,
+                                                      attempts=0, at=utc_now())
+                        failed += 1
+                        self._event("slot_complete", asin=asin, slot_id=sid,
+                                    status="failed", error=message)
+                    if blocked:
+                        self.save_manifest(asin, manifest)
                 if remaining:
-                    client.generate_parallel(
-                        remaining,
-                        parallel_tabs=parallel_tabs,
-                        on_slot_start=on_start,
-                        on_slot_success=on_success,
-                        on_slot_error=on_error,
-                        check_control=self._checkpoint,
-                        get_refs=lambda: self._batch_refs(refs, accepted, product),
-                    )
+                    run([make_task(item) for item in remaining], parallel_tabs)
             else:
-                client.generate_parallel(
-                    [make_task(item) for item in pending],
-                    parallel_tabs=parallel_tabs,
-                    on_slot_start=on_start,
-                    on_slot_success=on_success,
-                    on_slot_error=on_error,
-                    check_control=self._checkpoint,
-                    get_refs=lambda: self._batch_refs(refs, accepted, product),
-                )
+                run([make_task(item) for item in pending], parallel_tabs)
         except PipelineCancelled:
             for sid in items_by_id:
                 slot = manifest["slots"].get(sid, {})
@@ -452,46 +524,75 @@ class Pipeline:
         return self._finish(asin, product, manifest, ok, failed)
 
     def _run_pending(self, client, asin, product, pending, refs, manifest,
-                     accepted, reference_hashes, seen, cached) -> dict[str, int]:
+                     accepted, reference_hashes, seen, cached, state) -> dict[str, int]:
         self._checkpoint()
         parallel_tabs = int(self.cfg.get("gemini.parallel_tabs", 8))
         if parallel_tabs > 1 and len(pending) > 1 and hasattr(client, "generate_parallel"):
             return self._run_pending_parallel(client, asin, product, pending, refs, manifest,
-                                              accepted, reference_hashes, seen, cached, parallel_tabs)
-        batch_refs = self._batch_refs(refs, accepted, product)
+                                              accepted, reference_hashes, seen, cached, state,
+                                              parallel_tabs)
+        # In a sequential chat the first model panel must still exist before the
+        # remaining panels so they can be seeded with that accepted identity.
+        if state["model_required"] and state["anchor"] is None and len(pending) > 1:
+            index = next((i for i, item in enumerate(pending)
+                          if item["slot_id"] in MODEL_SLOT_IDS), None)
+            if index:
+                pending.insert(0, pending.pop(index))
+        batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
         client.begin_batch(reference_images=batch_refs)
         client.set_completed_images(accepted)
         retries = int(self.cfg.get("gemini.slot_retries", 2))
         ok, failed, unsafe = cached, 0, False
+        anchor_blocked = False
         for index, item in enumerate(pending):
             self._checkpoint()
             sid = item["slot_id"]
+            if anchor_blocked and sid in MODEL_SLOT_IDS:
+                message = ("Skipped: the first model panel did not complete; retry so "
+                           "every panel uses one consistent model")
+                manifest["slots"][sid].update(status="failed", error=message,
+                                              attempts=0, at=utc_now())
+                failed += 1
+                self.save_manifest(asin, manifest)
+                self._event("slot_complete", asin=asin, slot_id=sid,
+                            status="failed", error=message)
+                continue
             destination = safe_child(self.asin_dir(asin), "generated", item["target_file"])
             record = manifest["slots"][sid]
             record.update(status="generating", at=utc_now())
             self.save_manifest(asin, manifest)
             self._event("slot_start", asin=asin, slot_id=sid)
             last_error, attempt = None, 0
+            restarted = False
+            desired = self._batch_refs(refs, accepted, product, state["anchor"])
+            if index > 0 and desired != batch_refs:
+                batch_refs = desired
+                client.restart_batch(reference_images=batch_refs)
+                client.set_completed_images(accepted)
+                restarted = True
             if unsafe:
                 last_error = RuntimeError("Batch stopped after ambiguous Gemini submission; inspect the live chat before retrying")
             else:
                 for attempt in range(1, retries + 2):
                     try:
                         self._checkpoint()
-                        if attempt == 1 and index > 0 and self.cfg.get("gemini.new_chat_per_slot", False):
-                            batch_refs = self._batch_refs(refs, accepted, product)
+                        if (attempt == 1 and index > 0 and not restarted
+                                and self.cfg.get("gemini.new_chat_per_slot", False)):
+                            batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
                             client.restart_batch(reference_images=batch_refs)
                             client.set_completed_images(accepted)
+                            restarted = True
                         if attempt > 1:
                             human_delay(self.cfg.get("gemini.slot_retry_delay_sec", [10, 20]), "slot retry")
                             self._checkpoint()
-                            batch_refs = self._batch_refs(refs, accepted, product)
+                            batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
                             client.restart_batch(reference_images=batch_refs)
                             client.set_completed_images(accepted)
+                            restarted = True
                         result = client.generate_image(prompt=item["prompt"], reference_images=batch_refs,
                                                        dest=destination, dry_run=False)
                         self._accept_slot_result(asin, item, destination, result, manifest,
-                                                 reference_hashes, seen, accepted, client, attempt)
+                                                 reference_hashes, seen, accepted, client, attempt, state)
                         ok += 1
                         last_error = None
                         break
@@ -508,6 +609,8 @@ class Pipeline:
             if last_error is not None:
                 record.update(status="failed", error=str(last_error)[:600], attempts=attempt, at=utc_now())
                 failed += 1
+            if state["model_required"] and state["anchor"] is None and sid in MODEL_SLOT_IDS:
+                anchor_blocked = True
             self.save_manifest(asin, manifest)
             self._event("slot_complete", asin=asin, slot_id=sid, status=record["status"],
                         error=record.get("error", ""))

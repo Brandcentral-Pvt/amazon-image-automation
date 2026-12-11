@@ -58,7 +58,10 @@ gemini:
   parallel_tabs: 8
   parallel_nav_stagger_sec: [1.0, 2.0]
   parallel_stagger_sec: [1.2, 2.5]
-  parallel_anchor_first: false
+  # Apparel: generate the first model panel alone, then attach it as the
+  # identity reference for every remaining panel. Requires at least two
+  # reference slots (one source photograph plus the anchor).
+  parallel_anchor_first: true
   new_chat_per_slot: false
   send_master_prompt: false
   generation_timeout_sec: 240
@@ -96,10 +99,14 @@ gemini:
 
 studio:
   templates: prompts/aiie_studio.yaml
+  # Compose each panel from this listing's title, attributes, bullets, and
+  # visible colour. Set false to use the static slot bodies as a fallback.
+  dynamic_prompts: true
   panel_aspect: "3:4"
   panel_width: 1536
   panel_height: 2048
-  # fresh: new appropriate model, then consistent within the ASIN bundle.
+  # fresh: invent a new, listing-stable model locally, then keep it consistent
+  # across the bundle using the first model panel as the identity anchor.
   # preserve_reference: preserve a person already visible in source photos.
   model_policy: fresh
   # Main image is always pure white. This controls supporting images only.
@@ -109,10 +116,12 @@ studio:
 casting:
   overrides: {}
 
-# Only bounded pose suggestions for adult apparel slots 05/06 are used.
-# Raw library instructions never override product, age, identity, or background.
+# Optional legacy library. Dynamic product-derived prompts do not need it.
+# When enabled, only bounded pose suggestions for adult apparel slots 05/06
+# are used; raw library instructions never override product, age, identity,
+# or background.
 gallery:
-  enabled: true
+  enabled: false
   path: DOCUMENTATION/all_prompts_compilation.json
   exclude_categories: [SYSTEM TASK CODE]
 

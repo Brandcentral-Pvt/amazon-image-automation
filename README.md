@@ -2,7 +2,7 @@
 
 A local pipeline for turning Amazon product references into eight image panels using the Gemini website. It scrapes product facts and images, builds prompts locally, controls an authenticated Gemini browser session, saves verified PNG files, and records a separate manual review decision. The dashboard uses the same Python pipeline through an authenticated local API.
 
-**Gemini is the only image generation provider.** Product classification and model casting run locally. No generation API key, external planning model, or Redis server is required.
+**Gemini is the only image generation provider.** Product classification, model casting, and product-derived prompt planning run locally. No generation API key, external planning model, or Redis server is required.
 
 The code verifies file decoding, output geometry, reference echoes, exact pixel duplicates, recorded provenance, and resume state. Those checks do not establish product fidelity, text accuracy, model identity, or marketplace compliance. Inspect every panel before using it in a listing. This repository has offline regression tests; a successful live generation run in your Google account is a separate prerequisite for operational use.
 
@@ -21,9 +21,15 @@ Each ASIN has eight canonical slots. The defaults are **1536 × 2048 pixels, 3:4
 | `07_usp_infographic` | Supported product benefits |
 | `08_product_guide` | Product guidance grounded in supplied facts |
 
-With `studio.model_policy: fresh`, apparel prompts request a newly cast, age-appropriate model and maintain that identity across the bundle. `preserve_reference` requests the person already visible in the references. Product-only categories request no people. Seller corrections can be supplied under `casting.overrides.<ASIN>` for `audience`, `age_group`, `model_required`, and `background_family`. These are prompt instructions, not a face-recognition or product-fidelity guarantee.
+With `studio.model_policy: fresh`, apparel prompts request a newly cast, age-appropriate model whose identity is invented locally and deterministically from the ASIN: the same listing always resumes with the same face, hair, skin tone and build, while different listings receive different models. The identity is never derived from a person in the source photographs. The first successful model-bearing panel (the hero, by default) anchors that identity, and every remaining model panel is generated with the anchor attached as a reference. `preserve_reference` requests the person already visible in the references instead. Product-only categories request no people. Seller corrections can be supplied under `casting.overrides.<ASIN>` for `audience`, `age_group`, `model_required`, and `background_family`. These are prompt instructions, not a face-recognition or product-fidelity guarantee.
 
-The historic prompt gallery contributes bounded pose suggestions for adult apparel slots 05 and 06. Its raw persona and product instructions are not inserted into prompts. The main image always retains the white-background requirement.
+The historic prompt gallery is optional and disabled by default (`gallery.enabled: false`). When enabled, it contributes only bounded pose suggestions for adult apparel slots 05 and 06. Its raw persona and product instructions are never inserted into prompts. The main image always retains the white-background requirement.
+
+### Dynamic product-derived prompts
+
+With `studio.dynamic_prompts: true` (the default), each panel body is composed from the scraped listing instead of a static slot template. `src/product_brief.py` deterministically extracts the visible product type, main colour, materials, pattern/finish, garment details (neckline, sleeves, length, fit, closure, pockets), verified feature bullets, measurements, care data, and a suitable use context. Other sellable colour variants are not treated as the product shown in the gallery.
+
+The brief is recorded in `prompts/prompts.json` for audit and embedded into each prompt as data. Slot 07 labels only the sourced feature facts; slot 08 chooses one sourced size/fit/care guide and otherwise falls back to a visible detail close-up. The module never calls an external planner. Set `studio.dynamic_prompts: false` to fall back to the static `prompts/aiie_studio.yaml` bodies for comparison or recovery. Dynamic planning improves product specificity but does not replace manual review for product fidelity, text accuracy, or marketplace compliance.
 
 ## Install
 
@@ -186,7 +192,7 @@ python run.py scrape --asin B0DEMO1234
 python run.py generate --asin B0DEMO1234
 python run.py status --asin B0DEMO1234
 
-python run.py all --asins data/asins.txt
+python run.py all --asins data/asin.txt
 python run.py one --asin B0DEMO1234
 python run.py generate --asins "B0DEMO1234,B0DEMO5678" --limit 2
 ```
@@ -215,7 +221,7 @@ python run.py generate --asin B0DEMO1234 --notes "Keep the supplied trim pattern
 
 Resume requires current, decodable files with the recorded hashes, exact configured output format and dimensions, and matching input/prompt provenance. A manifest entry alone is insufficient. `--force` replaces selected completed slots and invalidates their prior review. `--dry-run` suppresses Gemini generation; `all --dry-run` can still scrape Amazon because prompt planning needs product inputs.
 
-Generation starts a verified empty chat for each ASIN batch. With `gemini.parallel_tabs` (default `8`, range `1`–`8`), pending slots open up to eight independent Gemini tabs concurrently on the Playwright thread, stagger reference uploads and prompt submissions via `gemini.parallel_stagger_sec`, and capture/validate results as each tab completes. Setting `gemini.parallel_anchor_first: true` generates the hero panel first to anchor model identity before launching the remaining tabs in parallel; setting `gemini.parallel_tabs: 1` runs sequentially in one chat. References are validated before upload, and the exact completed attachment count must match. Per-slot reference, model, and new-chat settings are honored. Prompts are sent once; an ambiguous submission outcome fails that attempt without an automatic resend (halting unsubmitted tabs while allowing already-submitted parallel tabs to finish). Subsequent retry or resume seeds the identity context from an accepted panel when available. The configured spacing between requests is applied even after a submitted request fails.
+Generation starts a verified empty chat for each ASIN batch. With `gemini.parallel_tabs` (default `8`, range `1`-`8`), pending slots open up to eight independent Gemini tabs concurrently on the Playwright thread, stagger reference uploads and prompt submissions via `gemini.parallel_stagger_sec`, and capture/validate results as each tab completes. For apparel, the default `gemini.parallel_anchor_first: true` generates the first model-bearing panel (the hero) alone so it can anchor model identity before launching the remaining tabs; set it to `false` to launch every slot concurrently. Setting `gemini.parallel_tabs: 1` runs sequentially in one chat and still generates the first model panel before the rest. References are validated before upload, and the exact completed attachment count must match. Per-slot reference, model, and new-chat settings are honored. Prompts are sent once; an ambiguous submission outcome fails that attempt without an automatic resend (halting unsubmitted tabs while allowing already-submitted parallel tabs to finish). Resume reuses every completed slot that still matches its recorded provenance and generates only the missing or invalid slots; `--force` regenerates all selected slots. Subsequent retry or resume seeds the identity context from the accepted model anchor.
 
 ### Browser diagnostics
 

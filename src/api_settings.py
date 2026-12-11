@@ -128,7 +128,7 @@ SETTINGS_MAP = {
         "attachReferencesEverySlot": ("gemini.attach_references_every_slot", True),
         "slotRetries": ("gemini.slot_retries", 2),
         "parallelTabs": ("gemini.parallel_tabs", 8),
-        "parallelAnchorFirst": ("gemini.parallel_anchor_first", False),
+        "parallelAnchorFirst": ("gemini.parallel_anchor_first", True),
         "generationTimeoutSec": ("gemini.generation_timeout_sec", 180),
         "uploadWaitSec": ("gemini.upload_wait_sec", 8),
         "betweenSlotsSec": ("gemini.between_slots_sec", [15, 30]),
