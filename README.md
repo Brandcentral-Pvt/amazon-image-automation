@@ -80,6 +80,27 @@ gemini:
 Do not change this directory after signing in. If you might move the
 repository, set `gemini.user_data_dir` to a stable absolute path.
 
+### Choosing one Google account in a multi-account profile
+
+Chrome can keep several Google accounts in one profile. Gemini opens the
+`/u/0/` account unless the URL pins another index, so generation can silently
+use the wrong account. Pin it with `/u/<index>/images`, where the index is
+0-based in the order the accounts were added to the profile:
+
+```yaml
+gemini:
+  url: https://gemini.google.com/u/1/images   # second signed-in account
+  account_email: you@example.com               # optional verification
+```
+
+To find the index, open Gemini in the dedicated profile and read the
+`u/<index>/` part of the address bar (`/u/0/` is the first account, `/u/1/` the
+second). `python run.py browser-start` opens the configured URL, so the visible
+tab matches the pinned account. When `gemini.account_email` is set, generation
+fails before submitting any prompt if the page is signed in as a different
+account. The email is stored only in your local `config.yaml`, which is
+gitignored.
+
 ### First sign-in and future recovery
 
 1. Run `python run.py login`. This opens real Google Chrome using the

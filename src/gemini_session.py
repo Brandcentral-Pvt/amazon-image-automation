@@ -97,6 +97,11 @@ def _launch(args: list[str]) -> None:
         raise RuntimeError(f"Unable to start Google Chrome: {exc}") from exc
 
 
+def _start_url(cfg: Config) -> str:
+    return str(cfg.get("gemini.url", "https://gemini.google.com/images")
+               or "https://gemini.google.com/images")
+
+
 def open_normal_login(cfg: Config) -> Path:
     """Open real Chrome for human sign-in with no automation/debugging switches."""
     if cfg.get("gemini.browser_mode", "existing") != "existing":
@@ -108,7 +113,7 @@ def open_normal_login(cfg: Config) -> Path:
     executable = installed_chrome(cfg)
     profile.mkdir(parents=True, exist_ok=True)
     _launch([str(executable), f"--user-data-dir={profile}",
-             "--new-window", "https://gemini.google.com/images"])
+             "--new-window", _start_url(cfg)])
     return profile
 
 
@@ -128,7 +133,7 @@ def open_automation_chrome(cfg: Config) -> tuple[Path, bool]:
     _launch([str(executable), f"--user-data-dir={profile}",
              "--remote-debugging-address=127.0.0.1",
              f"--remote-debugging-port={parsed.port}",
-             "--new-window", "https://gemini.google.com/images"])
+             "--new-window", _start_url(cfg)])
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         if cdp_reachable(endpoint):

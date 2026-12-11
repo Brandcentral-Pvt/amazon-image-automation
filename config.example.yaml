@@ -36,7 +36,13 @@ output:
 # This mode never launches a fallback browser. See README for Chrome 136+ setup.
 gemini:
   enabled: true
+  # If the Chrome profile is signed in to several Google accounts, pin one
+  # with /u/<index>/images (0 is the first account in the profile). Optionally
+  # verify the result with account_email so a wrong index fails loudly.
+  # Example: url: https://gemini.google.com/u/1/images
+  #          account_email: you@example.com
   url: https://gemini.google.com/images
+  account_email: ""
   browser_mode: existing
   cdp_url: http://127.0.0.1:9222
   # Same dedicated profile for normal Chrome login and later CDP automation.

@@ -166,3 +166,26 @@ def test_parallel_tabs_and_stagger_validation(pipeline_config):
             pass
         else:
             raise AssertionError(f"Invalid parallel config accepted: {key}={value!r}")
+
+
+def test_account_pinned_images_url_and_email_are_valid(pipeline_config):
+    import copy
+    data = copy.deepcopy(pipeline_config.data)
+    gemini = data.setdefault("gemini", {})
+    gemini["url"] = "https://gemini.google.com/u/1/images"
+    gemini["account_email"] = "operator@example.com"
+    Config(data).validate()
+
+
+def test_invalid_account_email_is_rejected(pipeline_config):
+    import copy
+    for value in ("not-an-email", "a@b", "@example.com", "a b@example.com"):
+        data = copy.deepcopy(pipeline_config.data)
+        data.setdefault("gemini", {})["account_email"] = value
+        try:
+            Config(data).validate()
+        except ConfigError:
+            pass
+        else:
+            raise AssertionError(f"Invalid account email accepted: {value!r}")
+

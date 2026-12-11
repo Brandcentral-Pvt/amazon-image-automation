@@ -98,6 +98,9 @@ class Config:
         url = urlsplit(str(self.get("gemini.url", "https://gemini.google.com/images")))
         if url.scheme != "https" or url.hostname != "gemini.google.com" or url.username or url.password:
             raise ConfigError("gemini.url must be an HTTPS URL on gemini.google.com")
+        account_email = str(self.get("gemini.account_email", "") or "").strip()
+        if account_email and not re.fullmatch(r"[^@\s]+@[^@\s]+\.[^@\s]+", account_email):
+            raise ConfigError("gemini.account_email must be a valid email address or empty")
         if self.get("gemini.browser_mode", "existing") not in ("existing", "isolated"):
             raise ConfigError("gemini.browser_mode must be existing or isolated")
         if self.get("gemini.use_own_chrome_profile", False) or self.get("gemini.recopy_chrome_profile", False):

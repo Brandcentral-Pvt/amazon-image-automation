@@ -18,6 +18,7 @@ import hashlib
 import io
 import os
 import random
+import re
 import tempfile
 import time
 import uuid
@@ -114,11 +115,26 @@ JS_FILE_INPUTS = """
 JS_UPLOAD_PREVIEWS = """
 () => {
   const root = document.querySelector('input-container, input-area-v2, form') || document;
-  const nodes = Array.from(root.querySelectorAll(
-    '.attachment-chip, [data-test-id*="attachment"], [data-test-id*="upload-preview"], img[src^="blob:"], img[src^="data:image"]'
-  )).filter(el => !el.closest('model-response, message-content, .model-response-text, user-query'));
-  const logical = nodes.map(el => el.closest('.attachment-chip, [data-test-id*="attachment"], [data-test-id*="upload-preview"]') || el);
-  return new Set(logical).size;
+  const outsideHistory = el => !el.closest(
+    'model-response, message-content, .model-response-text, user-query');
+  // Gemini renders each queued file as uploader-file-preview/file-preview-chip
+  // wrapping a gem-media-attachment. Count only the outermost wrapper per file.
+  const chips = Array.from(root.querySelectorAll(
+    'uploader-file-preview, .file-preview-chip, gem-media-attachment, .attachment-chip, ' +
+    '[data-test-id*="attachment"], [data-test-id*="upload-preview"]'
+  )).filter(outsideHistory);
+  const outer = chips.filter(el => !chips.some(other => other !== el && other.contains(el)));
+  if (outer.length) return outer.length;
+  // Older layouts expose bare blob previews. Ignore composer controls: the
+  // account avatar is also a blob image, but lives inside a button/gem-icon.
+  return Array.from(root.querySelectorAll(
+    'img[src^="blob:"], img[src^="data:image"]'
+  )).filter(outsideHistory)
+    .filter(el => !el.closest('button, gem-icon, mat-icon, [role="button"]'))
+    .filter(el => {
+      const box = el.getBoundingClientRect();
+      return box.width >= 48 && box.height >= 48;
+    }).length;
 }
 """
 JS_UPLOAD_PENDING = """
@@ -256,6 +272,25 @@ def suggest_selectors(report: dict[str, Any], ratio: str = "3:4") -> dict[str, l
 # gemini.url in config.yaml or GEMINI_URL in .env. Capture fresh selectors for
 # the page with: python run.py probe --url https://gemini.google.com/images --steps
 DEFAULT_GEMINI_URL = "https://gemini.google.com/images"
+_IMAGES_ROUTES = {"/images", "/image"}
+_ACCOUNT_EMAIL = re.compile(r"\(([^()\s]+@[^()\s]+)\)")
+JS_ACCOUNT_LABEL = """(selector) => {
+  const el = document.querySelector(selector);
+  if (!el) return '';
+  return el.getAttribute('aria-label') || el.textContent || '';
+}"""
+
+
+def images_route(path: str) -> str:
+    """Strip a Google multi-account ``/u/<n>`` prefix before matching a route."""
+    cleaned = (path or "").rstrip("/") or "/"
+    parts = cleaned.split("/")
+    if len(parts) >= 3 and parts[1] == "u" and parts[2].isdigit():
+        cleaned = "/" + "/".join(parts[3:]) if len(parts) > 3 else "/"
+        cleaned = cleaned.rstrip("/") or "/"
+    return cleaned
+
+
 # Actual dedicated Images-page elements observed by the operator, December 4.
 # Prefer editable descendants of rich-textarea rather than filling its wrapper.
 DEFAULT_IMAGES_PROMPT_XPATH = (
@@ -363,6 +398,7 @@ class GeminiWeb:
             self._cool_down_on_block()
             self._dismiss_overlays()
             self._assert_logged_in()
+            self._assert_account()
         except BaseException:
             self.close()
             raise
@@ -414,7 +450,7 @@ class GeminiWeb:
         try:
             url = urlsplit(str(self.page.url or ""))
             return (url.scheme == "https" and url.hostname == "gemini.google.com"
-                    and url.path.rstrip("/") in {"/images", "/image"})
+                    and images_route(url.path) in _IMAGES_ROUTES)
         except (AttributeError, TypeError, ValueError):
             return False
 
@@ -571,6 +607,40 @@ class GeminiWeb:
                     self.page.wait_for_timeout(600)
             except Exception:  # noqa: BLE001
                 pass
+
+    def _active_account_email(self) -> str:
+        """Read the Google account displayed in Gemini's side navigation."""
+        selector = self._sel(
+            "account_label",
+            'a[gem-open-account-menu], [aria-label^="Google Account:"]')
+        try:
+            label = self.page.evaluate(JS_ACCOUNT_LABEL, selector)
+        except Exception:  # noqa: BLE001
+            return ""
+        if not isinstance(label, str):
+            return ""
+        match = _ACCOUNT_EMAIL.search(label)
+        return match.group(1).strip().lower() if match else ""
+
+    def _assert_account(self) -> None:
+        """Fail closed when the pinned account is not the one Gemini is using."""
+        expected = str(self.cfg.get("gemini.account_email", "") or "").strip().lower()
+        if not expected:
+            return
+        actual = self._active_account_email()
+        if not actual:
+            raise GeminiError(
+                "Could not read the signed-in Google account from Gemini's side "
+                "navigation. Open the account menu once in the automation Chrome "
+                "profile, or set gemini.selectors.account_label, then retry."
+            )
+        if actual != expected:
+            raise GeminiError(
+                f"Gemini is signed in as {actual}, but gemini.account_email is "
+                f"{expected}. Pin the account in gemini.url, for example "
+                "/u/1/images where the number is the 0-based account index, "
+                "then retry."
+            )
 
     def _assert_logged_in(self, attempt_recovery: bool = True) -> None:
         """Recognize sign-in requirements instead of retrying with a fresh browser.
@@ -2046,6 +2116,12 @@ class GeminiWeb:
                                     )
                     except Exception as exc:  # noqa: BLE001
                         _fail_or_retry(st, exc)
+
+                if not any(st["task"] is not None for st in states):
+                    if queue:
+                        self.page.wait_for_timeout(250)
+                        continue
+                    break
 
                 self.page.wait_for_timeout(400)
 

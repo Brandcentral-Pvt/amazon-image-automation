@@ -16,7 +16,7 @@ from src.downloader import download_base_images, _allowed_image_url
 from src.gemini_web import (
     GeminiError, GeminiSubmissionUncertain, GeminiWeb,
     JS_COUNT_BLOCKS, JS_COUNT_LAST, JS_LAST_TEXT, JS_UPLOAD_PENDING,
-    JS_USER_MESSAGES,
+    JS_UPLOAD_PREVIEWS, JS_USER_MESSAGES,
 )
 from src.models import ProductData
 from src.utils import image_fingerprint
@@ -245,6 +245,13 @@ class DriverTests(unittest.TestCase):
         self.driver.find_file_input.assert_not_called()
         self.assertEqual(self.driver._pending_files, [])
 
+    def test_upload_preview_detection_ignores_composer_control_images(self):
+        """The account avatar is a blob image inside a button, not an attachment."""
+        self.assertIn("uploader-file-preview", JS_UPLOAD_PREVIEWS)
+        self.assertIn("gem-media-attachment", JS_UPLOAD_PREVIEWS)
+        self.assertIn("button, gem-icon", JS_UPLOAD_PREVIEWS)
+        self.assertIn("width >= 48", JS_UPLOAD_PREVIEWS)
+
     def test_exact_completed_upload_count_required(self):
         other = self.root / "other.png"
         other.write_bytes(picture("green"))
@@ -468,6 +475,37 @@ class DriverTests(unittest.TestCase):
         driver.page.locator.side_effect = locator
         self.assertTrue(driver._image_mode_active())
 
+    def test_multi_account_images_routes_are_recognized(self):
+        driver = self.driver
+        driver.page = Mock()
+        for url in ("https://gemini.google.com/u/1/images",
+                    "https://gemini.google.com/u/0/image",
+                    "https://gemini.google.com/u/12/images/"):
+            driver.page.url = url
+            self.assertTrue(driver._is_dedicated_images_page(), url)
+        for url in ("https://gemini.google.com/u/1/app",
+                    "https://gemini.google.com/u/1/images/extra",
+                    "https://gemini.google.com/u/one/images"):
+            driver.page.url = url
+            self.assertFalse(driver._is_dedicated_images_page(), url)
+
+    def test_pinned_account_mismatch_fails_before_generation(self):
+        driver = self.driver
+        driver.cfg.data.setdefault("gemini", {})["account_email"] = "right@example.com"
+        driver.page = Mock()
+        driver.page.evaluate.return_value = (
+            "Google Account: Some Name (wrong@example.com), Google membership")
+        with self.assertRaisesRegex(GeminiError, "signed in as wrong@example.com"):
+            driver._assert_account()
+
+        driver.page.evaluate.return_value = (
+            "Google Account: Some Name (Right@Example.com), Google membership")
+        driver._assert_account()
+
+        driver.page.evaluate.return_value = ""
+        with self.assertRaisesRegex(GeminiError, "Could not read the signed-in"):
+            driver._assert_account()
+
     def _make_fake_tab_page(self, clock, payload_bytes, *, uncertain_send=False):
         import base64
         from src.gemini_web import JS_COLLECT_LAST, JS_COUNT_IMAGES, JS_UPLOAD_PREVIEWS
@@ -570,6 +608,38 @@ class DriverTests(unittest.TestCase):
         driver.page.close.assert_not_called()
         for extra_page in pages[1:]:
             extra_page.close.assert_called_once()
+
+    def test_generate_parallel_returns_after_last_slot_when_browser_closes(self):
+        """A closed tab must not turn a fully successful batch into a failure."""
+        clock = [0.0]
+        self.cfg.data["gemini"]["parallel_tabs"] = 2
+        self.cfg.data["gemini"]["parallel_stagger_sec"] = [0, 0]
+        pages = [self._make_fake_tab_page(clock, lambda c=c: picture(c))[0]
+                 for c in ("green", "yellow")]
+        driver = self.driver
+        driver.page = pages[0]
+        driver._ctx = Mock()
+        driver._ctx.new_page.return_value = pages[1]
+        outputs = [self.root / "closed_1.png", self.root / "closed_2.png"]
+
+        def wait(ms):
+            clock[0] += ms / 1000
+            if all(path.is_file() for path in outputs):
+                raise RuntimeError("Target page, context or browser has been closed")
+
+        for page in pages:
+            page.wait_for_timeout.side_effect = wait
+        tasks = [
+            {"slot_id": "01_slot", "prompt": "prompt 1", "reference_images": [self.ref],
+             "dest": outputs[0]},
+            {"slot_id": "02_slot", "prompt": "prompt 2", "reference_images": [self.ref],
+             "dest": outputs[1]},
+        ]
+        with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
+            stats = driver.generate_parallel(tasks, parallel_tabs=2)
+        self.assertEqual(stats, {"ok": 2, "failed": 0})
+        for path in outputs:
+            self.assertTrue(path.is_file())
 
     def test_generate_parallel_rejects_duplicate_and_retries_failed_tab(self):
         clock = [0.0]
