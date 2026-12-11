@@ -107,6 +107,6 @@ it("disables generation while Gemini is disconnected and offers connection contr
   )));
   mount(<GenerationPage />);
   expect(await screen.findByRole("button", { name: "Connect Gemini" })).toBeEnabled();
-  expect(screen.getByRole("button", { name: "Queue Gemini generation" })).toBeDisabled();
+  expect(screen.getByRole("button", { name: "Queue image generation" })).toBeDisabled();
   expect(screen.getByText(/Connect Gemini above before queueing images/)).toBeInTheDocument();
 });

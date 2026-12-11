@@ -167,8 +167,8 @@ export default function App() {
           <div className="provider-card">
             <Sparkles size={18} />
             <div>
-              <strong>Gemini</strong>
-              <p>Image generation provider</p>
+              <strong>Image provider</strong>
+              <p>Configured in server settings</p>
             </div>
           </div>
           <p className="small-text muted">

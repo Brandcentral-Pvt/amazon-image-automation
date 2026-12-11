@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from typing import Any
 
+from .backends import image_check_cfg
 from .config import Config
 from .pipeline import Pipeline
 from .prompt_gallery import SLOT_IDS
@@ -22,6 +23,7 @@ def cmd_status(asin: str, cfg: Config) -> dict[str, Any]:
                 "slots_done": "0/8", "slots_total": 8}
     recorded = manifest.get("slots", {})
     source_current, expected_inputs = current_proof(cfg, asin, manifest)
+    checks = image_check_cfg(cfg)
     slots: dict[str, dict] = {}
     fingerprints: set[str] = set()
     ok = failed = stale = approved = 0
@@ -41,8 +43,8 @@ def cmd_status(asin: str, cfg: Config) -> dict[str, Any]:
                     raise ValueError("Slot image must be in the generated directory")
                 validation = verify_generated_image(
                     path, targets=aspect_targets(cfg),
-                    min_long_side=int(cfg.get("gemini.image_check.min_long_side_px", 1000)),
-                    aspect_tol=float(cfg.get("gemini.image_check.aspect_tolerance", 0.03)),
+                    min_long_side=int(checks.get("min_long_side_px", 1000)),
+                    aspect_tol=float(checks.get("aspect_tolerance", 0.03)),
                     expected_size=(int(cfg.get("studio.panel_width", 1536)),
                                    int(cfg.get("studio.panel_height", 2048))),
                     expected_format="PNG", seen_hashes=fingerprints)

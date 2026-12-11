@@ -1,6 +1,6 @@
-# Gemini-only remediation
+# Historical Gemini-only remediation baseline
 
-This change repairs the issues found in the repository audit and makes Gemini the sole generative service. Product classification, casting and prompt planning are local. The branch is intended for review before merging.
+This document records the earlier Gemini-only remediation. The current repository additionally supports selecting the signed-in ChatGPT website for image generation and structured prompt planning through `studio.ai_planning`; ChatGPT web mode is not an OpenAI API integration. Product classification, casting, safety rules, and the planner fallback remain local.
 
 ## Issue coverage
 

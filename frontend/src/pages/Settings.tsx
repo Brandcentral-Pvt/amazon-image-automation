@@ -13,7 +13,7 @@ import {
 import { Tabs } from "../components/Tabs";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
 
-type Group = "gemini" | "studio" | "scraper" | "watermark" | "output";
+type Group = "generation" | "chatgpt" | "gemini" | "studio" | "scraper" | "watermark" | "output";
 interface Field {
   key: string;
   label: string;
@@ -25,6 +25,21 @@ interface Field {
   readOnly?: boolean;
 }
 const fields: Record<Group, Field[]> = {
+  generation: [
+    {
+      key: "provider",
+      label: "Image generation provider",
+      type: "select",
+      options: ["gemini", "chatgpt"],
+      help: "ChatGPT uses the signed-in chatgpt.com website through the local Chrome session; it does not use an OpenAI API key.",
+    },
+  ],
+  chatgpt: [
+    { key: "maxReferenceImages", label: "Maximum reference images", type: "number", min: 1, max: 20 },
+    { key: "generationTimeoutSec", label: "Image generation timeout (seconds)", type: "number", min: 30, max: 900 },
+    { key: "planningTimeoutSec", label: "Prompt planning timeout (seconds)", type: "number", min: 30, max: 900 },
+    { key: "uploadTimeoutSec", label: "Reference upload timeout (seconds)", type: "number", min: 10, max: 180 },
+  ],
   gemini: [
     {
       key: "browserMode",
@@ -125,6 +140,12 @@ const fields: Record<Group, Field[]> = {
       type: "number",
       min: 1000,
       max: 8192,
+    },
+    {
+      key: "aiPlanning",
+      label: "Use the selected website model to plan prompts for all eight panels",
+      type: "check",
+      help: "The plan is validated and wrapped in local product-fidelity rules; if planning fails, local prompts are used.",
     },
   ],
   scraper: [
@@ -228,7 +249,7 @@ export function SettingsPage() {
   const result = useResource<Settings>("/api/settings");
   const [draft, setDraft] = useState<Settings | null>(null),
     [dirty, setDirty] = useState(false);
-  const [tab, setTab] = useState<Group>("gemini"),
+  const [tab, setTab] = useState<Group>("generation"),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
   const [error, setError] = useState<unknown>();
@@ -271,6 +292,8 @@ export function SettingsPage() {
     }
   }
   const tabs = [
+    { id: "generation", label: "Generation provider" },
+    { id: "chatgpt", label: "ChatGPT" },
     { id: "gemini", label: "Gemini" },
     { id: "studio", label: "Image output" },
     { id: "scraper", label: "Amazon scraper" },
@@ -282,9 +305,18 @@ export function SettingsPage() {
       <Heading
         eyebrow="WORKSPACE SETTINGS"
         title="Configure your workflow"
-        description="These values are read from and saved to the API server. Gemini is the image provider."
+        description="Choose Gemini or the signed-in ChatGPT website. ChatGPT uses the local Chrome session, not an OpenAI API key; its web UI may change."
       />
-      <GeminiConnectionPanel />
+      {draft?.generation.provider === "gemini" ? (
+        <GeminiConnectionPanel />
+      ) : (
+        <Notice>
+          Sign in to chatgpt.com in the same dedicated Chrome profile used by the
+          local CDP session. The ChatGPT website UI is not a stable API; test a
+          small batch before production use. The dashboard does not store your
+          ChatGPT password or browser cookies.
+        </Notice>
+      )}
       <Panel title="Server connection">
         <div className="row between wrap">
           <div>

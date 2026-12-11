@@ -1,4 +1,4 @@
-"""Deterministic local casting. Gemini is the only generative service."""
+"""Deterministic local casting shared by all website image providers."""
 from __future__ import annotations
 
 import hashlib

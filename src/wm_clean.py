@@ -224,7 +224,8 @@ def reconcile_cleaned_slot(slot: dict, path: Path, result: dict, cfg: Config, *,
     input_current = (bool(slot.get("file_sha256")) and result.get("input_sha256") == slot["file_sha256"]
                      and bool(slot.get("image_fingerprint"))
                      and result.get("input_image_fingerprint") == slot["image_fingerprint"])
-    check = cfg.get("gemini.image_check", {}) or {}
+    from .backends import image_check_cfg
+    check = image_check_cfg(cfg)
     validation = verify_generated_image(
         path, targets=aspect_targets(cfg),
         min_long_side=int(check.get("min_long_side_px", 1000)),

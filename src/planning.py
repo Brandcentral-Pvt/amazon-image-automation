@@ -1,4 +1,4 @@
-"""Gemini-assisted prompt planning.
+"""Website-assisted prompt planning.
 
 The planner receives every product reference plus the scraped listing data and
 returns one JSON object containing a newly invented model identity and a body
@@ -7,7 +7,7 @@ fidelity contract, output dimensions and text rules, so a malformed or unsafe
 planner response can fall back to deterministic local planning without
 weakening the generation contract.
 
-The plan is persisted at ``prompts/gemini_plan.json`` and reused on resume while
+The plan is persisted under a provider-specific file in ``prompts/`` and reused on resume while
 its ASIN, product facts, reference pixels, planning settings and seller notes
 remain unchanged.
 """
@@ -31,7 +31,7 @@ MAX_PANEL_CHARS = 8000
 MAX_IDENTITY_CHARS = 1200
 _PLAN_KEYS = {"model_identity", "background_family", "panels"}
 
-# Short role descriptions keep the request compact while still telling Gemini
+# Short role descriptions keep the request compact while still telling the planner
 # what each canonical panel is for. Local slot titles remain authoritative.
 _ROLES = {
     "01_hero_white": "main catalogue image on a pure white background, complete product, no props or added text",
@@ -49,15 +49,18 @@ def _utc_now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
-def plan_path(asin_dir: Path) -> Path:
-    return safe_child(asin_dir, "prompts", "gemini_plan.json")
+def plan_path(asin_dir: Path, provider: str = "gemini") -> Path:
+    if provider not in {"gemini", "chatgpt"}:
+        raise ValueError("Unsupported prompt planner provider")
+    return safe_child(asin_dir, "prompts", f"{provider}_plan.json")
 
 
 def plan_input_digest(cfg: Config, product: Any, ref_hashes: list[str],
-                      extra_notes: str = "") -> str:
+                      extra_notes: str = "", provider: str = "gemini") -> str:
     """Bind a plan to the exact product facts, source pixels and guidance."""
     data = {
         "version": PLAN_VERSION,
+        "provider": provider,
         "asin": product.asin,
         "product": {
             key: getattr(product, key, None)
@@ -82,7 +85,7 @@ def plan_input_digest(cfg: Config, product: Any, ref_hashes: list[str],
 
 def build_plan_request(product: Any, casting: dict[str, Any], brief: dict[str, Any],
                        cfg: Config, extra_notes: str = "") -> str:
-    """Build the text prompt that asks Gemini for the JSON plan only."""
+    """Build the text prompt that asks the selected website model for JSON only."""
     facts = {
         "asin": product.asin,
         "title": product.title,
@@ -191,16 +194,16 @@ def _identity(value: Any, model_required: bool) -> dict[str, str]:
     if not model_required:
         return {}
     if not isinstance(value, dict):
-        raise ValueError("Gemini plan is missing the invented model identity")
+        raise ValueError("AI plan is missing the invented model identity")
     identity = {key: _text(value.get(key), MAX_IDENTITY_CHARS)
                 for key in ("presentation", "age_group", "description", "rationale")}
     if len(identity["description"]) < 20:
-        raise ValueError("Gemini plan model identity is too short to anchor later panels")
+        raise ValueError("AI plan model identity is too short to anchor later panels")
     lowered = identity["description"].casefold()
     forbidden = ("same person as", "person in the photo", "woman in the image",
                  "man in the image", "model in the reference")
     if any(marker in lowered for marker in forbidden):
-        raise ValueError("Gemini plan appears to derive the model from the source photographs")
+        raise ValueError("AI plan appears to derive the model from the source photographs")
     if not identity["presentation"]:
         identity["presentation"] = "adult model"
     if not identity["age_group"]:
@@ -212,29 +215,29 @@ def _panels(value: Any) -> dict[str, str]:
     if isinstance(value, dict):
         value = [{"slot_id": key, "prompt": prompt} for key, prompt in value.items()]
     if not isinstance(value, list):
-        raise ValueError("Gemini plan is missing the panels list")
+        raise ValueError("AI plan is missing the panels list")
     panels: dict[str, str] = {}
     for item in value:
         if not isinstance(item, dict):
-            raise ValueError("Gemini plan contains a non-object panel")
+            raise ValueError("AI plan contains a non-object panel")
         slot_id = str(item.get("slot_id") or item.get("id") or "").strip()
         prompt = _text(item.get("prompt") or item.get("body"), MAX_PANEL_CHARS)
         if slot_id not in SLOT_IDS:
-            raise ValueError(f"Gemini plan contains an unknown slot: {slot_id or '(empty)'}")
+            raise ValueError(f"AI plan contains an unknown slot: {slot_id or '(empty)'}")
         if slot_id in panels:
-            raise ValueError(f"Gemini plan repeats slot {slot_id}")
+            raise ValueError(f"AI plan repeats slot {slot_id}")
         if len(prompt) < MIN_PANEL_CHARS:
-            raise ValueError(f"Gemini plan prompt for {slot_id} is too short")
+            raise ValueError(f"AI plan prompt for {slot_id} is too short")
         panels[slot_id] = prompt
     missing = [slot_id for slot_id in SLOT_IDS if slot_id not in panels]
     if missing:
-        raise ValueError("Gemini plan is missing slots: " + ", ".join(missing))
+        raise ValueError("AI plan is missing slots: " + ", ".join(missing))
     return panels
 
 
 def _normalize_plan(candidate: Any, *, model_required: bool) -> dict[str, Any]:
     if not isinstance(candidate, dict):
-        raise ValueError("Gemini returned no recognizable JSON prompt plan")
+        raise ValueError("The planner returned no recognizable JSON prompt plan")
     panels = _panels(candidate.get("panels"))
     identity = _identity(candidate.get("model_identity"), model_required)
     background = _text(candidate.get("background_family"), 500)
@@ -245,7 +248,7 @@ def _normalize_plan(candidate: Any, *, model_required: bool) -> dict[str, Any]:
 
 
 def parse_plan_text(text: str, *, model_required: bool) -> dict[str, Any]:
-    """Validate a Gemini reply and return a canonical plan, or raise ValueError."""
+    """Validate a Planner reply and return a canonical plan, or raise ValueError."""
     last_error: Exception | None = None
     for candidate in _json_objects(text):
         if not _PLAN_KEYS.intersection(candidate):
@@ -255,16 +258,17 @@ def parse_plan_text(text: str, *, model_required: bool) -> dict[str, Any]:
         except ValueError as exc:
             last_error = exc
     raise ValueError(str(last_error) if last_error else
-                     "Gemini returned no recognizable JSON prompt plan")
+                     "The planner returned no recognizable JSON prompt plan")
 
 
-def load_plan(path: Path, asin: str, input_digest: str) -> dict[str, Any] | None:
+def load_plan(path: Path, asin: str, input_digest: str,
+              provider: str = "gemini") -> dict[str, Any] | None:
     """Return a persisted plan only while every planning input still matches."""
     data = read_json(path, {}) or {}
     try:
         if (data.get("version") != PLAN_VERSION or data.get("asin") != asin
                 or data.get("input_digest") != input_digest
-                or data.get("provider") != "gemini"):
+                or data.get("provider") != provider):
             return None
         # Re-run the same validation used for a live reply.
         normalized = _normalize_plan(data, model_required=bool(data.get("model_required")))
@@ -278,12 +282,13 @@ def save_plan(path: Path, document: dict[str, Any]) -> None:
 
 
 def create_plan(text: str, *, asin: str, input_digest: str,
-                model_required: bool) -> dict[str, Any]:
+                model_required: bool, provider: str = "gemini") -> dict[str, Any]:
     plan = parse_plan_text(text, model_required=model_required)
-    return {"asin": asin, "provider": "gemini", "version": PLAN_VERSION,
+    return {"asin": asin, "provider": provider, "version": PLAN_VERSION,
             "input_digest": input_digest, "model_required": bool(model_required),
             "created_at": _utc_now(), **plan}
 
 
-def log_plan_fallback(asin: str, exc: Exception) -> None:
-    log.warning("%s: Gemini prompt planning unavailable (%s); using local planning", asin, exc)
+def log_plan_fallback(asin: str, exc: Exception, provider: str = "gemini") -> None:
+    log.warning("%s: %s prompt planning unavailable (%s); using local planning",
+                asin, provider.capitalize(), exc)

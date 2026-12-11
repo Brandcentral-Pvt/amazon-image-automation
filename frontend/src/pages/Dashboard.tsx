@@ -92,11 +92,11 @@ export function Dashboard() {
           ) : health.data ? (
             <div className="health-list">
               <HealthLine
-                title="Gemini browser"
-                status={health.data.gemini.status}
-                detail={health.data.gemini.detail}
+                title={`${health.data.provider.name} browser`}
+                status={health.data.provider.status}
+                detail={health.data.provider.detail}
               />
-              {health.data.gemini.authentication !== "ui_ready" && (
+              {health.data.provider.authentication !== "ui_ready" && health.data.provider.name === "Gemini" && (
                 <Link className="button secondary small" to="/settings">
                   Connect Gemini
                   <ArrowUpRight size={15} />
@@ -125,8 +125,8 @@ export function Dashboard() {
                 detail={`${formatBytes(health.data.storage.freeBytes)} free of ${formatBytes(health.data.storage.totalBytes)}`}
               />
               <p className="small-text muted">
-                A live Gemini editor check confirms readiness at that moment, not
-                future login validity or available image credits.
+                Browser reachability does not confirm ChatGPT sign-in, Gemini
+                login, image availability, or future account access.
               </p>
             </div>
           ) : null}
@@ -148,7 +148,7 @@ export function Dashboard() {
               <div>
                 <h3>Create the image set</h3>
                 <p>
-                  Gemini generates the selected images and saves job progress.
+                  The selected website provider creates each image and saves job progress.
                 </p>
               </div>
             </li>

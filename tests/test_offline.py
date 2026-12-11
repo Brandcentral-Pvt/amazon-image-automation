@@ -118,7 +118,8 @@ def test_pixel_fingerprint_ignores_png_metadata(tmp_path):
     assert image_fingerprint(first) == image_fingerprint(second)
 
 
-def test_unused_providers_and_remote_planner_are_absent():
+def test_only_supported_website_providers_are_present():
     root = Path(__file__).resolve().parents[1]
-    for name in ("chatgpt_web.py", "arena_web.py", "nim_client.py"):
+    assert (root / "src" / "chatgpt_web.py").is_file()
+    for name in ("arena_web.py", "nim_client.py"):
         assert not (root / "src" / name).exists()

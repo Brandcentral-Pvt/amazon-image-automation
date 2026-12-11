@@ -1,6 +1,8 @@
 # Copy to config.yaml. Relative paths resolve from this repository.
-# Gemini is the sole generation provider. Product planning runs locally.
+# Select a website image provider below; see README for setup and limitations.
 generation:
+  # Choose gemini or chatgpt. ChatGPT uses the signed-in chatgpt.com website,
+  # not an OpenAI API key or the ChatGPT API.
   provider: gemini
 
 amazon:
@@ -103,15 +105,41 @@ gemini:
       - 'button:has-text("Accept all")'
       - 'button:has-text("Got it")'
 
+# ChatGPT web automation shares the existing local Chrome CDP session/profile.
+# Sign in to chatgpt.com in that dedicated profile before selecting this provider.
+# The UI is subject to change; selectors can be updated from local diagnostics.
+chatgpt:
+  enabled: true
+  url: https://chatgpt.com/
+  max_reference_images: 6
+  generation_timeout_sec: 300
+  planning_timeout_sec: 240
+  upload_timeout_sec: 45
+  submit_timeout_sec: 20
+  image_check:
+    enabled: true
+    min_long_side_px: 1000
+    aspect_tolerance: 0.10
+    reject_reference_echo: true
+    reject_duplicate_panel: true
+  selectors:
+    prompt_box: '#prompt-textarea, [contenteditable="true"][data-placeholder]'
+    send_button: 'button[data-testid="send-button"], button[aria-label*="Send" i]'
+    stop_button: 'button[aria-label*="Stop" i], button[data-testid*="stop" i]'
+    new_chat_button: 'a[aria-label*="New chat" i], button[aria-label*="New chat" i], [data-testid="create-new-chat-button"]'
+    attach_button: 'button[aria-label*="Attach" i], button[aria-label*="Add files" i], button[data-testid*="composer-plus" i]'
+    upload_menu_item: '[role="menuitem"]:has-text("Upload from computer"), [role="menuitem"]:has-text("Upload file"), button:has-text("Upload from computer")'
+    file_input: 'input[type="file"]'
+
 studio:
   templates: prompts/aiie_studio.yaml
   # Compose each panel from this listing's title, attributes, bullets, and
   # visible colour. Set false to use the static slot bodies as a fallback.
   dynamic_prompts: true
-  # Ask Gemini once, with every reference image plus listing data, for a JSON
-  # plan (invented model identity + all eight prompts). Invalid or failed
-  # planning falls back to local product-derived prompts.
-  gemini_planning: true
+  # Ask the selected signed-in website model once, with references and listing
+  # data, for an eight-panel JSON prompt plan. Invalid or failed planning falls
+  # back to deterministic local product-derived prompts.
+  ai_planning: true
   panel_aspect: "3:4"
   panel_width: 1536
   panel_height: 2048

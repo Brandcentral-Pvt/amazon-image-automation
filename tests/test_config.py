@@ -115,12 +115,14 @@ def test_example_has_one_valid_gemini_output_contract():
     assert cfg.get("generation.provider") == "gemini"
     assert cfg.get("studio.panel_width") == 1536
     assert cfg.get("studio.panel_height") == 2048
-    assert not any(key in cfg.data for key in ("chatgpt", "arena", "nim", "image_spec"))
+    assert cfg.get("chatgpt.url") == "https://chatgpt.com/"
+    assert cfg.get("studio.ai_planning") is True
+    assert not any(key in cfg.data for key in ("arena", "nim", "image_spec"))
 
 
 def test_alternative_providers_and_unsafe_geometry_rejected(pipeline_config):
     import copy
-    for section, key, value in (("generation", "provider", "chatgpt"),
+    for section, key, value in (("generation", "provider", "unknown"),
                                 ("image", "backend", "arena_web"),
                                 ("gemini", "enabled", False),
                                 ("studio", "panel_width", 1600),
@@ -133,6 +135,27 @@ def test_alternative_providers_and_unsafe_geometry_rejected(pipeline_config):
             pass
         else:
             raise AssertionError(f"Invalid config accepted: {section}.{key}")
+
+
+def test_chatgpt_web_provider_is_valid_and_selects_its_driver(pipeline_config):
+    from src.backends import backend_name, get_driver
+    pipeline_config.data.setdefault("generation", {})["provider"] = "chatgpt"
+    pipeline_config.data.setdefault("chatgpt", {})["url"] = "https://chatgpt.com/"
+    pipeline_config.validate()
+    assert backend_name(pipeline_config) == "chatgpt_web"
+    from src.chatgpt_web import ChatGPTWeb
+    assert get_driver(pipeline_config) is ChatGPTWeb
+
+
+def test_chatgpt_rejects_non_chatgpt_urls(pipeline_config):
+    pipeline_config.data.setdefault("generation", {})["provider"] = "chatgpt"
+    pipeline_config.data.setdefault("chatgpt", {})["url"] = "https://example.com/"
+    try:
+        pipeline_config.validate()
+    except ConfigError as exc:
+        assert "chatgpt.com" in str(exc)
+    else:
+        raise AssertionError("An external ChatGPT URL was accepted")
 
 
 def test_dotenv_does_not_include_comment_in_value(tmp_path, monkeypatch):

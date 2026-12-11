@@ -45,6 +45,12 @@ function mount(element: ReactElement, path = "/", connected = true) {
 
 const settings: Settings = {
   generation: { provider: "gemini" },
+  chatgpt: {
+    maxReferenceImages: 6,
+    generationTimeoutSec: 300,
+    planningTimeoutSec: 240,
+    uploadTimeoutSec: 45,
+  },
   gemini: {
     browserMode: "existing",
     cdpUrl: "http://127.0.0.1:9222",
@@ -59,7 +65,7 @@ const settings: Settings = {
     newChatPerSlot: false,
     aspectRatio: "3:4",
   },
-  studio: { panelWidth: 1536, panelHeight: 2048, panelCount: 8 },
+  studio: { panelWidth: 1536, panelHeight: 2048, panelCount: 8, aiPlanning: true },
   scraper: {
     domain: "amazon.in",
     locale: "en-IN",
@@ -133,7 +139,7 @@ it("queues selected generation slots and creative notes using the actual API pay
     "Use a neutral studio background",
   );
   await user.click(
-    screen.getByRole("button", { name: "Queue Gemini generation" }),
+    screen.getByRole("button", { name: "Queue image generation" }),
   );
   expect(
     await screen.findByText(/Generation queued as job-real/),
@@ -152,6 +158,22 @@ it("queues selected generation slots and creative notes using the actual API pay
   expect(body.force).toBe(false);
 });
 
+it("uses ChatGPT mode without blocking on Gemini connection state", async () => {
+  const chatgptSettings = structuredClone(settings);
+  chatgptSettings.generation.provider = "chatgpt";
+  vi.stubGlobal(
+    "fetch",
+    vi.fn((url: string) => Promise.resolve(
+      url.endsWith("/api/settings") ? reply(chatgptSettings) : emptyApi(url),
+    )),
+  );
+  mount(<GenerationPage />, "/generation");
+  expect(await screen.findByText("CHATGPT GENERATION")).toBeInTheDocument();
+  expect(await screen.findByText(/ChatGPT website mode requires chatgpt.com/)).toBeInTheDocument();
+  expect(screen.queryByRole("heading", { name: "Gemini connection" })).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Queue image generation" })).toBeEnabled();
+});
+
 it("shows generation rejection instead of reporting a successful job", async () => {
   vi.stubGlobal(
     "fetch",
@@ -166,7 +188,7 @@ it("shows generation rejection instead of reporting a successful job", async () 
   const user = userEvent.setup();
   mount(<GenerationPage />, "/generation?asins=B012345678");
   await user.click(
-    screen.getByRole("button", { name: "Queue Gemini generation" }),
+    screen.getByRole("button", { name: "Queue image generation" }),
   );
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Product reference images are required",
@@ -232,6 +254,9 @@ it("loads current settings and persists changed values rather than acknowledging
   );
   const user = userEvent.setup();
   mount(<SettingsPage />);
+  const provider = await screen.findByRole("combobox", { name: /Image generation provider/ });
+  await user.selectOptions(provider, "chatgpt");
+  await user.click(await screen.findByRole("tab", { name: "Gemini" }));
   const timeout = await screen.findByLabelText("Generation timeout (seconds)");
   expect(timeout).toHaveValue(180);
   await user.clear(timeout);
@@ -251,6 +276,8 @@ it("loads current settings and persists changed values rather than acknowledging
   expect(
     (posted as { settings: Settings }).settings.gemini.generationTimeoutSec,
   ).toBe(240);
+  expect((posted as { settings: Settings }).settings.generation.provider).toBe("chatgpt");
+  expect((posted as { settings: Settings }).settings.studio.aiPlanning).toBe(true);
   expect(screen.getByRole("button", { name: "Save settings" })).toBeDisabled();
 });
 
@@ -265,6 +292,7 @@ it("blocks enabling watermark cleanup without an engine path before calling the 
   );
   const user = userEvent.setup();
   mount(<SettingsPage />);
+  await user.click(await screen.findByRole("tab", { name: "Gemini" }));
   await screen.findByLabelText("Generation timeout (seconds)");
   await user.click(screen.getByRole("tab", { name: "Watermark engine" }));
   await user.click(screen.getByRole("checkbox", { name: "Run the local watermark engine" }));
@@ -366,6 +394,14 @@ function emptyApi(url: string) {
   if (url.endsWith("/api/health"))
     return reply({
       scraper: { status: "unverified", detail: "No live scrape performed." },
+      provider: {
+        name: "Gemini",
+        status: "unreachable",
+        detail: "Local debugging endpoint unavailable.",
+        authentication: "unverified",
+        browserMode: "existing",
+        cdpReachable: false,
+      },
       gemini: {
         status: "unreachable",
         detail: "Local debugging endpoint unavailable.",

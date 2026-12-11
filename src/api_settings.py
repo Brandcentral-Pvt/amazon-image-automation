@@ -37,7 +37,7 @@ class StrictModel(BaseModel):
 
 
 class GenerationSettings(StrictModel):
-    provider: Literal["gemini"] | None = None
+    provider: Literal["gemini", "chatgpt"] | None = None
 
 
 class GeminiSettings(StrictModel):
@@ -67,10 +67,18 @@ class GeminiSettings(StrictModel):
         return value
 
 
+class ChatGPTSettings(StrictModel):
+    maxReferenceImages: int | None = Field(default=None, ge=1, le=20)
+    generationTimeoutSec: int | None = Field(default=None, ge=30, le=900)
+    planningTimeoutSec: int | None = Field(default=None, ge=30, le=900)
+    uploadTimeoutSec: int | None = Field(default=None, ge=10, le=180)
+
+
 class StudioSettings(StrictModel):
     panelWidth: int | None = Field(default=None, ge=1000, le=8192)
     panelHeight: int | None = Field(default=None, ge=1000, le=8192)
     panelCount: Literal[8] | None = None
+    aiPlanning: bool | None = None
 
 
 class ScraperSettings(StrictModel):
@@ -113,6 +121,7 @@ class OutputSettings(StrictModel):
 class SettingsUpdate(StrictModel):
     generation: GenerationSettings | None = None
     gemini: GeminiSettings | None = None
+    chatgpt: ChatGPTSettings | None = None
     studio: StudioSettings | None = None
     scraper: ScraperSettings | None = None
     watermark: WatermarkSettings | None = None
@@ -135,9 +144,16 @@ SETTINGS_MAP = {
         "newChatPerSlot": ("gemini.new_chat_per_slot", False),
         "aspectRatio": ("gemini.aspect_ratio", "3:4"),
     },
+    "chatgpt": {
+        "maxReferenceImages": ("chatgpt.max_reference_images", 6),
+        "generationTimeoutSec": ("chatgpt.generation_timeout_sec", 300),
+        "planningTimeoutSec": ("chatgpt.planning_timeout_sec", 240),
+        "uploadTimeoutSec": ("chatgpt.upload_timeout_sec", 45),
+    },
     "studio": {
         "panelWidth": ("studio.panel_width", 1536),
         "panelHeight": ("studio.panel_height", 2048),
+        "aiPlanning": ("studio.ai_planning", True),
     },
     "scraper": {
         "domain": ("amazon.domain", "amazon.in"), "locale": ("amazon.locale", "en-IN"),
@@ -162,7 +178,7 @@ SETTINGS_MAP = {
 def public_settings(cfg: Config) -> dict:
     result = {group: {name: cfg.get(key, default) for name, (key, default) in fields.items()}
               for group, fields in SETTINGS_MAP.items()}
-    result["generation"]["provider"] = "gemini"
+    result["generation"]["provider"] = str(cfg.get("generation.provider", "gemini"))
     result["studio"]["panelCount"] = 8
     result["output"]["keepBaseImages"] = True
     return result
@@ -188,7 +204,7 @@ def persist_settings(cfg: Config, update: SettingsUpdate, project_root: Path) ->
             dotted, _default = SETTINGS_MAP[group][name]
             section, key = dotted.split(".", 1)
             raw.setdefault(section, {})[key] = value
-    raw.setdefault("generation", {})["provider"] = "gemini"
+    raw.setdefault("generation", {}).setdefault("provider", "gemini")
     candidate = Config(raw, target)
     width = int(candidate.get("studio.panel_width", 1536))
     height = int(candidate.get("studio.panel_height", 2048))
