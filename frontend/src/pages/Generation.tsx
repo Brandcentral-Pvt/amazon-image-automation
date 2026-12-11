@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Play } from "lucide-react";
-import { useApi, useResource } from "../context";
+import { useApi, useResource, useSession } from "../context";
 import type { GeminiConnection } from "../types";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
 import { parseAsins, SLOT_LABELS } from "../lib/api";
@@ -11,6 +11,7 @@ import { JobsPanel } from "../components/Jobs";
 
 export function GenerationPage() {
   const api = useApi(),
+    { output } = useSession(),
     queries = useQueryClient(),
     gemini = useResource<GeminiConnection>("/api/gemini/connection", 12000),
     [params] = useSearchParams();
@@ -51,6 +52,7 @@ export function GenerationPage() {
         asins: parsed.asins,
         notes: notes.trim(),
         force,
+        out: output,
         ...(slots.length < 8 ? { onlySlots: slots } : {}),
       });
       setMessage(`Generation queued as ${job.jobId}. Progress appears below.`);

@@ -41,13 +41,41 @@ def load_studio(cfg: Config) -> tuple[list[SlotSpec], str]:
     return slots, str(raw.get("master_rules", ""))
 
 
-def resolve_casting(product: ProductData, cfg: Config, extra_notes: str = "") -> dict[str, Any]:
-    return local_casting(product, cfg, extra_notes)
+def resolve_casting(product: ProductData, cfg: Config, extra_notes: str = "",
+                    plan: dict[str, Any] | None = None) -> dict[str, Any]:
+    casting = local_casting(product, cfg, extra_notes)
+    if (not plan or not casting.get("model_required")
+            or cfg.get("studio.model_policy", "fresh") != "fresh"):
+        return casting
+    identity = plan.get("model_identity") or {}
+    description = str(identity.get("description") or "").strip()
+    if not description:
+        return casting
+    audience, age = casting["audience"], casting["age_group"]
+    casting["model_identity"] = {
+        "presentation": str(identity.get("presentation") or audience),
+        "age_group": str(identity.get("age_group") or age),
+        "description": description,
+    }
+    casting["model_card"] = (
+        f"One newly cast commercial catalogue model for {audience}, {age}: "
+        f"{description}. This is a completely new, fictional identity invented for "
+        "this listing. Do not copy, resemble, morph or reuse any person visible in "
+        "the source photographs; use those photographs only for product detail. "
+        "The first successful panel that shows the model fixes this identity; "
+        "preserve the same face, hair, skin tone, build and body proportions in "
+        "every later panel. Natural appearance and age-appropriate everyday "
+        "clothing and poses.")
+    if plan.get("background_family"):
+        casting["background_family"] = str(plan["background_family"])
+    casting["source"] = "gemini"
+    return casting
 
 
 def build_studio_prompt(slot: SlotSpec, product: ProductData, casting: dict[str, Any],
                         cfg: Config, gallery_item: dict[str, str] | None = None,
-                        extra_notes: str = "", brief: dict[str, Any] | None = None) -> str:
+                        extra_notes: str = "", brief: dict[str, Any] | None = None,
+                        body_override: str | None = None) -> str:
     width, height = int(cfg.get("studio.panel_width", 1536)), int(cfg.get("studio.panel_height", 2048))
     aspect = cfg.get("studio.panel_aspect", "3:4")
     preserve_background = cfg.get("studio.background_policy", "consistent") == "preserve_reference"
@@ -56,7 +84,10 @@ def build_studio_prompt(slot: SlotSpec, product: ProductData, casting: dict[str,
     if slot.id == "01_hero_white":
         background = "This main image always uses pure white (#FFFFFF), regardless of other panel backgrounds."
     dynamic = bool(cfg.get("studio.dynamic_prompts", True))
-    if dynamic:
+    if body_override and body_override.strip():
+        brief = brief or product_brief(product, casting, cfg)
+        body = body_override.strip()
+    elif dynamic:
         brief = brief or product_brief(product, casting, cfg)
         body = slot_requirements(slot.id, brief, casting)
     else:
@@ -95,29 +126,36 @@ def build_studio_prompt(slot: SlotSpec, product: ProductData, casting: dict[str,
 
 
 def build_bundle(product: ProductData, asin_dir: Path, cfg: Config,
-                 extra_notes: str = "") -> tuple[list[dict[str, Any]], str]:
+                 extra_notes: str = "", plan: dict[str, Any] | None = None
+                 ) -> tuple[list[dict[str, Any]], str]:
     cfg.validate()
     slots, _ = load_studio(cfg)
-    casting = resolve_casting(product, cfg, extra_notes)
+    casting = resolve_casting(product, cfg, extra_notes, plan=plan)
     dynamic = bool(cfg.get("studio.dynamic_prompts", True))
-    brief = product_brief(product, casting, cfg) if dynamic else {}
+    brief = product_brief(product, casting, cfg) if dynamic or plan else {}
     gallery = gallery_bodies(product, casting, cfg)
+    planned = bool(plan)
     bundle = []
     for slot in slots:
         suggestion = gallery.get(slot.id)
+        body = (next((item["prompt"] for item in (plan or {}).get("panels", [])
+                      if item.get("slot_id") == slot.id), "")
+                if planned else "")
         bundle.append({"slot_id": slot.id, "order": slot.order, "title": slot.title,
                        "intent": slot.intent, "allowed_text": slot.allowed_text,
                        "target_file": slot.file,
                        "prompt": build_studio_prompt(slot, product, casting, cfg, suggestion,
-                                                     extra_notes, brief or None),
+                                                     extra_notes, brief or None, body),
                        "source": "aiie", "gallery_ref": (suggestion or {}).get("ref", ""),
-                       "prompt_source": "product-data" if dynamic else "template",
-                       "product_brief_version": BRIEF_VERSION if dynamic else 0,
+                       "prompt_source": ("gemini-plan" if planned else
+                                         "product-data" if dynamic else "template"),
+                       "product_brief_version": BRIEF_VERSION if dynamic or planned else 0,
                        "prompt_version": PROMPT_VERSION})
     prompts_dir = asin_dir / "prompts"
     write_json(prompts_dir / "prompts.json", {"asin": product.asin, "provider": "gemini",
                "pack": "studio", "version": PROMPT_VERSION, "casting": casting,
-               "dynamic_prompts": dynamic, "product_brief": brief, "slots": bundle})
+               "dynamic_prompts": dynamic, "planned_by": "gemini" if planned else "local",
+               "product_brief": brief, "slots": bundle})
     text = [f"# {product.asin}: Gemini image prompts", "", "Each prompt is self-contained. No separate session master is sent."]
     for item in bundle:
         text += ["", f"## {item['title']}", "", item["prompt"]]

@@ -153,6 +153,16 @@ JS_LAST_TEXT = """
 }
 """
 
+# The prompt plan is far longer than an error snippet, so read the complete
+# newest reply without the diagnostic truncation above.
+JS_LAST_FULL_TEXT = """
+() => {
+  const nodes = Array.from(document.querySelectorAll('model-response, message-content'));
+  if (!nodes.length) return '';
+  return (nodes[nodes.length - 1].innerText || '').trim();
+}
+"""
+
 
 class GeminiError(RuntimeError):
     pass
@@ -343,6 +353,10 @@ def dump_page_diagnostics(page, tag: str = "probe",
 
 
 class GeminiWeb:
+    # The live browser driver can ask Gemini for a JSON prompt plan. Offline
+    # fakes leave this false so tests never open a browser just to discover it.
+    supports_planning = True
+
     def __init__(self, cfg: Config, headless: bool = False):
         self.cfg = cfg
         self.headless = headless
@@ -1455,6 +1469,57 @@ class GeminiWeb:
                 "Wait before retrying or check your Google AI Studio quota."
             )
         raise GeminiSubmissionUncertain("Gemini generation completion is uncertain; automatic resend stopped")
+
+    def plan_prompts(self, request: str, reference_images: list[Path]) -> str:
+        """Upload product references and return Gemini's JSON prompt-plan text.
+
+        Gemini may wrap the JSON in prose; the planner parses it leniently. A
+        generated image is ignored here because planning consumes text only.
+        """
+        refs = self._validated_references(reference_images or [])
+        if not refs:
+            raise GeminiError("Prompt planning requires product reference images")
+        self.begin_batch(refs)
+        self.send_prompt(request)
+        return self.wait_for_text_response()
+
+    def wait_for_text_response(self) -> str:
+        """Wait for the newest model reply text, independent of generated images."""
+        deadline = (time.monotonic()
+                    + float(self.cfg.get("gemini.planning_timeout_sec", 240)))
+        stop_selector = self._sel("stop_button", 'button[aria-label*="Stop" i]')
+        stable = 0
+        last = ""
+        while time.monotonic() < deadline:
+            error = self._new_generation_error()
+            if error:
+                raise GeminiError(f"Gemini reported a planning error: {error}")
+            try:
+                controls = self.page.locator(stop_selector)
+                running = any(controls.nth(i).is_visible() for i in range(controls.count()))
+            except Exception:  # noqa: BLE001
+                running = True
+            try:
+                has_reply = int(self.page.evaluate(JS_COUNT_BLOCKS)) > self._baseline_blocks
+            except Exception:  # noqa: BLE001
+                has_reply = False
+            if not running and has_reply:
+                try:
+                    text = str(self.page.evaluate(JS_LAST_FULL_TEXT) or "").strip()
+                except Exception:  # noqa: BLE001
+                    text = ""
+                if text and text == last:
+                    stable += 1
+                else:
+                    stable = 0
+                last = text
+                if stable >= 2:
+                    return last
+            else:
+                stable = 0
+                last = ""
+            self.page.wait_for_timeout(1000)
+        raise GeminiError("Gemini did not return a prompt plan before the timeout")
 
     def collect_images(self) -> list[dict[str, Any]]:
         """Images of the LATEST reply only (batch-chat safe: THIS slot's panel)."""

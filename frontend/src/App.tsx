@@ -21,6 +21,7 @@ import {
   X,
 } from "lucide-react";
 import { useSession } from "./context";
+import { normalizeOutputFolder } from "./lib/api";
 import { ConnectionScreen } from "./components/Connection";
 import { Dashboard } from "./pages/Dashboard";
 import { AsinDetail, AsinsPage } from "./pages/Asins";
@@ -41,8 +42,10 @@ const navigation = [
 ];
 
 export default function App() {
-  const { connection, connect } = useSession();
+  const { connection, connect, output, setOutput } = useSession();
   const [open, setOpen] = useState(false);
+  const [folder, setFolder] = useState(output),
+    [folderError, setFolderError] = useState("");
   const [mobile, setMobile] = useState(
     () => window.matchMedia("(max-width: 760px)").matches,
   );
@@ -58,6 +61,10 @@ export default function App() {
     return () => media.removeEventListener("change", change);
   }, []);
   const location = useLocation();
+  useEffect(() => {
+    setFolder(output);
+    setFolderError("");
+  }, [output]);
   useEffect(() => {
     setOpen(false);
     window.scrollTo?.(0, 0);
@@ -95,6 +102,15 @@ export default function App() {
       menuButton.current?.focus();
     };
   }, [open, mobile]);
+  function applyFolder() {
+    try {
+      setFolderError("");
+      const next = normalizeOutputFolder(folder);
+      if (next !== output) setOutput(next);
+    } catch (error) {
+      setFolderError((error as Error).message);
+    }
+  }
   if (!connection) return <ConnectionScreen />;
   return (
     <div className="app-shell">
@@ -178,6 +194,33 @@ export default function App() {
             <span className="topbar-title">Product image workspace</span>
           </div>
           <div className="row">
+            <div className="output-switcher">
+              <label htmlFor="output-folder">Output</label>
+              <input
+                id="output-folder"
+                value={folder}
+                placeholder="default"
+                spellCheck={false}
+                autoComplete="off"
+                aria-invalid={folderError ? true : undefined}
+                title={
+                  folderError ||
+                  "Batch or seller folder. Images are written to output/<folder>/<ASIN>."
+                }
+                onChange={(event) => setFolder(event.target.value)}
+                onBlur={applyFolder}
+                onKeyDown={(event) => {
+                  if (event.key !== "Enter") return;
+                  event.preventDefault();
+                  applyFolder();
+                }}
+              />
+              {folderError && (
+                <span className="output-error" role="alert">
+                  {folderError}
+                </span>
+              )}
+            </div>
             <span className="endpoint" title={connection.url}>
               {connection.url.replace(/^https?:\/\//, "")}
             </span>

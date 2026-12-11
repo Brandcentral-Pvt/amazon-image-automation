@@ -6,13 +6,22 @@ import {
   type ReactNode,
 } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { ApiClient, readConnection, storeConnection } from "./lib/api";
+import {
+  ApiClient,
+  readConnection,
+  readOutputFolder,
+  storeConnection,
+  storeOutputFolder,
+  withOutputFolder,
+} from "./lib/api";
 import type { Connection } from "./types";
 
 interface Session {
   api: ApiClient | null;
   connection: Connection | null;
   connect: (value: Connection | null) => void;
+  output: string;
+  setOutput: (value: string) => void;
 }
 const SessionContext = createContext<Session | null>(null);
 
@@ -20,6 +29,7 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   const [connection, setConnection] = useState<Connection | null>(
     readConnection,
   );
+  const [output, setOutputState] = useState(readOutputFolder);
   const queries = useQueryClient();
   const api = useMemo(
     () => (connection ? new ApiClient(connection) : null),
@@ -31,8 +41,17 @@ export function SessionProvider({ children }: { children: ReactNode }) {
     storeConnection(value);
     setConnection(value);
   }
+  function setOutput(value: string) {
+    const next = storeOutputFolder(value);
+    if (next !== output) {
+      void queries.invalidateQueries();
+      setOutputState(next);
+    }
+  }
   return (
-    <SessionContext.Provider value={{ api, connection, connect }}>
+    <SessionContext.Provider
+      value={{ api, connection, connect, output, setOutput }}
+    >
       {children}
     </SessionContext.Provider>
   );
@@ -56,9 +75,11 @@ export function useResource<T>(
   enabled = true,
 ) {
   const api = useApi();
+  const { output } = useSession();
+  const scopedPath = withOutputFolder(path, output);
   return useQuery<T, Error>({
-    queryKey: [api.key, path],
-    queryFn: ({ signal }) => api.get<T>(path, signal),
+    queryKey: [api.key, scopedPath],
+    queryFn: ({ signal }) => api.get<T>(scopedPath, signal),
     enabled,
     retry: false,
     staleTime: 2000,

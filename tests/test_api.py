@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import hashlib
 import os
+import shutil
 import stat
 import tempfile
 import time
@@ -181,6 +182,27 @@ class APIContracts(unittest.TestCase):
             self.assertEqual(response.status_code, 409)
             response = self.client.post(f"/api/asins/{ASIN}/review", json={"approved": True}, headers=self.headers)
             self.assertEqual(response.status_code, 409)
+
+    def test_out_folder_scopes_listing_slots_images_and_rejects_escapes(self):
+        directory = self.bundle()
+        scoped = self.output / "seller-a" / ASIN
+        scoped.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(directory), str(scoped))
+        self.assertEqual(self.client.get("/api/asins", headers=self.headers).json()["data"], [])
+        folders = self.client.get("/api/outputs", headers=self.headers).json()["data"]["folders"]
+        self.assertEqual(folders, ["seller-a"])
+        rows = self.client.get("/api/asins?out=seller-a", headers=self.headers).json()["data"]
+        self.assertEqual([row["asin"] for row in rows], [ASIN])
+        slot = self.client.get(f"/api/asins/{ASIN}/slots?out=seller-a",
+                               headers=self.headers).json()["data"][0]
+        self.assertIn("?out=seller-a", slot["imageUrl"])
+        self.assertEqual(self.client.get(slot["imageUrl"], headers=self.headers).status_code, 200)
+        for bad in ("../escape", "a/b", "CON"):
+            self.assertEqual(self.client.get(f"/api/asins?out={bad}",
+                                             headers=self.headers).status_code, 422)
+            self.assertEqual(self.client.post("/api/generate",
+                                              json={"asins": [ASIN], "out": bad},
+                                              headers=self.headers).status_code, 422)
 
     def test_actual_manifest_statistics_not_reference_or_fixed_counts(self):
         directory = self.bundle()

@@ -11,6 +11,7 @@
 
 Handy flags: --dry-run (prompts only, no Gemini calls) --headed (watch the browser)
              --force (regenerate finished slots) --limit 5 --config other.yaml
+             --out seller-a (write output/seller-a/<ASIN>) --notes "..." --slots id1,id2
 """
 from __future__ import annotations
 
@@ -32,6 +33,9 @@ def _config(args):
     cfg = load_config(args.config)
     if args.headed:
         cfg.data.setdefault("browser", {})["headless"] = False
+    out = getattr(args, "out", "") or ""
+    if out:
+        cfg.set_out_folder(out)
     return cfg
 
 
@@ -521,6 +525,8 @@ def _common(sp: argparse.ArgumentParser) -> None:
     sp.add_argument("--force", action="store_true", default=argparse.SUPPRESS)
     sp.add_argument("--limit", type=int, default=argparse.SUPPRESS)
     sp.add_argument("--notes", default=argparse.SUPPRESS)
+    sp.add_argument("--out", default=argparse.SUPPRESS,
+                    help="write under output/<folder>/<ASIN> (one safe folder name)")
     sp.add_argument("--asins", default=argparse.SUPPRESS)
     sp.add_argument("--asin", default=argparse.SUPPRESS)
 
@@ -529,7 +535,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description="Amazon ASIN -> eight Gemini PNG panels with separate manual review")
     _common(p)
     p.set_defaults(config=None, dry_run=False, headed=False, force=False, limit=0,
-                   notes="", asins=None, asin=None)
+                   notes="", asins=None, asin=None, out="")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     _common(sub.add_parser("login", help="open normal installed Chrome for a persistent Google sign-in"))

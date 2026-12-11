@@ -11,6 +11,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
 from src.config import Config, ConfigError, load_config  # noqa: E402
+import pytest  # noqa: E402
 
 
 def test_missing_required_field_raises():
@@ -37,6 +38,24 @@ def test_dotted_get():
     cfg = Config({"a": {"b": {"c": 42}}})
     assert cfg.get("a.b.c") == 42
     assert cfg.get("a.b.missing", "default") == "default"
+
+
+def test_out_folder_scopes_every_asin_directory(tmp_path):
+    cfg = Config({"output": {"root": str(tmp_path / "output")}})
+    default = cfg.asin_dir("B0TEST0001")
+    scoped = cfg.set_out_folder("seller-a").asin_dir("B0TEST0001")
+    assert default == (tmp_path / "output" / "B0TEST0001").resolve()
+    assert scoped == (tmp_path / "output" / "seller-a" / "B0TEST0001").resolve()
+    assert default != scoped
+    assert cfg.set_out_folder("").asin_dir("B0TEST0001") == default
+
+
+def test_out_folder_rejects_paths_and_windows_device_names(tmp_path):
+    cfg = Config({"output": {"root": str(tmp_path / "output")}})
+    for value in ("../escape", "a/b", "a\\b", ".hidden", "CON", "nul", "name."):
+        with pytest.raises(ValueError):
+            cfg.set_out_folder(value)
+    assert cfg.out_folder == ""
 
 
 def test_watermark_engine_required_when_enabled():

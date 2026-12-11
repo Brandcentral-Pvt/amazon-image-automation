@@ -40,6 +40,32 @@ def test_cli_passes_selected_slots_without_duplicate_arguments():
         assert pipeline.return_value.generate.call_args.kwargs["only_slots"] == ["01_hero_white", "04_craft_story"]
 
 
+def test_cli_out_flag_parses_before_or_after_the_subcommand():
+    for argv in (["--out", "seller-a", "generate", "--asin", "B0DEMO1234"],
+                 ["generate", "--asin", "B0DEMO1234", "--out", "seller-a"]):
+        assert run.build_parser().parse_args(argv).out == "seller-a"
+
+
+def test_cli_out_folder_reaches_the_pipeline_config(monkeypatch):
+    cfg = Config({"amazon": {"domain": "amazon.in"}, "output": {"root": "output"},
+                  "gemini": {"enabled": True, "url": "https://gemini.google.com/images"},
+                  "watermark": {"enabled": False}, "sheet": {"enabled": False}})
+    monkeypatch.setattr(run, "load_config", lambda _path: cfg)
+    with patch("src.pipeline.Pipeline") as pipeline:
+        pipeline.return_value.generate.return_value = {"ok": 1, "failed": 0}
+        assert run.main(["generate", "--asin", "B0DEMO1234", "--out", "seller-a"]) == 0
+    assert cfg.out_folder == "seller-a"
+    assert pipeline.call_args.args[0] is cfg
+
+
+def test_cli_invalid_out_folder_is_rejected_before_work(monkeypatch):
+    cfg = Config({"amazon": {"domain": "amazon.in"}, "output": {"root": "output"},
+                  "gemini": {"enabled": True, "url": "https://gemini.google.com/images"},
+                  "watermark": {"enabled": False}, "sheet": {"enabled": False}})
+    monkeypatch.setattr(run, "load_config", lambda _path: cfg)
+    assert run.main(["generate", "--asin", "B0DEMO1234", "--out", "../escape"]) == 2
+
+
 def test_cli_network_bind_flags_override_config_and_config_is_fallback():
     parser = run.build_parser()
     args = parser.parse_args(["api", "--host", "0.0.0.0", "--port", "9000"])

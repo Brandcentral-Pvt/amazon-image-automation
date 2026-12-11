@@ -2,7 +2,7 @@ import { useState, type FormEvent } from "react";
 import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, Plus, Search } from "lucide-react";
-import { useApi, useResource } from "../context";
+import { useApi, useResource, useSession } from "../context";
 import { formatDate, parseAsins } from "../lib/api";
 import type { Asin, Slot } from "../types";
 import {
@@ -19,6 +19,7 @@ import { ImageCard } from "../components/Images";
 
 export function AsinsPage() {
   const api = useApi(),
+    { output } = useSession(),
     queries = useQueryClient();
   const result = useResource<Asin[]>("/api/asins", 10000);
   const [search, setSearch] = useState(""),
@@ -47,6 +48,7 @@ export function AsinsPage() {
     try {
       const job = await api.post<{ jobId: string }>("/api/asins", {
         asins: parsed.asins,
+        out: output,
       });
       setMessage(
         `Scrape queued for ${parsed.asins.length} product(s). Job ${job.jobId}.`,
@@ -354,6 +356,7 @@ export function SlotWorkspace({
   onRefresh: () => void;
 }) {
   const api = useApi(),
+    { output } = useSession(),
     queries = useQueryClient(),
     navigate = useNavigate();
   const [selected, setSelected] = useState<string[]>([]),
@@ -379,13 +382,16 @@ export function SlotWorkspace({
     }
     setBusy(true);
     try {
-      await api.post(`/api/asins/${encodeURIComponent(asin)}/review`, {
-        approved,
-        notes: notes.trim(),
-        slot_ids: targetIds.length
-          ? targetIds
-          : available.map((slot) => slot.id),
-      });
+      await api.post(
+        `/api/asins/${encodeURIComponent(asin)}/review${output ? `?out=${encodeURIComponent(output)}` : ""}`,
+        {
+          approved,
+          notes: notes.trim(),
+          slot_ids: targetIds.length
+            ? targetIds
+            : available.map((slot) => slot.id),
+        },
+      );
       setMessage(
         `${targetIds.length || available.length} image(s) ${approved ? "approved" : "rejected"}.`,
       );
@@ -407,6 +413,7 @@ export function SlotWorkspace({
         asins: [asin],
         onlySlots: [regenerate.id],
         force: true,
+        out: output,
       });
       await queries.invalidateQueries();
       navigate(`/generation?job=${encodeURIComponent(job.jobId)}`);

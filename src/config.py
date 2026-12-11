@@ -12,6 +12,22 @@ import yaml
 from .utils import PROJECT_ROOT, log, parse_aspect, safe_child, validate_asin
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
+_OUT_FOLDER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
+_WINDOWS_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+                     *(f"lpt{i}" for i in range(1, 10))}
+
+
+def validate_out_folder(value: str | None) -> str:
+    """Return one safe batch/seller folder name, or an empty default marker."""
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    if (not _OUT_FOLDER_PATTERN.fullmatch(text) or text.endswith(".")
+            or text.casefold() in _WINDOWS_RESERVED):
+        raise ValueError(
+            "Output folder must be one safe name using letters, digits, dot, "
+            "underscore or hyphen (maximum 64 characters).")
+    return text
 
 
 class ConfigError(RuntimeError):
@@ -52,6 +68,7 @@ class Config:
     def __init__(self, data: dict[str, Any], path: Path | None = None):
         self.data = _expand(data)
         self.path = path
+        self.out_folder = ""
 
     def get(self, dotted: str, default: Any = None) -> Any:
         node: Any = self.data
@@ -142,9 +159,15 @@ class Config:
         except (TypeError, ValueError, ZeroDivisionError) as exc:
             raise ConfigError(str(exc)) from exc
 
+    def set_out_folder(self, folder: str | None) -> "Config":
+        """Scope all ASIN directories to ``<output.root>/<folder>``."""
+        self.out_folder = validate_out_folder(folder)
+        return self
+
     def out_root(self) -> Path:
         p = Path(self.get("output.root", "output"))
-        return (p if p.is_absolute() else PROJECT_ROOT / p).resolve()
+        base = (p if p.is_absolute() else PROJECT_ROOT / p).resolve()
+        return safe_child(base, self.out_folder) if self.out_folder else base
 
     def asin_dir(self, asin: str) -> Path:
         return safe_child(self.out_root(), validate_asin(asin))

@@ -5,6 +5,7 @@ The dashboard uses a bearer token from API_TOKEN or the local .api-token file.
 """
 from __future__ import annotations
 
+import copy
 import csv
 import json
 import logging
@@ -34,7 +35,7 @@ from pydantic import Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api_settings import SettingsUpdate, StrictModel, persist_settings, public_settings, validate_cdp_url
-from .config import Config, ConfigError, load_config
+from .config import Config, ConfigError, load_config, validate_out_folder
 from .browser import _gemini_cdp_endpoint
 from .gemini_session import (cdp_reachable, dedicated_profile_dir, open_automation_chrome,
                              open_normal_login, verify_gemini_ui)
@@ -75,11 +76,17 @@ def normalize_slot(value: str) -> str:
 
 class ASINRequest(StrictModel):
     asins: list[str] = Field(min_length=1, max_length=1000)
+    out: str = Field(default="", max_length=64)
 
     @field_validator("asins")
     @classmethod
     def valid_asins(cls, values):
         return list(dict.fromkeys(normalize_asin(value) for value in values))
+
+    @field_validator("out")
+    @classmethod
+    def valid_out(cls, value):
+        return validate_out_folder(value)
 
 
 class GenerateRequest(ASINRequest):
@@ -140,6 +147,15 @@ def _lan_dashboard_origins(cfg: Config) -> list[str]:
         pass
     return [f"http://{ip}:{port}" for ip in dict.fromkeys(addresses)
             if ip and not ip.startswith("127.")]
+
+
+def _scoped_config(base: Config, folder: str | None) -> Config:
+    """A per-request/job config scoped to <output.root>/<folder>."""
+    text = validate_out_folder(folder)
+    if not text:
+        return base
+    scoped = Config(copy.deepcopy(base.data), base.path)
+    return scoped.set_out_folder(text)
 
 
 def _asin_dir(cfg: Config, asin: str) -> Path:
@@ -271,9 +287,11 @@ def _slots(cfg: Config, asin: str) -> list[dict]:
         status, validation_detail = _technical_state(cfg, data, path, source_current, expected_inputs.get(slot_id))
         review = _review(data, path, status == "completed")
         watermark = _watermark(data)
+        suffix = f"?out={cfg.out_folder}" if cfg.out_folder else ""
         result.append({**spec, "status": status, "file": data.get("file"),
                        "validationDetail": validation_detail,
-                       "imageUrl": f"/api/asins/{asin}/slots/{slot_id}/image" if path else None,
+                       "imageUrl": (f"/api/asins/{asin}/slots/{slot_id}/image{suffix}"
+                                    if path else None),
                        "imageVersion": _digest(path) if path else None,
                        "watermarkStatus": watermark["status"], "watermarkDetail": _safe_detail(watermark.get("detail")),
                        "attempts": data.get("attempts", 0), "error": _safe_detail(data.get("error")) or None,
@@ -297,6 +315,8 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
     active = {}
     latest_jobs = {}
     for job in manager.store.records():
+        if str((job.get("payload") or {}).get("out", "") or "") != cfg.out_folder:
+            continue
         for asin in job["asins"]:
             rows.setdefault(asin, {})
             latest_jobs.setdefault(asin, job)
@@ -447,8 +467,14 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     def cfg() -> Config:
         return current_config[0] or config()
 
+    def scoped_settings(out: str = "") -> Config:
+        try:
+            return _scoped_config(cfg(), out)
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from None
+
     def execute(kind: str, payload: dict, event: Callable, control: Callable) -> dict:
-        settings = cfg()
+        settings = _scoped_config(cfg(), payload.get("out", ""))
         if kind in {"generate", "scrape"}:
             pipe = Pipeline(settings, force=payload.get("force", False), on_event=event, check_control=control)
             if kind == "generate":
@@ -524,10 +550,26 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
 
     protected = [Depends(authorize)]
 
+    @application.get("/api/outputs", dependencies=protected)
+    def list_outputs():
+        """Existing batch/seller folders under output.root (never nested paths)."""
+        base = cfg().out_root()
+        folders = []
+        if base.is_dir() and not base.is_symlink():
+            for entry in base.iterdir():
+                if (entry.is_dir() and not entry.is_symlink()
+                        and not ASIN_PATTERN.fullmatch(entry.name)):
+                    try:
+                        folders.append(validate_out_folder(entry.name))
+                    except ValueError:
+                        continue
+        return api_ok({"default": "", "folders": sorted(f for f in folders if f)})
+
     @application.get("/api/asins", dependencies=protected)
     def list_asins(request: Request, search: str = "", status: list[str] = Query(default=[]),
-                   brand: list[str] = Query(default=[]), date_from: str | None = None, date_to: str | None = None):
-        records = _asin_records(cfg(), manager(request))
+                   brand: list[str] = Query(default=[]), date_from: str | None = None,
+                   date_to: str | None = None, out: str = ""):
+        records = _asin_records(scoped_settings(out), manager(request))
         text = search.casefold()
         states = {value.casefold() for value in status}
         brands = {value.casefold() for value in brand}
@@ -539,9 +581,9 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                        and (not date_to or row["createdAt"][:10] <= date_to[:10])])
 
     @application.get("/api/asins/{asin}", dependencies=protected)
-    def get_asin(asin: str, request: Request):
+    def get_asin(asin: str, request: Request, out: str = ""):
         asin = normalize_asin(asin)
-        for row in _asin_records(cfg(), manager(request)):
+        for row in _asin_records(scoped_settings(out), manager(request)):
             if row["asin"] == asin:
                 return api_ok(row)
         raise HTTPException(404, "ASIN not found.")
@@ -556,15 +598,15 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         return enqueue(request, "scrape", req.model_dump())
 
     @application.get("/api/asins/{asin}/slots", dependencies=protected)
-    def get_slots(asin: str):
-        return api_ok(_slots(cfg(), normalize_asin(asin)))
+    def get_slots(asin: str, out: str = ""):
+        return api_ok(_slots(scoped_settings(out), normalize_asin(asin)))
 
     @application.get("/api/asins/{asin}/slots/{slot_id}/image", dependencies=protected)
-    def get_slot_image(asin: str, slot_id: str):
+    def get_slot_image(asin: str, slot_id: str, out: str = ""):
         asin, slot_id = normalize_asin(asin), normalize_slot(slot_id)
         if slot_id not in SLOT_IDS:
             raise HTTPException(404, "Slot not found.")
-        settings = cfg()
+        settings = scoped_settings(out)
         slot = _manifest(settings, asin).get("slots", {}).get(slot_id, {})
         path = _image_path(settings, asin, slot)
         if not path:
@@ -573,11 +615,12 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                             headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     @application.post("/api/asins/{asin}/review", dependencies=protected)
-    def review_asin(asin: str, req: ReviewRequest, request: Request):
+    def review_asin(asin: str, req: ReviewRequest, request: Request, out: str = ""):
         asin = normalize_asin(asin)
-        with operation_lock, _write_lock(cfg()):
-            settings = cfg()
-            if any(asin in job["asins"] for job in manager(request).store.records(unfinished=True)):
+        settings = scoped_settings(out)
+        with operation_lock, _write_lock(settings):
+            if any(asin in job["asins"] for job in manager(request).store.records(unfinished=True)
+                   if str((job.get("payload") or {}).get("out", "") or "") == settings.out_folder):
                 raise HTTPException(409, "Wait until this ASIN's queued or active job finishes before reviewing it.")
             manifest = _manifest(settings, asin)
             if not manifest:
@@ -639,8 +682,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         return api_ok(result, "Job control applied. Running operations stop or pause at their next safe checkpoint.")
 
     @application.get("/api/watermark/jobs", dependencies=protected)
-    def watermark_jobs(request: Request):
-        settings = cfg()
+    def watermark_jobs(request: Request, out: str = ""):
+        settings = scoped_settings(out)
         records = []
         for row in _asin_records(settings, manager(request)):
             asin = row["asin"]
@@ -662,8 +705,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         return enqueue(request, "watermark", req.model_dump())
 
     @application.get("/api/stats", dependencies=protected)
-    def get_stats(request: Request):
-        settings = cfg()
+    def get_stats(request: Request, out: str = ""):
+        settings = scoped_settings(out)
         rows = _asin_records(settings, manager(request))
         total_images = failures = removed = issues = approved = rejected = pending = completed_today = 0
         today = datetime.now(timezone.utc).date().isoformat()

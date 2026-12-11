@@ -10,7 +10,7 @@ from .config import Config
 from .casting import CAST_VERSION, MODEL_SLOT_IDS, local_casting
 from .downloader import download_base_images
 from .models import ProductData
-from .product_brief import BRIEF_VERSION
+from .product_brief import BRIEF_VERSION, product_brief
 from .prompt_gallery import GALLERY_VERSION, SLOT_IDS
 from .prompts import PROMPT_VERSION, build_bundle
 from .tracker import build_tracker
@@ -248,6 +248,45 @@ class Pipeline:
                         "sha256": slot.get("file_sha256")}
         return None
 
+    def _ensure_plan(self, asin: str, product: ProductData, refs: list[Path],
+                     extra_notes: str) -> dict[str, Any] | None:
+        """Return a current Gemini plan, creating one only when its inputs changed."""
+        if self.dry_run or not refs or not self.cfg.get("studio.gemini_planning", True):
+            return None
+        from . import planning
+        fingerprints = [image_fingerprint(p) for p in refs]
+        digest = planning.plan_input_digest(self.cfg, product, fingerprints, extra_notes)
+        path = planning.plan_path(self.asin_dir(asin))
+        cached = planning.load_plan(path, asin, digest)
+        if cached:
+            log.info("%s: reusing Gemini prompt plan", asin)
+            return cached
+        from .gemini_web import GeminiWeb
+        # Offline/fake drivers do not implement planning; local prompts remain
+        # the fallback without opening a browser just to detect that.
+        if not getattr(GeminiWeb, "supports_planning", False):
+            return None
+        casting = local_casting(product, self.cfg, extra_notes)
+        brief = product_brief(product, casting, self.cfg)
+        request = planning.build_plan_request(product, casting, brief, self.cfg,
+                                              extra_notes)
+        self._event("planning_start", asin=asin)
+        try:
+            with GeminiWeb(self.cfg, headless=self.cfg.get("browser.headless", False)) as planner:
+                text = planner.plan_prompts(request, refs)
+            plan = planning.create_plan(text, asin=asin, input_digest=digest,
+                                        model_required=casting["model_required"])
+        except PipelineCancelled:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            planning.log_plan_fallback(asin, exc)
+            self._event("planning_fallback", asin=asin, error=str(exc)[:600])
+            return None
+        planning.save_plan(path, plan)
+        log.info("%s: Gemini prompt plan saved", asin)
+        self._event("planning_complete", asin=asin)
+        return plan
+
     def generate(self, asins: list[str], only_slots: list[str] | None = None,
                  extra_notes: str = "") -> dict[str, Any]:
         asins = self._asins(asins)
@@ -272,7 +311,9 @@ class Pipeline:
                     if product.scrape_status != "ok":
                         raise ValueError(product.scrape_error or "The current product scrape was unsuccessful")
                     refs = self._reference_files(asin)
-                    bundle, _ = build_bundle(product, self.asin_dir(asin), self.cfg, extra_notes=extra_notes)
+                    plan = self._ensure_plan(asin, product, refs, extra_notes)
+                    bundle, _ = build_bundle(product, self.asin_dir(asin), self.cfg,
+                                             extra_notes=extra_notes, plan=plan)
                     prepared = True
                     if self.dry_run:
                         manifest = self.load_manifest(asin)

@@ -1,7 +1,7 @@
 import { useState, type FormEvent } from "react";
 import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
-import { useApi, useResource } from "../context";
+import { useApi, useResource, useSession } from "../context";
 import { formatDate, parseAsins } from "../lib/api";
 import type { WatermarkRow, Health } from "../types";
 import {
@@ -18,6 +18,7 @@ import { JobsPanel } from "../components/Jobs";
 
 export function WatermarkPage() {
   const api = useApi(),
+    { output } = useSession(),
     queries = useQueryClient();
   const results = useResource<WatermarkRow[]>("/api/watermark/jobs", 10000),
     health = useResource<Health>("/api/health");
@@ -44,6 +45,7 @@ export function WatermarkPage() {
     try {
       const job = await api.post<{ jobId: string }>("/api/watermark/clean", {
         asins: parsed.asins,
+        out: output,
       });
       setMessage(
         `Cleanup queued as ${job.jobId}. Check the recorded result for each image below.`,

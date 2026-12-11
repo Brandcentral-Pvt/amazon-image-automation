@@ -108,6 +108,10 @@ studio:
   # Compose each panel from this listing's title, attributes, bullets, and
   # visible colour. Set false to use the static slot bodies as a fallback.
   dynamic_prompts: true
+  # Ask Gemini once, with every reference image plus listing data, for a JSON
+  # plan (invented model identity + all eight prompts). Invalid or failed
+  # planning falls back to local product-derived prompts.
+  gemini_planning: true
   panel_aspect: "3:4"
   panel_width: 1536
   panel_height: 2048

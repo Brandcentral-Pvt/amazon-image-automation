@@ -1,6 +1,8 @@
 import type { Connection, Envelope } from "../types";
 
 export const CONNECTION_KEY = "image-studio.connection.v1";
+export const OUTPUT_KEY = "image-studio.output.v1";
+const OUTPUT_FOLDER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const dashboardLocation =
   typeof window !== "undefined" ? window.location : undefined;
 export const DEFAULT_API_URL =
@@ -56,6 +58,36 @@ export function readConnection(): Connection | null {
 export function storeConnection(value: Connection | null) {
   if (value) sessionStorage.setItem(CONNECTION_KEY, JSON.stringify(value));
   else sessionStorage.removeItem(CONNECTION_KEY);
+}
+
+export function normalizeOutputFolder(value: string): string {
+  const text = value.trim();
+  if (!text) return "";
+  if (!OUTPUT_FOLDER.test(text) || text.endsWith(".") || text === "." || text === "..")
+    throw new Error(
+      "Output folder must be one name using letters, digits, dot, underscore or hyphen (maximum 64 characters).",
+    );
+  return text;
+}
+
+export function readOutputFolder(): string {
+  try {
+    return normalizeOutputFolder(localStorage.getItem(OUTPUT_KEY) || "");
+  } catch {
+    return "";
+  }
+}
+
+export function storeOutputFolder(value: string) {
+  const text = normalizeOutputFolder(value);
+  if (text) localStorage.setItem(OUTPUT_KEY, text);
+  else localStorage.removeItem(OUTPUT_KEY);
+  return text;
+}
+
+export function withOutputFolder(path: string, output: string): string {
+  if (!output) return path;
+  return `${path}${path.includes("?") ? "&" : "?"}out=${encodeURIComponent(output)}`;
 }
 
 function errorMessage(data: unknown, fallback: string): string {
