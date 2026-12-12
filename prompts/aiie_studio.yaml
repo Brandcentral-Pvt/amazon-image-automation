@@ -76,30 +76,29 @@ slots:
       must not cover important product details or appear to be part of the sold
       product. Use a distinct natural pose with complete product visibility.
 
-  - id: 07_usp_infographic
+  - id: 07_feature_highlight
     order: 7
-    title: Verified product features
-    file: 07_usp_infographic.png
+    title: Feature highlight
+    file: 07_feature_highlight.png
     allowed_text: true
-    intent: Label only facts supported by the listing or visible source details.
+    intent: Clean editorial feature callout — 3–5 verified attributes with minimal graphics.
     body: |
-      On a clean white layout, show the unchanged garment with a few concise,
-      readable feature labels supported by source photographs or explicit listing
-      specifications. Use only as many verified features as are available.
-      Do not infer fiber composition, sustainability, comfort, performance or
-      quality claims from appearance. Keep labels factual and product-specific.
+      Clean editorial feature callout panel on a neutral layout. Show the unchanged
+      product with 3–5 concise feature highlights drawn ONLY from verified listing
+      facts or visible source details. Use minimal supporting graphics — simple
+      lines, dots, or subtle callout markers. NO spec tables, NO measurement grids,
+      NO icon arrays. Keep labels factual and brief. Add no claim about material,
+      performance, safety, certification or quality beyond what is listed.
 
-  - id: 08_product_guide
+  - id: 08_detail_closeup
     order: 8
-    title: Verified size, fit or care guide
-    file: 08_product_guide.png
+    title: Detail close-up
+    file: 08_detail_closeup.png
     allowed_text: true
-    intent: One guide based on actual product information, with no invented data.
+    intent: Tight macro detail — texture, stitching, hardware, finish. No text or measurements.
     body: |
-      Choose exactly one supported guide: size if authentic measurements exist,
-      otherwise fit if specified, otherwise care if documented. Use illustrations
-      appropriate to this product, audience and age group. Do not invent numeric
-      measurements, placeholder measurement tables, fit claims or washing symbols.
-      If none of these guides has source support, show a single clear close-up
-      of a visible garment detail with a short factual label. Use a clean white
+      Tight macro detail shot — ONE focused close-up showing texture, stitching,
+      hardware, fabric hand-feel or finish. Use a clean, uncluttered composition.
+      NO text overlays, NO measurement graphics, NO callout lines, NO rulers or
+      scales. Product detail only.
       layout with readable typography and no unsupported instructions.

@@ -562,50 +562,33 @@ def slot_requirements(slot_id: str, brief: dict[str, Any], casting: dict[str, An
                 f"remains the clear focus. {guard}"
             )
 
-    if slot_id == "07_usp_infographic":
+    if slot_id == "07_feature_highlight":
         facts = brief["usp_facts"]
         if facts:
             fact_block = "\n".join(f"- {fact}" for fact in facts)
             return (
-                f"On a clean white layout, show the unchanged product ({subject}) with concise, "
-                f"readable feature labels taken only from these listing facts:\n{fact_block}\n"
-                f"Use only facts that are clearly supported, and use at most four labels. Add no "
-                f"other claim about material, performance, safety, certification or quality. {guard}"
+                f"Clean editorial feature callout panel on a neutral layout. Show the unchanged "
+                f"product ({subject}) with 3–5 concise feature highlights drawn ONLY from these "
+                f"listing facts:\n{fact_block}\n"
+                f"Use minimal supporting graphics — simple lines, dots, or subtle callout markers. "
+                f"NO spec tables, NO measurement grids, NO icon arrays. Keep labels factual and brief. "
+                f"Add no claim about material, performance, safety, certification or quality beyond what "
+                f"is listed. {guard}"
             )
         return (
-            f"On a clean white layout, show the unchanged product ({subject}) from a clear "
-            f"supported angle. The listing provides no verified feature statements, so use at "
-            f"most one factual label naming the product and add no other claim about material, "
-            f"performance, safety, certification or quality. {guard}"
+            f"Clean editorial feature callout panel on a neutral layout. Show the unchanged "
+            f"product ({subject}) from a clear supported angle. The listing provides no verified "
+            f"feature statements, so use at most one factual label naming the product. "
+            f"NO spec tables, NO icon arrays. {guard}"
         )
 
-    # 08_product_guide: only product-relevant guide data, never package
-    # dimensions or a raw weight alone.
-    guide_key = re.compile(r"(capacity|volume|size|chest|waist|length|diameter|"
-                           r"thickness|fit)", re.I)
-    options: list[str] = []
-    seen_values: list[str] = []
-    for item in brief["measurements"][:4]:
-        if not guide_key.search(item["label"]):
-            continue
-        value = item["value"].lower()
-        if any(value in seen or seen in value for seen in seen_values):
-            continue
-        seen_values.append(value)
-        options.append(f"{item['label']}: {item['value']}")
-    if brief["details"].get("fit"):
-        fit = brief["details"]["fit"]
-        if not any(fit.lower() in seen or seen in fit.lower() for seen in seen_values):
-            options.append("fit: " + fit)
-    if brief["care"]:
-        options.append("care: " + "; ".join(brief["care"][:3]))
-    if options:
+    # 08_detail_closeup: tight macro detail shot — texture, stitching, hardware, finish
+    if slot_id == "08_detail_closeup":
         return (
-            f"Choose exactly one guide for {subject} from this listing data: "
-            f"{'; '.join(options)}. If none is usable, show one clear close-up of a visible "
-            f"product detail with a short factual label. Use a clean white layout with "
-            f"readable typography. Do not invent numeric measurements, placeholder measurement "
-            f"tables, fit claims or washing symbols. {guard}"
+            f"Tight macro detail shot of {subject} — ONE focused close-up showing texture, "
+            f"stitching, hardware, fabric hand-feel or finish. Use a clean, uncluttered composition. "
+            f"NO text overlays, NO measurement graphics, NO callout lines, NO rulers or scales. "
+            f"Product detail only. {guard}"
         )
     return (
         f"The listing provides no size, fit, measurement or care data for {subject}. Show "

@@ -23,8 +23,8 @@ HARD_GOODS = {
     "04_craft_story": "Show the entire product in a clean commercial setting that highlights visible materials and finish. No people, macro crops, manufacturing claims or invented workshop processes.",
     "05_lifestyle": "Show the product in a realistic, relevant everyday setting. Keep the whole product clearly visible. No people or invented functionality.",
     "06_styling_lookbook": "Create one editorial product arrangement with a distinct supported camera angle and restrained complementary props. The exact product remains the clear focus.",
-    "07_usp_infographic": "Show only features explicitly supported by supplied specifications or visible reference details. If labels are used, keep them concise and factual. Do not invent material, performance or safety claims.",
-    "08_product_guide": "Provide one useful product detail or care/use guide supported by the references and listing. Omit measurements, instructions and claims absent from the source. A single visible detail close-up is permitted.",
+    "07_feature_highlight": "Clean editorial feature callout — highlight 3–5 key product attributes (material, construction, fit, versatility) with minimal supporting graphics. NO spec tables, NO measurement grids, NO icon arrays. Keep labels concise and factual.",
+    "08_detail_closeup": "Tight macro detail shot — one focused close-up showing texture, stitching, hardware, fabric hand-feel or finish. NO text overlays, NO measurement graphics, NO callout lines. Product detail only.",
 }
 
 

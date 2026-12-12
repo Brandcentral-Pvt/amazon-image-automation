@@ -7,6 +7,7 @@ from typing import Any
 
 from .config import Config
 from .models import ProductData
+from .product_brief import _contexts
 
 CAST_VERSION = 5
 
@@ -159,8 +160,65 @@ def local_casting(product: ProductData, cfg: Config | None = None,
             "detail. The first successful panel that shows the model fixes this identity; "
             "preserve the same face, hair, skin tone, build and body proportions in every "
             "later panel. Natural appearance and age-appropriate everyday clothing and poses.")
-    background = ("one neutral stone architectural interior, soft daylight and consistent camera perspective"
-                  if not ethnic else "one sandstone heritage courtyard, soft daylight and consistent perspective")
+
+    # Derive background from product contexts (occasion/use setting) for relevance
+    kind = "apparel" if apparel else "other"
+    product_type = re.search(r"\b(kurt[ai]|saree|sari|lehenga|salwar|sherwani|shirt|trousers|blazer|dress|leggings?|joggers?|shorts|sportswear|activewear|bottle|flask|kettle|mug|cookware|backpack|bag|headphone|earbud|lamp|towel|shoes|watch|jewellery|tool|garden|pet)\b", text)
+    product_type_str = product_type.group(1) if product_type else "product"
+    contexts = _contexts(kind, product_type_str, text)
+    primary_context = contexts[0] if contexts else "a clean neutral interior"
+
+    # Map context to a cohesive background family description
+    background_map = {
+        "festive": "one warm heritage courtyard with soft golden daylight and carved stone details",
+        "daytime celebration": "one sunlit garden pavilion with light fabric drapes and natural greenery",
+        "elegant evening": "one refined indoor salon with warm ambient lighting and subtle architectural moulding",
+        "playroom": "one bright airy playroom with pastel walls and soft natural light",
+        "garden": "one sunny garden setting with flowering plants and dappled shade",
+        "family outing": "one casual outdoor park scene with natural daylight",
+        "office": "one modern workspace with clean lines and cool daylight",
+        "commute": "one urban transit interior with soft window light",
+        "smart-casual": "one contemporary city cafe with warm ambient lighting",
+        "garden party": "one outdoor garden party setup with string lights and floral arrangements",
+        "park": "one open park with green lawn and soft morning light",
+        "gym": "one bright fitness studio with mirrored walls and clean equipment",
+        "casual weekend": "one relaxed living room with natural light and comfortable furnishings",
+        "everyday indoor": "one cosy home interior with warm daylight and lived-in details",
+        "outdoor": "one bright outdoor urban setting with natural daylight",
+        "city": "one contemporary city street scene with soft daylight",
+        "gym setting": "one bright gym studio with rubber flooring and natural light",
+        "office desk": "one tidy modern desk setup with cool window light",
+        "travel": "one travel-ready hotel interior with soft lighting",
+        "kitchen counter": "one clean modern kitchen counter with warm under-cabinet lighting",
+        "breakfast table": "one sunlit breakfast table with natural morning light",
+        "commuter": "one commuter train interior with soft window light",
+        "desk": "one tidy workstation with clean lighting",
+        "living room": "one calm modern living room with warm ambient light",
+        "bedroom": "one serene bedroom with soft natural light",
+        "utility": "one clean utility area with bright lighting",
+        "playroom": "one bright colourful playroom with natural light",
+        "entryway": "one home entryway with natural light from a door",
+        "urban outdoor": "one urban outdoor setting with soft daylight",
+        "dressing table": "one clean vanity setup with soft flattering light",
+        "studio surface": "one neutral studio surface with even diffused lighting",
+        "workshop": "one tidy workshop bench with task lighting",
+        "balcony": "one sunny balcony with potted plants and city view",
+        "home interior": "one clean home interior with natural light",
+        "default": "one neutral stone architectural interior, soft daylight and consistent camera perspective",
+    }
+
+    # Match primary context to background
+    bg_key = "default"
+    ctx_lower = primary_context.lower()
+    for key in background_map:
+        if key in ctx_lower:
+            bg_key = key
+            break
+
+    background = background_map[bg_key]
+    if ethnic and bg_key == "default":
+        background = "one sandstone heritage courtyard, soft daylight and consistent perspective"
+
     return {"product_category": "apparel" if apparel else "other", "audience": audience,
             "age_group": age, "fashion_segment": "Ethnic" if ethnic else "General",
             "model_required": apparel, "model_identity": identity, "model_card": model_card,

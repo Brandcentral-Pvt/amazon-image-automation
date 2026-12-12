@@ -20,7 +20,7 @@ from .utils import read_json, write_json
 GALLERY_VERSION = 5
 DEFAULT_EXCLUDED = {"SYSTEM TASK CODE"}
 SLOT_IDS = ["01_hero_white", "02_back_view", "03_side_view", "04_craft_story",
-            "05_lifestyle", "06_styling_lookbook", "07_usp_infographic", "08_product_guide"]
+            "05_lifestyle", "06_styling_lookbook", "07_feature_highlight", "08_detail_closeup"]
 
 
 @dataclass(frozen=True)

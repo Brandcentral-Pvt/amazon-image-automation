@@ -122,7 +122,7 @@ def test_chatgpt_plan_is_provider_bound_and_prompt_uses_plan(pipeline_config, tm
                 '"panels":[' + ",".join(
                     '{"slot_id":"%s","prompt":"Show the exact shirt in a clear supported view with no invented details."}' % sid
                     for sid in ("01_hero_white", "02_back_view", "03_side_view", "04_craft_story",
-                                "05_lifestyle", "06_styling_lookbook", "07_usp_infographic", "08_product_guide")) + ']}'
+                                "05_lifestyle", "06_styling_lookbook", "07_feature_highlight", "08_detail_closeup")) + ']}'
     digest = "a" * 64
     plan = create_plan(plan_text, asin=product.asin, input_digest=digest,
                        model_required=True, provider="chatgpt")

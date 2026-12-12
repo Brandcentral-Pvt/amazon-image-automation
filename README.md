@@ -18,8 +18,8 @@ Each ASIN has eight canonical slots. The defaults are **1536 × 2048 pixels, 3:4
 | `04_craft_story` | Material, construction, or product detail |
 | `05_lifestyle` | Appropriate use setting |
 | `06_styling_lookbook` | Styling or a complementary product presentation |
-| `07_usp_infographic` | Supported product benefits |
-| `08_product_guide` | Product guidance grounded in supplied facts |
+| `07_feature_highlight` | Editorial feature callout — 3–5 verified attributes, minimal graphics |
+| `08_detail_closeup` | Tight macro detail — texture, stitching, hardware, finish |
 
 With `studio.model_policy: fresh`, apparel prompts request a newly cast, age-appropriate model whose identity is invented locally and deterministically from the ASIN: the same listing always resumes with the same face, hair, skin tone and build, while different listings receive different models. The identity is never derived from a person in the source photographs. The first successful model-bearing panel (the hero, by default) anchors that identity, and every remaining model panel is generated with the anchor attached as a reference. `preserve_reference` requests the person already visible in the references instead. Product-only categories request no people. Seller corrections can be supplied under `casting.overrides.<ASIN>` for `audience`, `age_group`, `model_required`, and `background_family`. These are prompt instructions, not a face-recognition or product-fidelity guarantee.
 

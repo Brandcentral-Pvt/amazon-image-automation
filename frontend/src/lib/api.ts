@@ -303,6 +303,6 @@ export const SLOT_LABELS = [
   ["04_craft_story", "Craft story"],
   ["05_lifestyle", "Lifestyle"],
   ["06_styling_lookbook", "Styling lookbook"],
-  ["07_usp_infographic", "Feature showcase"],
-  ["08_product_guide", "Product detail"],
+  ["07_feature_highlight", "Feature highlight"],
+  ["08_detail_closeup", "Detail close-up"],
 ] as const;

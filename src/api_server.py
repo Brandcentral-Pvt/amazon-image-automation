@@ -331,22 +331,28 @@ def _slots(cfg: Config, asin: str) -> list[dict]:
 
 def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
     rows = {}
-    for row in _tracking_rows(cfg):
-        try:
-            rows[normalize_asin(row.get("asin", ""))] = row
-        except ValueError:
-            continue
+    # Only discover ASINs that actually exist in the scoped output folder
     root = cfg.out_root().resolve()
     if root.exists():
         for directory in root.iterdir():
             if directory.is_dir() and ASIN_PATTERN.fullmatch(directory.name) and not directory.is_symlink():
-                rows.setdefault(directory.name, {})
+                rows[directory.name] = {}
+    # Supplement with tracking CSV metadata (only for ASINs that exist in this folder)
+    for row in _tracking_rows(cfg):
+        try:
+            asin = normalize_asin(row.get("asin", ""))
+        except ValueError:
+            continue
+        if asin in rows:
+            rows[asin] = row
     active = {}
     latest_jobs = {}
     for job in manager.store.records():
         if str((job.get("payload") or {}).get("out", "") or "") != cfg.out_folder:
             continue
         for asin in job["asins"]:
+            if asin not in rows:
+                continue  # Only include jobs for ASINs in this folder
             rows.setdefault(asin, {})
             latest_jobs.setdefault(asin, job)
             if job["status"] in UNFINISHED and asin not in active:
