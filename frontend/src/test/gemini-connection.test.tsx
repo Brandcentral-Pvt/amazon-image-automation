@@ -110,3 +110,30 @@ it("disables generation while Gemini is disconnected and offers connection contr
   expect(screen.getByRole("button", { name: "Queue image generation" })).toBeDisabled();
   expect(screen.getByText(/Connect Gemini above before queueing images/)).toBeInTheDocument();
 });
+
+it("labels the connection for ChatGPT and blocks queueing while it is signed out", async () => {
+  const signedOut: GeminiConnection = {
+    ...disconnected,
+    provider: "chatgpt",
+    providerLabel: "ChatGPT",
+    state: "needs_login",
+    detail: "ChatGPT is signed out in the saved Chrome profile.",
+    browserConnected: true,
+    profileSaved: true,
+  };
+  vi.stubGlobal("fetch", vi.fn((path: string) => Promise.resolve(
+    reply(
+      path.endsWith("/api/gemini/connection")
+        ? signedOut
+        : path.endsWith("/api/settings")
+          ? { generation: { provider: "chatgpt" } }
+          : [],
+    ),
+  )));
+  mount(<GenerationPage />);
+  expect(await screen.findByRole("heading", { name: "ChatGPT connection" })).toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Check ChatGPT login" })).toBeEnabled();
+  expect(screen.queryByText(/Gemini/)).not.toBeInTheDocument();
+  expect(screen.getByRole("button", { name: "Queue image generation" })).toBeDisabled();
+  expect(screen.getByText(/Connect ChatGPT above before queueing images/)).toBeInTheDocument();
+});

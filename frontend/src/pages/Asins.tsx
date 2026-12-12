@@ -16,6 +16,9 @@ import {
   RefreshButton,
 } from "../components/Common";
 import { ImageCard } from "../components/Images";
+import { AsinInput } from "../components/AsinInput";
+import { DownloadZipButton } from "../components/Downloads";
+import { PlanPanel } from "../components/PlanPanel";
 
 export function AsinsPage() {
   const api = useApi(),
@@ -71,6 +74,9 @@ export function AsinsPage() {
   const statuses = [
     ...new Set((result.data || []).map((item) => item.status)),
   ].sort();
+  const withImages = rows
+    .filter((item) => item.slotsCompleted > 0)
+    .map((item) => item.asin);
   return (
     <>
       <Heading
@@ -80,24 +86,17 @@ export function AsinsPage() {
       />
       <Panel title="Add products">
         <form onSubmit={add} className="asin-add">
-          <label className="grow">
-            ASINs or Amazon product URLs
-            <textarea
-              rows={2}
-              value={input}
-              onChange={(e) => setInput(e.target.value)}
-              placeholder="One ASIN per line, or paste a comma-separated list"
-              required
-              spellCheck={false}
-            />
-            <span className="field-help">
-              Duplicate ASINs are removed. Existing products can be scraped
-              again.
-            </span>
-          </label>
+          <AsinInput
+            label="ASINs or Amazon product URLs"
+            value={input}
+            onChange={setInput}
+            rows={2}
+            placeholder="One ASIN per line, or paste a comma-separated list…"
+            help="Type or paste ASINs, or import a .txt or .csv list. Duplicates are removed."
+          />
           <button className="button primary" disabled={busy} type="submit">
-            <Plus size={16} />
-            {busy ? "Queueing..." : "Add and scrape"}
+            <Plus size={16} aria-hidden="true" />
+            {busy ? "Queueing…" : "Add and scrape"}
           </button>
         </form>
         <ErrorNotice error={error} />
@@ -138,13 +137,26 @@ export function AsinsPage() {
               </option>
             ))}
           </select>
-          {selected.length > 0 && (
-            <Link
-              className="button primary small"
-              to={`/generation?asins=${encodeURIComponent(selected.join(","))}`}
-            >
-              Generate selected ({selected.length})
-            </Link>
+          {selected.length > 0 ? (
+            <>
+              <Link
+                className="button primary small"
+                to={`/generation?asins=${encodeURIComponent(selected.join(","))}`}
+              >
+                Generate selected ({selected.length})
+              </Link>
+              <DownloadZipButton
+                asins={selected.slice(0, 200)}
+                label={`Download selected (${Math.min(selected.length, 200)})`}
+              />
+            </>
+          ) : (
+            withImages.length > 0 && (
+              <DownloadZipButton
+                asins={withImages.slice(0, 200)}
+                label={`Download all images (${Math.min(withImages.length, 200)} products)`}
+              />
+            )
           )}
         </div>
         <ErrorNotice
@@ -331,6 +343,7 @@ export function AsinDetail() {
       {product.data?.lastError && (
         <ErrorNotice error={product.data.lastError} />
       )}
+      <PlanPanel asin={asin} />
       <SlotWorkspace
         asin={asin}
         slots={slots.data || []}
@@ -368,6 +381,9 @@ export function SlotWorkspace({
   const available = slots.filter(
     (slot) => slot.imageUrl && slot.status === "completed",
   );
+  const approvedCount = available.filter(
+    (slot) => (slot.reviewStatus || slot.review?.status) === "approved",
+  ).length;
   const targetIds = selected.filter((id) =>
     available.some((slot) => slot.id === id),
   );
@@ -451,6 +467,26 @@ export function SlotWorkspace({
                 : `All ${available.length} available images`}
             </span>
             <div className="row wrap">
+              {available.length > 0 && (
+                <DownloadZipButton
+                  asins={[asin]}
+                  slotIds={targetIds.length ? targetIds : undefined}
+                  className="button secondary"
+                  label={
+                    targetIds.length
+                      ? `Download selected (${targetIds.length})`
+                      : `Download all (${available.length})`
+                  }
+                />
+              )}
+              {approvedCount > 0 && !targetIds.length && (
+                <DownloadZipButton
+                  asins={[asin]}
+                  approvedOnly
+                  className="button secondary"
+                  label={`Download approved (${approvedCount})`}
+                />
+              )}
               <button
                 className="button secondary"
                 onClick={() => void review(false)}

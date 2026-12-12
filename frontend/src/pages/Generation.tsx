@@ -5,6 +5,7 @@ import { Play } from "lucide-react";
 import { useApi, useResource, useSession } from "../context";
 import type { GeminiConnection, Settings } from "../types";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
+import { AsinInput } from "../components/AsinInput";
 import { parseAsins, SLOT_LABELS } from "../lib/api";
 import { ErrorNotice, Heading, Notice, Panel } from "../components/Common";
 import { JobsPanel } from "../components/Jobs";
@@ -24,7 +25,9 @@ export function GenerationPage() {
     [message, setMessage] = useState("");
   const [error, setError] = useState<unknown>();
   const provider = settings.data?.generation?.provider || "gemini";
-  const providerUnavailable = provider === "gemini" && Boolean(
+  const providerLabel = provider === "chatgpt" ? "ChatGPT" : "Gemini";
+  // Either provider needs its signed-in editor verified in the saved Chrome.
+  const providerUnavailable = Boolean(
     gemini.data && typeof gemini.data.state === "string" && gemini.data.state !== "ready",
   );
   async function submit(event: FormEvent) {
@@ -32,7 +35,7 @@ export function GenerationPage() {
     setError(null);
     setMessage("");
     if (providerUnavailable) {
-      setError(new Error("Connect Gemini and verify its prompt editor before starting generation."));
+      setError(new Error(`Connect ${providerLabel} and verify its prompt editor before starting generation.`));
       return;
     }
     const parsed = parseAsins(asins);
@@ -74,9 +77,8 @@ export function GenerationPage() {
         title="Build the product image set"
         description="Use scraped references. Completed images are reused unless you choose to replace them."
       />
-      {provider === "gemini" ? (
-        <GeminiConnectionPanel compact />
-      ) : (
+      <GeminiConnectionPanel compact provider={provider} />
+      {provider === "chatgpt" && (
         <Notice>
           ChatGPT website mode requires chatgpt.com to be signed in within the
           Chrome profile attached to the local CDP session. Browser reachability
@@ -86,17 +88,13 @@ export function GenerationPage() {
       <Panel title="New generation job">
         <form onSubmit={submit}>
           <div className="form-grid">
-            <label>
-              ASINs
-              <textarea
-                rows={3}
-                value={asins}
-                onChange={(e) => setAsins(e.target.value)}
-                placeholder="Paste ASINs that have collected references"
-                required
-                spellCheck={false}
-              />
-            </label>
+            <AsinInput
+              label="ASINs"
+              value={asins}
+              onChange={setAsins}
+              placeholder="Paste ASINs that have collected references…"
+              help="Type or paste scraped ASINs, or import a .txt or .csv list."
+            />
             <label>
               Creative notes
               <textarea
@@ -156,7 +154,7 @@ export function GenerationPage() {
           <div className="form-footer">
             <p className="muted small-text">
               {providerUnavailable
-                ? "Connect Gemini above before queueing images. Your Google session stays in the saved Chrome profile."
+                ? `Connect ${providerLabel} above before queueing images. Your ${provider === "chatgpt" ? "ChatGPT" : "Google"} session stays in the saved Chrome profile.`
                 : provider === "chatgpt"
                   ? "Generation uses the signed-in ChatGPT website in the saved Chrome profile. Keep Chrome open while jobs run."
                   : "Generation uses your saved Gemini Chrome profile. Keep Chrome open while jobs run."}

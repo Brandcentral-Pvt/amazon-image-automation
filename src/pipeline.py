@@ -283,10 +283,17 @@ class Pipeline:
         brief = product_brief(product, casting, self.cfg)
         request = planning.build_plan_request(product, casting, brief, self.cfg,
                                               extra_notes)
+        # The driver rejects more attachments than the provider limit, which
+        # used to turn every larger gallery into a silent local fallback.
+        limit = int(self.cfg.get(f"{provider}.max_reference_images", 6))
+        plan_refs = refs[:limit]
+        if len(plan_refs) < len(refs):
+            log.info("%s: planning with the first %d of %d references (%s.max_reference_images)",
+                     asin, len(plan_refs), len(refs), provider)
         self._event("planning_start", asin=asin, provider=provider)
         try:
             with driver_class(self.cfg, headless=self.cfg.get("browser.headless", False)) as planner:
-                text = planner.plan_prompts(request, refs)
+                text = planner.plan_prompts(request, plan_refs)
             plan = planning.create_plan(text, asin=asin, input_digest=digest,
                                         model_required=casting["model_required"],
                                         provider=provider)
@@ -599,7 +606,7 @@ class Pipeline:
         client.begin_batch(reference_images=batch_refs)
         client.set_completed_images(accepted)
         retries = int(self.cfg.get("gemini.slot_retries", 2))
-        ok, failed, unsafe = cached, 0, False
+        ok, failed, stop_reason = cached, 0, ""
         anchor_blocked = False
         for index, item in enumerate(pending):
             self._checkpoint()
@@ -627,8 +634,8 @@ class Pipeline:
                 client.restart_batch(reference_images=batch_refs)
                 client.set_completed_images(accepted)
                 restarted = True
-            if unsafe:
-                last_error = RuntimeError("Batch stopped after ambiguous Gemini submission; inspect the live chat before retrying")
+            if stop_reason:
+                last_error = RuntimeError(stop_reason)
             else:
                 for attempt in range(1, retries + 2):
                     try:
@@ -661,7 +668,12 @@ class Pipeline:
                         last_error = exc
                         log.error("%s %s attempt %s: %s", asin, sid, attempt, exc)
                         if getattr(exc, "unsafe_to_retry", False):
-                            unsafe = True
+                            stop_reason = ("Batch stopped after ambiguous Gemini submission; "
+                                           "inspect the live chat before retrying")
+                            break
+                        if getattr(exc, "stops_batch", False):
+                            # A plan allowance cannot clear between slots or retries.
+                            stop_reason = f"Batch stopped: {exc}"
                             break
             if last_error is not None:
                 record.update(status="failed", error=str(last_error)[:600], attempts=attempt, at=utc_now())

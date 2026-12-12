@@ -29,7 +29,7 @@ The historic prompt gallery is optional and disabled by default (`gallery.enable
 
 With `studio.dynamic_prompts: true` (the default), each panel body is composed from the scraped listing instead of a static slot template. `src/product_brief.py` deterministically extracts the visible product type, main colour, materials, pattern/finish, garment details (neckline, sleeves, length, fit, closure, pockets), verified feature bullets, measurements, care data, and a suitable use context. Other sellable colour variants are not treated as the product shown in the gallery.
 
-The brief is recorded in `prompts/prompts.json` for audit and embedded into each prompt as data. Slot 07 labels only the sourced feature facts; slot 08 chooses one sourced size/fit/care guide and otherwise falls back to a visible detail close-up. With `studio.ai_planning: true` (default), the selected signed-in website model also proposes a structured plan; its result is validated and cached per ASIN, references, provider, and notes. Invalid/unavailable plans fall back to local prompts. Set `studio.ai_planning: false` to use only the deterministic local planner; set `studio.dynamic_prompts: false` to fall back to static slot bodies. Neither approach replaces manual review for product fidelity, text accuracy, or marketplace compliance.
+The brief is recorded in `prompts/prompts.json` for audit and embedded into each prompt as data. Slot 07 labels only the sourced feature facts; slot 08 chooses one sourced size/fit/care guide and otherwise falls back to a visible detail close-up. With `studio.ai_planning: true` (default), the selected signed-in website model also proposes a structured plan; its result is validated and cached per ASIN, references, provider, and notes. The planner receives at most `<provider>.max_reference_images` photographs (the first ones in gallery order); raise that setting if the plan should see a larger gallery. Invalid/unavailable plans fall back to local prompts, and `prompts/prompts.json` records `planned_by` so you can tell which planner produced a bundle. Set `studio.ai_planning: false` to use only the deterministic local planner; set `studio.dynamic_prompts: false` to fall back to static slot bodies. Neither approach replaces manual review for product fidelity, text accuracy, or marketplace compliance.
 
 ## Install
 
@@ -175,9 +175,17 @@ explicit mode-selection logic.
 
 ### ChatGPT website provider
 
-Set `generation.provider: chatgpt` in `config.yaml`, or choose **ChatGPT** under **Settings > Generation provider**. This selects browser automation of `https://chatgpt.com/`; it does not call an OpenAI endpoint and does not use an API key. Sign in to ChatGPT in the same dedicated Chrome profile that exposes the configured loopback CDP endpoint (`gemini.cdp_url`). The existing `login` / `browser-start` commands manage that profile; sign in to both sites in normal Chrome before closing the profile and starting its saved CDP session.
+Set `generation.provider: chatgpt` in `config.yaml`, or choose **ChatGPT** under **Settings > Generation provider**. This selects browser automation of `https://chatgpt.com/`; it does not call an OpenAI endpoint and does not use an API key. Sign in to ChatGPT in the same dedicated Chrome profile that exposes the configured loopback CDP endpoint (`gemini.cdp_url`; the profile directory and endpoint are still configured under `gemini.*` for both providers).
 
-The ChatGPT driver opens a separate ChatGPT tab, checks for the composer, attaches and verifies the reference set, submits once, and captures the latest assistant image. It runs sequentially and starts a fresh conversation for each prompt. The optional prompt planner uses the same signed-in ChatGPT website to produce JSON for all eight panels; every planned body is wrapped with local source-of-truth, audience, slot, text, and output requirements. Planner failures fall back to deterministic local prompts. The final image is normalized to the configured PNG dimensions and still passes the standard duplicate, reference-echo, provenance, and manual-review workflow.
+With this provider selected, `python run.py login`, `python run.py browser-start`, `python run.py auto` and the dashboard's connection panel open `chatgpt.url` instead of Gemini:
+
+1. Close any Chrome window that is using the dedicated profile, then run `python run.py login` and sign in to ChatGPT in the normal Chrome window that opens.
+2. Close that window and run `python run.py browser-start`.
+3. Run `python run.py health --deep`. It reports `needs_login` while chatgpt.com still shows **Log in** / **Sign up**, because the signed-out site displays a prompt box too. Generation refuses to start in that state.
+
+**Plan requirement.** Every request re-uploads the reference photos, so one ASIN needs up to `chatgpt.max_reference_images` uploads for planning plus the same again for each of the eight panels (about 54 uploads at the default of 6), and eight image generations. A Free ChatGPT account cannot do this: its daily upload allowance ran out after fewer than ten photos in testing, after which the attach menu shows "Get Plus for more uploads / Or wait 23 hours to upload again". Use an account whose plan covers that volume. When the allowance is used up the driver reports it within a few seconds, and the batch stops with that reason on every remaining slot instead of retrying each one.
+
+The ChatGPT driver opens a separate ChatGPT tab, loads a new empty conversation for each prompt, checks that the session is signed in, attaches and verifies the reference set, submits once, and captures the image of the newest reply. It runs sequentially. chatgpt.com serves different page markup to different sessions; the driver recognises the signed-in layout, the signed-out layout, and the older markup, and it dismisses the occasional "Which option do you prefer?" comparison screen with **Skip** so the reply can be read. The optional prompt planner uses the same signed-in ChatGPT website to produce JSON for all eight panels; every planned body is wrapped with local source-of-truth, audience, slot, text, and output requirements. Planner failures fall back to deterministic local prompts. The final image is normalized to the configured PNG dimensions and still passes the standard duplicate, reference-echo, provenance, and manual-review workflow.
 
 ChatGPT's web interface, login, image entitlement, image ratio choices, and generated-image DOM are controlled by OpenAI and can change. The current selectors are configurable under `chatgpt.selectors`. A visible composer is only a basic preflight, not proof of image-generation access. Run a small authenticated test batch, inspect the saved images and local logs, and update selectors as needed before production use. An ambiguous submission is not automatically resent. The browser's saved session remains local; the application does not read or store the ChatGPT password or cookies.
 
@@ -234,6 +242,18 @@ python run.py generate --asins "B0DEMO1234,B0DEMO5678" --limit 2
 ```
 
 The ASINs shown here are examples. Replace them with real product ASINs.
+
+### Batch or seller folders (`--out`)
+
+Add `--out <folder>` to keep a batch or seller separate. Everything for that run is read from and written to `output/<folder>/<ASIN>/` instead of `output/<ASIN>/`:
+
+```sh
+python run.py all --asins data/seller-a.txt --out seller-a
+python run.py generate --asin B0DEMO1234 --out seller-a
+python run.py status --asin B0DEMO1234 --out seller-a
+```
+
+Use the same `--out` value for `scrape`, `generate`, `clean` and `status`, because each folder has its own product data, references and manifest. The name must be a single folder (letters, digits, dot, underscore or hyphen, at most 64 characters); paths such as `../x` or `a/b` are rejected. In the dashboard, the **Output** box in the top bar selects the same folder for every page and every job it queues.
 
 `scrape` collects product facts and the currently selected gallery, validates downloaded image contents, and atomically refreshes the base image set. It stops a CAPTCHA attempt with an explicit failure. Scraping uses the `browser` profile settings, while generation uses the provider selected in `generation.provider` and its matching settings. Marketplace localization follows the page and browser session; postal-code selection is not automated.
 
@@ -372,7 +392,7 @@ Standalone cleanup operates on manifest-recorded images, updates their technical
 
 ## Output and tracking
 
-Each `output/<ASIN>/` directory contains:
+Each `output/<ASIN>/` directory (or `output/<folder>/<ASIN>/` with `--out <folder>`) contains:
 
 | Path | Content |
 |---|---|

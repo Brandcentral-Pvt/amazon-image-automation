@@ -137,6 +137,49 @@ def test_build_bundle_wraps_each_planned_body_with_the_fidelity_contract(pipelin
     assert "A tall woman with warm brown skin" in document["casting"]["model_card"]
 
 
+def test_planning_caps_references_to_the_provider_limit(pipeline_config, monkeypatch):
+    """A gallery larger than the upload limit must still reach the planner."""
+    from PIL import Image
+
+    from src.pipeline import Pipeline
+
+    product = ProductData(asin="B0PLAN0005", title="Women's cotton kurti",
+                          category="Clothing", scrape_status="ok")
+    directory = pipeline_config.asin_dir(product.asin)
+    (directory / "base_images").mkdir(parents=True)
+    refs = []
+    for index in range(8):
+        path = directory / "base_images" / f"{index + 1:02d}.jpg"
+        Image.new("RGB", (600, 800), (index * 30, 40, 90)).save(path)
+        refs.append(path)
+    uploads = []
+
+    class Planner:
+        supports_planning = True
+
+        def __init__(self, cfg, **_kwargs):
+            self.limit = int(cfg.get("gemini.max_reference_images"))
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_args):
+            pass
+
+        def plan_prompts(self, _request, reference_images):
+            # The real drivers refuse an oversized attachment set.
+            if len(reference_images) > self.limit:
+                raise RuntimeError("references exceed the configured limit")
+            uploads.append(list(reference_images))
+            return json.dumps(sample_plan())
+
+    monkeypatch.setattr("src.pipeline.get_driver", lambda _cfg: Planner)
+    plan = Pipeline(pipeline_config)._ensure_plan(product.asin, product, refs, "")
+    assert plan is not None and plan["provider"] == "gemini"
+    assert uploads == [refs[:6]]
+    assert planning.plan_path(directory).is_file()
+
+
 def test_hard_goods_plan_keeps_product_only_model_card(pipeline_config):
     product = ProductData(asin="B0PLAN0004", title="Steel water bottle",
                           category="Kitchen", scrape_status="ok")

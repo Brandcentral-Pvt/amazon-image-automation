@@ -207,6 +207,77 @@ class APIContracts(unittest.TestCase):
                                               json={"asins": [ASIN], "out": bad},
                                               headers=self.headers).status_code, 422)
 
+    def test_output_folder_can_be_created_listed_and_cannot_escape(self):
+        self.bundle()
+        self.assertEqual(self.client.post("/api/outputs", json={"name": "seller-b"}).status_code, 401)
+        created = self.client.post("/api/outputs", json={"name": "seller-b"}, headers=self.headers)
+        self.assertEqual(created.status_code, 201, created.text)
+        self.assertTrue((self.output / "seller-b").is_dir())
+        data = created.json()["data"]
+        self.assertEqual((data["created"], data["folders"]), ("seller-b", ["seller-b"]))
+        # One product lives in the default folder, none in the new one yet.
+        self.assertEqual(data["defaultProducts"], 1)
+        self.assertEqual(data["details"], [{"name": "seller-b", "products": 0}])
+        again = self.client.post("/api/outputs", json={"name": "seller-b"}, headers=self.headers)
+        self.assertEqual(again.status_code, 201)
+        self.assertIn("already exists", again.json()["message"])
+        for bad in ("../escape", "a/b", "a\\b", "CON", ".hidden", "", "B012345678"):
+            response = self.client.post("/api/outputs", json={"name": bad}, headers=self.headers)
+            self.assertEqual(response.status_code, 422, bad)
+        self.assertFalse((self.root / "escape").exists())
+
+    def test_download_packs_only_current_completed_images(self):
+        import io
+        import zipfile
+
+        directory = self.bundle()
+        self.assertEqual(self.client.post("/api/download", json={"asins": [ASIN]}).status_code, 401)
+        response = self.client.post("/api/download", json={"asins": [ASIN]}, headers=self.headers)
+        self.assertEqual(response.status_code, 200, response.text)
+        self.assertEqual(response.headers["content-type"], "application/zip")
+        self.assertIn(f"images-{ASIN}.zip", response.headers["content-disposition"])
+        with zipfile.ZipFile(io.BytesIO(response.content)) as bundle:
+            self.assertEqual(sorted(bundle.namelist()), [f"{ASIN}/{slot}.png" for slot in SLOT_IDS])
+            first = bundle.read(f"{ASIN}/{SLOT_IDS[0]}.png")
+        self.assertEqual(first, (directory / "generated" / f"{SLOT_IDS[0]}.png").read_bytes())
+
+        chosen = self.client.post("/api/download", headers=self.headers,
+                                  json={"asins": [ASIN], "slotIds": [SLOT_IDS[1], SLOT_IDS[4]]})
+        with zipfile.ZipFile(io.BytesIO(chosen.content)) as bundle:
+            self.assertEqual(sorted(bundle.namelist()),
+                             [f"{ASIN}/{SLOT_IDS[1]}.png", f"{ASIN}/{SLOT_IDS[4]}.png"])
+
+        # Nothing is approved yet, and a file changed after validation is never shipped.
+        none = self.client.post("/api/download", headers=self.headers,
+                                json={"asins": [ASIN], "approvedOnly": True})
+        self.assertEqual(none.status_code, 404)
+        self.assertIn("No approved images", none.json()["error"])
+        self.client.post(f"/api/asins/{ASIN}/review", headers=self.headers,
+                         json={"approved": True, "slot_ids": [SLOT_IDS[0]]})
+        approved = self.client.post("/api/download", headers=self.headers,
+                                    json={"asins": [ASIN], "approvedOnly": True})
+        with zipfile.ZipFile(io.BytesIO(approved.content)) as bundle:
+            self.assertEqual(bundle.namelist(), [f"{ASIN}/{SLOT_IDS[0]}.png"])
+        Image.new("RGB", (1536, 2048), "white").save(directory / "generated" / f"{SLOT_IDS[2]}.png")
+        changed = self.client.post("/api/download", json={"asins": [ASIN]}, headers=self.headers)
+        with zipfile.ZipFile(io.BytesIO(changed.content)) as bundle:
+            self.assertNotIn(f"{ASIN}/{SLOT_IDS[2]}.png", bundle.namelist())
+            self.assertEqual(len(bundle.namelist()), 7)
+
+        missing = self.client.post("/api/download", json={"asins": ["B0MISSING1"]}, headers=self.headers)
+        self.assertEqual(missing.status_code, 404)
+        for bad in ({"asins": ["../x"]}, {"asins": [ASIN], "out": "../x"}, {"asins": [ASIN], "slotIds": ["../x"]}):
+            self.assertEqual(self.client.post("/api/download", json=bad, headers=self.headers).status_code, 422)
+
+    def test_plan_endpoint_reports_planner_model_and_panel_prompts(self):
+        self.assertEqual(self.client.get(f"/api/asins/{ASIN}/plan", headers=self.headers).status_code, 404)
+        self.bundle()
+        plan = self.client.get(f"/api/asins/{ASIN}/plan", headers=self.headers).json()["data"]
+        self.assertEqual(plan["plannedBy"], "local")
+        self.assertEqual([panel["id"] for panel in plan["panels"]], list(SLOT_IDS))
+        self.assertTrue(all(panel["prompt"] and panel["promptSource"] for panel in plan["panels"]))
+        self.assertIn("modelCard", plan)
+
     def test_actual_manifest_statistics_not_reference_or_fixed_counts(self):
         directory = self.bundle()
         response = self.client.get("/api/stats", headers=self.headers).json()["data"]
@@ -502,6 +573,39 @@ class APIContracts(unittest.TestCase):
             stale = self.client.get("/api/gemini/connection", headers=self.headers).json()["data"]
             self.assertFalse(stale["editorReady"])
             self.assertEqual(stale["state"], "disconnected")
+
+    def test_chatgpt_provider_connection_checks_chatgpt_not_gemini(self):
+        profile = self.root / "persistent-chatgpt-chrome"
+        profile.mkdir()
+        self.raw["generation"]["provider"] = "chatgpt"
+        self.raw["chatgpt"] = {"enabled": True, "url": "https://chatgpt.com/"}
+        self.raw["gemini"]["user_data_dir"] = str(profile)
+        self.save_raw()
+        with patch("src.api_server.cdp_reachable", return_value=False):
+            initial = self.client.get("/api/gemini/connection", headers=self.headers).json()["data"]
+        self.assertEqual((initial["provider"], initial["providerLabel"]), ("chatgpt", "ChatGPT"))
+        self.assertIn("check ChatGPT", initial["detail"])
+        self.assertNotIn("Gemini", initial["detail"])
+        with patch("src.api_server.cdp_reachable", return_value=True), \
+             patch("src.api_server._probe_cdp", return_value=True), \
+             patch("src.api_server.verify_gemini_ui") as gemini, \
+             patch("src.api_server.verify_chatgpt_ui",
+                   return_value={"state": "needs_login", "detail": "ChatGPT is signed out."}) as chatgpt:
+            checked = self.client.post("/api/gemini/verify", json={}, headers=self.headers)
+            self.assertEqual(checked.status_code, 200, checked.text)
+            self.assertEqual(checked.json()["data"]["state"], "needs_login")
+            self.assertFalse(checked.json()["data"]["editorReady"])
+            gemini.assert_not_called()
+            chatgpt.assert_called_once()
+            health = self.client.get("/api/health", headers=self.headers).json()["data"]
+            self.assertEqual(health["provider"]["authentication"], "unverified")
+            chatgpt.return_value = {"state": "ready", "detail": "ChatGPT's prompt editor is available."}
+            self.client.post("/api/gemini/verify", json={}, headers=self.headers)
+            health = self.client.get("/api/health", headers=self.headers).json()["data"]
+            self.assertEqual(health["provider"]["name"], "ChatGPT")
+            self.assertEqual(health["provider"]["authentication"], "ui_ready")
+            # A ChatGPT check must never be reported as a verified Gemini editor.
+            self.assertEqual(health["gemini"]["authentication"], "unverified")
 
     def test_browser_actions_reject_active_jobs_and_do_not_launch(self):
         self.client.post("/api/generate", json={"asins": [ASIN]}, headers=self.headers)

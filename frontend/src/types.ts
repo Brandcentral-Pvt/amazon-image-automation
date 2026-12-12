@@ -164,7 +164,33 @@ export interface Settings {
   output: { root: string; keepBaseImages: true };
 }
 
+export interface OutputFolders {
+  default: string;
+  defaultProducts: number;
+  folders: string[];
+  details: { name: string; products: number }[];
+  created?: string;
+}
+
+export interface CreativePlan {
+  plannedBy: string;
+  provider: string;
+  modelRequired: boolean;
+  modelCard: string;
+  backgroundFamily: string;
+  audience: string;
+  panels: {
+    id: string;
+    order: number;
+    title: string;
+    promptSource: string;
+    prompt: string;
+  }[];
+}
+
 export interface GeminiConnection {
+  provider?: "gemini" | "chatgpt";
+  providerLabel?: string;
   state: "disconnected" | "sign_in_open" | "browser_ready" | "ready" | "needs_login" | "unsupported";
   detail: string;
   browserMode: "existing" | "isolated";

@@ -2,8 +2,19 @@ import "@testing-library/jest-dom/vitest";
 import { cleanup } from "@testing-library/react";
 import { afterEach, beforeEach, vi } from "vitest";
 
+// Node 25+ defines its own localStorage global, which is undefined without
+// --localstorage-file and hides the jsdom implementation the app uses.
+if (typeof localStorage === "undefined") {
+  Object.defineProperty(globalThis, "localStorage", {
+    value: (globalThis as unknown as { jsdom: { window: Window } }).jsdom.window
+      .localStorage,
+    configurable: true,
+  });
+}
+
 beforeEach(() => {
   sessionStorage.clear();
+  localStorage.clear();
   vi.stubGlobal("scrollTo", vi.fn());
   vi.stubGlobal(
     "matchMedia",

@@ -18,7 +18,7 @@ def backend_url(cfg: Config) -> str:
     name = provider_name(cfg)
     key = "chatgpt.url" if name == "chatgpt" else "gemini.url"
     default = "https://chatgpt.com/" if name == "chatgpt" else "https://gemini.google.com/images"
-    return str(cfg.get(key, default))
+    return str(cfg.get(key) or default)
 
 
 def get_driver(cfg: Config):

@@ -15,6 +15,7 @@ import {
   RefreshButton,
 } from "../components/Common";
 import { JobsPanel } from "../components/Jobs";
+import { AsinInput } from "../components/AsinInput";
 
 export function WatermarkPage() {
   const api = useApi(),
@@ -75,16 +76,13 @@ export function WatermarkPage() {
         </p>
         <ErrorNotice error={health.error} />
         <form onSubmit={submit} className="asin-add">
-          <label className="grow">
-            ASINs
-            <textarea
-              rows={2}
-              value={asins}
-              onChange={(e) => setAsins(e.target.value)}
-              placeholder="Products with existing generated images"
-              required
-            />
-          </label>
+          <AsinInput
+            label="ASINs"
+            value={asins}
+            onChange={setAsins}
+            rows={2}
+            placeholder="Products with existing generated images…"
+          />
           <button
             className="button primary"
             disabled={

@@ -108,6 +108,9 @@ gemini:
 # ChatGPT web automation shares the existing local Chrome CDP session/profile.
 # Sign in to chatgpt.com in that dedicated profile before selecting this provider.
 # The UI is subject to change; selectors can be updated from local diagnostics.
+# Each ASIN uploads up to max_reference_images photos for planning and again for
+# every one of the eight panels, so the account's plan must allow that many
+# uploads and image generations per day. A Free account does not.
 chatgpt:
   enabled: true
   url: https://chatgpt.com/
@@ -130,6 +133,8 @@ chatgpt:
     attach_button: 'button[aria-label*="Attach" i], button[aria-label*="Add files" i], button[data-testid*="composer-plus" i]'
     upload_menu_item: '[role="menuitem"]:has-text("Upload from computer"), [role="menuitem"]:has-text("Upload file"), button:has-text("Upload from computer")'
     file_input: 'input[type="file"]'
+    # Shown in the viewer that opens when the generated image is clicked.
+    download_button: '[role="dialog"] button[aria-label*="Download" i], button[aria-label*="Download" i], a[download]'
 
 studio:
   templates: prompts/aiie_studio.yaml

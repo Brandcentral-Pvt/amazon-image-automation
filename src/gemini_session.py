@@ -19,6 +19,7 @@ import urllib.request
 from pathlib import Path
 from urllib.parse import urlsplit
 
+from .backends import backend_url, provider_name
 from .browser import _gemini_cdp_endpoint, chrome_user_data_dir
 from .config import Config
 
@@ -98,8 +99,8 @@ def _launch(args: list[str]) -> None:
 
 
 def _start_url(cfg: Config) -> str:
-    return str(cfg.get("gemini.url", "https://gemini.google.com/images")
-               or "https://gemini.google.com/images")
+    """Open the selected provider's site, so ChatGPT runs never start on Gemini."""
+    return backend_url(cfg)
 
 
 def open_normal_login(cfg: Config) -> Path:
@@ -206,12 +207,33 @@ def classify_gemini_page(page, prompt_selector: str) -> dict[str, str]:
                       "Check the Gemini tab for a sign-in request, error or loading screen."}
 
 
-def verify_gemini_ui(cfg: Config) -> dict[str, str]:
-    """Explicit user-initiated check of the Gemini page in an existing Chrome.
+def classify_chatgpt_page(page, prompt_selectors: tuple[str, ...]) -> dict[str, str]:
+    """Read-only ChatGPT readiness check, without accessing cookies or sending a prompt."""
+    from .chatgpt_web import signed_out
 
-    No new browser profile, tabs, navigation, generation prompts or cookie
-    operations. Detaching Playwright must not close the existing Chrome.
-    """
+    host = urlsplit(str(page.url or "")).hostname or ""
+    if host == "auth.openai.com" or signed_out(page):
+        return {"state": "needs_login", "detail": (
+            "ChatGPT is signed out in the saved Chrome profile. Close this Chrome, "
+            "use Connect ChatGPT to sign in through normal Chrome, then start the saved session."
+        )}
+    for candidate in prompt_selectors:
+        try:
+            if page.locator(candidate).first.is_visible(timeout=1800):
+                return {"state": "ready", "detail": (
+                    "ChatGPT's prompt editor is available in the saved Chrome profile. "
+                    "This checks the live UI, not your image quota or future session validity."
+                )}
+        except Exception:
+            continue
+    return {"state": "browser_ready", "detail": (
+        "Chrome is running but the ChatGPT editor is not available yet. "
+        "Check the ChatGPT tab for a sign-in request, error or loading screen."
+    )}
+
+
+def _verify_tab(cfg: Config, *, label: str, host: str, login_host: str,
+                account: str, start_url: str, classify) -> dict[str, str]:
     endpoint = _gemini_cdp_endpoint(cfg)
     if not cdp_reachable(endpoint):
         return {"state": "disconnected", "detail": "Chrome is not connected. Start the saved browser session."}
@@ -222,25 +244,51 @@ def verify_gemini_ui(cfg: Config) -> dict[str, str]:
             browser = pw.chromium.connect_over_cdp(endpoint, timeout=8000)
             pages = [page for context in browser.contexts for page in context.pages]
             tab = next((page for page in pages
-                        if urlsplit(str(page.url or "")).hostname == "gemini.google.com"), None)
+                        if urlsplit(str(page.url or "")).hostname == host), None)
             if tab is None:
-                if any(urlsplit(str(page.url or "")).hostname == "accounts.google.com"
-                       for page in pages):
+                if any(urlsplit(str(page.url or "")).hostname == login_host for page in pages):
                     return {"state": "needs_login", "detail": (
-                        "Google sign-in is open. Close Chrome and use Connect Gemini "
+                        f"{account} sign-in is open. Close Chrome and use Connect {label} "
                         "to sign in through normal Chrome instead."
                     )}
                 return {"state": "browser_ready", "detail": (
-                    "Chrome is connected, but no Gemini tab is open. "
-                    "Open https://gemini.google.com/images in that Chrome profile and check again."
+                    f"Chrome is connected, but no {label} tab is open. "
+                    f"Open {start_url} in that Chrome profile and check again."
                 )}
-            selector = str(cfg.get(
-                "gemini.selectors.prompt_box",
-                'div[contenteditable="true"][role="textbox"], rich-textarea div[contenteditable="true"]'
-            ))
-            return classify_gemini_page(tab, selector)
+            return classify(tab)
     except Exception:
         return {"state": "browser_ready", "detail": (
-            "Chrome responded but the Gemini UI could not be verified. "
+            f"Chrome responded but the {label} UI could not be verified. "
             "Check the browser tab and try again after it finishes loading."
         )}
+
+
+def verify_gemini_ui(cfg: Config) -> dict[str, str]:
+    """Explicit user-initiated check of the Gemini page in an existing Chrome.
+
+    No new browser profile, tabs, navigation, generation prompts or cookie
+    operations. Detaching Playwright must not close the existing Chrome.
+    """
+    selector = str(cfg.get(
+        "gemini.selectors.prompt_box",
+        'div[contenteditable="true"][role="textbox"], rich-textarea div[contenteditable="true"]'
+    ))
+    return _verify_tab(cfg, label="Gemini", host="gemini.google.com",
+                       login_host="accounts.google.com", account="Google",
+                       start_url="https://gemini.google.com/images",
+                       classify=lambda tab: classify_gemini_page(tab, selector))
+
+
+def verify_chatgpt_ui(cfg: Config) -> dict[str, str]:
+    """The same read-only check for the ChatGPT tab of the existing Chrome."""
+    from .chatgpt_web import prompt_box_selectors
+
+    selectors = prompt_box_selectors(cfg)
+    return _verify_tab(cfg, label="ChatGPT", host="chatgpt.com",
+                       login_host="auth.openai.com", account="ChatGPT",
+                       start_url=backend_url(cfg),
+                       classify=lambda tab: classify_chatgpt_page(tab, selectors))
+
+
+def verify_provider_ui(cfg: Config) -> dict[str, str]:
+    return verify_chatgpt_ui(cfg) if provider_name(cfg) == "chatgpt" else verify_gemini_ui(cfg)

@@ -114,7 +114,11 @@ export class ApiClient {
     this.key = connection.url;
   }
 
-  private async fetch(path: string, init: RequestInit = {}): Promise<Response> {
+  private async fetch(
+    path: string,
+    init: RequestInit = {},
+    timeoutMs = 20000,
+  ): Promise<Response> {
     if (
       !path.startsWith("/api/") ||
       path.startsWith("//") ||
@@ -124,7 +128,7 @@ export class ApiClient {
     }
     const controller = new AbortController();
     const abort = () => controller.abort();
-    const timeout = setTimeout(abort, 20000);
+    const timeout = setTimeout(abort, timeoutMs);
     if (init.signal?.aborted) controller.abort();
     init.signal?.addEventListener("abort", abort, { once: true });
     try {
@@ -196,6 +200,61 @@ export class ApiClient {
       throw new ApiError("This file is not an image.");
     return blob;
   }
+  /** Generated images of the given products as one ZIP. Large sets take a while to pack. */
+  async archive(data: {
+    asins: string[];
+    out?: string;
+    slotIds?: string[];
+    approvedOnly?: boolean;
+  }): Promise<Blob> {
+    const response = await this.fetch(
+      "/api/download",
+      { method: "POST", body: JSON.stringify(data) },
+      300000,
+    );
+    const blob = await response.blob();
+    if (!blob.size) throw new ApiError("The download was empty.");
+    return blob;
+  }
+}
+
+/** Hand a file to the browser's download manager. */
+export function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = filename;
+  document.body.append(link);
+  link.click();
+  link.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+/**
+ * ASINs found in an uploaded list or spreadsheet export. Unlike typed input,
+ * a file usually carries headers, titles and prices, so anything that is not
+ * an ASIN or an Amazon product link is counted and skipped, not rejected.
+ */
+export function extractAsins(text: string): {
+  asins: string[];
+  ignored: number;
+} {
+  const asins: string[] = [];
+  let ignored = 0;
+  for (const line of text.split(/\r?\n/)) {
+    const content = line.split("#", 1)[0];
+    for (const token of content.split(/[\s,;|"']+/).filter(Boolean)) {
+      const fromUrl = token.match(
+        /\/(?:dp|gp\/product)\/([a-z0-9]{10})(?:[/?#]|$)/i,
+      )?.[1];
+      // A bare ASIN always contains a digit; ten-letter words are column text.
+      if (fromUrl) asins.push(fromUrl.toUpperCase());
+      else if (/^[a-z0-9]{10}$/i.test(token) && /\d/.test(token))
+        asins.push(token.toUpperCase());
+      else ignored += 1;
+    }
+  }
+  return { asins: [...new Set(asins)], ignored };
 }
 
 export function parseAsins(value: string): {

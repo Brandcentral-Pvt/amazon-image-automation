@@ -307,9 +307,8 @@ export function SettingsPage() {
         title="Configure your workflow"
         description="Choose Gemini or the signed-in ChatGPT website. ChatGPT uses the local Chrome session, not an OpenAI API key; its web UI may change."
       />
-      {draft?.generation.provider === "gemini" ? (
-        <GeminiConnectionPanel />
-      ) : (
+      <GeminiConnectionPanel provider={draft?.generation.provider} />
+      {draft?.generation.provider === "chatgpt" && (
         <Notice>
           Sign in to chatgpt.com in the same dedicated Chrome profile used by the
           local CDP session. The ChatGPT website UI is not a stable API; test a

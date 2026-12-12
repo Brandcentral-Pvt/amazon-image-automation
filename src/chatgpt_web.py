@@ -9,11 +9,12 @@ from __future__ import annotations
 
 import base64
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 from .config import Config
-from .utils import image_fingerprint
+from .utils import image_fingerprint, log
 
 
 class ChatGPTError(RuntimeError):
@@ -26,20 +27,143 @@ class ChatGPTSubmissionUncertain(ChatGPTError):
     unsafe_to_retry = True
 
 
-ASSISTANT_BLOCKS = r"""() => {
-  const turns = Array.from(document.querySelectorAll(
-    '[data-message-author-role="assistant"]'));
-  return turns.filter(el => !el.closest('[data-message-author-role="user"]'));
-}"""
+class ChatGPTLimitReached(ChatGPTError):
+    """The account's plan allowance is used up; retries and later slots cannot succeed."""
 
-COUNT_ASSISTANT = "() => document.querySelectorAll('[data-message-author-role=\"assistant\"]').length"
-COUNT_USER = "() => document.querySelectorAll('[data-message-author-role=\"user\"]').length"
-COLLECT_IMAGES = r"""async () => {
-  const turns = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
-  if (!turns.length) return [];
-  const turn = turns[turns.length - 1];
-  const imgs = Array.from(turn.querySelectorAll('img')).filter(img =>
-    img.complete && img.naturalWidth >= 200 && img.naturalHeight >= 200);
+    stops_batch = True
+
+
+# chatgpt.com serves different message markups to different sessions. Seen live:
+#   signed in:   h4[data-conversation-role=user|assistant] headings. A text
+#                reply is div[data-chatgpt-assistant-response]; a generated
+#                image is a separate gallery beside the assistant heading, and
+#                the exchange carries data-talvt-turn-state=complete when done.
+#   signed out:  li[data-message-role=user|assistant], the reply carrying
+#                data-message-streaming, then data-message-complete
+# data-message-author-role is the long-standing markup. All are accepted so a
+# rollout does not break runs.
+ASSISTANT = ('[data-chatgpt-assistant-response], [data-message-role="assistant"], '
+             '[data-message-author-role="assistant"]')
+USER = ('[data-conversation-role="user"], [data-message-role="user"], '
+        '[data-message-author-role="user"]')
+
+
+def _outermost(selector: str) -> str:
+    """JS expression: matches of selector that are not nested in another match."""
+    return ("Array.from(document.querySelectorAll('%s')).filter("
+            "el => !(el.parentElement && el.parentElement.closest('%s')))" % (selector, selector))
+
+
+# JS expression for the assistant replies in order. Where the page has role
+# headings, a reply is the largest block that holds the assistant heading and no
+# other heading, so it covers text and generated images alike.
+_REPLIES = r"""(() => {
+  const heads = Array.from(document.querySelectorAll('[data-conversation-role="assistant"]'));
+  if (!heads.length) return %s;
+  return heads.map(head => {
+    let el = head;
+    while (el.parentElement && el.parentElement !== document.body
+           && el.parentElement.querySelectorAll('[data-conversation-role]').length === 1) el = el.parentElement;
+    return el;
+  });
+})()""" % _outermost(ASSISTANT)
+
+COUNT_ASSISTANT = "() => %s.length" % _REPLIES
+COUNT_USER = "() => %s.length" % _outermost(USER)
+LAST_ASSISTANT_TEXT = r"""() => {
+  const nodes = %s;
+  if (!nodes.length) return '';
+  const reply = nodes[nodes.length - 1];
+  let text = (reply.innerText || '').trim();
+  // Screen-reader heading such as "ChatGPT said:" is not part of the reply.
+  const heading = reply.querySelector('[data-conversation-role]');
+  const label = heading ? (heading.innerText || '').trim() : '';
+  if (label && text.startsWith(label)) text = text.slice(label.length).trim();
+  return text;
+}""" % _REPLIES
+# The reply is still being produced according to the page's own state markers.
+LAST_ASSISTANT_STREAMING = r"""() => {
+  const nodes = %s;
+  if (nodes.length && nodes[nodes.length - 1].hasAttribute('data-message-streaming')) return true;
+  // The newest exchange states its own progress, with or without a reply block.
+  const turns = document.querySelectorAll('[data-talvt-turn-state]');
+  return turns.length ? turns[turns.length - 1].getAttribute('data-talvt-turn-state') !== 'complete' : false;
+}""" % _REPLIES
+# JS expression for the finished images of the reply after `baseline` earlier
+# ones. A freshly generated image is not always inside a recognisable reply
+# block until the chat is reloaded, so in a new conversation (baseline 0) the
+# site's own generated-image elements also count: nothing older can be there.
+_REPLY_IMAGES = r"""((baseline) => {
+  const done = img => img.complete && img.naturalWidth >= 200 && img.naturalHeight >= 200;
+  const nodes = %s;
+  let images = nodes.length > baseline
+    ? Array.from(nodes[nodes.length - 1].querySelectorAll('img')).filter(done) : [];
+  if (!images.length && baseline === 0)
+    images = Array.from(document.querySelectorAll(
+      '[data-testid^="generated-image"] img, img[alt^="Generated image"]')).filter(done);
+  return images;
+})""" % _REPLIES
+REPLY_IMAGE_SOURCES = r"""(baseline) => %s(baseline)
+  .map(img => (img.currentSrc || img.src || '') + '|' + img.naturalWidth + 'x' + img.naturalHeight)""" % _REPLY_IMAGES
+# Attachments of the composer that owns the prompt box. The site empties the
+# file input once it takes the files, so its own previews are the evidence.
+COMPOSER_ATTACHMENTS = r"""() => {
+  const editor = document.querySelector('#mobile-composer-prompt, #prompt-textarea')
+    || document.querySelector('form [contenteditable="true"], form textarea');
+  const form = (editor && editor.closest('form')) || document.querySelector('form');
+  if (!form) return {removable: 0, previews: 0, files: 0, pending: 0};
+  const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  return {
+    removable: Array.from(form.querySelectorAll('button[aria-label^="Remove" i]')).filter(visible).length,
+    previews: Array.from(form.querySelectorAll('img')).filter(img => {
+      const r = img.getBoundingClientRect(); return r.width >= 32 && r.height >= 32; }).length,
+    files: Array.from(form.querySelectorAll('input[type=file]'))
+      .reduce((n, input) => n + (input.files ? input.files.length : 0), 0),
+    // The older composer draws an SVG ring on each preview while it uploads.
+    pending: form.querySelectorAll('[role=progressbar], [aria-label^="Uploading" i]').length
+      + (form.hasAttribute('data-chatgpt-composer') ? form.querySelectorAll('circle').length : 0),
+  };
+}"""
+# The clickable preview of the newest reply's generated image. Clicking it opens
+# ChatGPT's viewer, whose Download button saves the original file.
+LAST_REPLY_IMAGE = r"""(baseline) => {
+  const images = %s(baseline);
+  if (!images.length) return null;
+  const image = images[images.length - 1];
+  return image.closest('button, [role=button]') || image;
+}""" % _REPLY_IMAGES
+DOWNLOAD_BUTTON = ('[role="dialog"] button[aria-label*="Download" i], '
+                   'button[aria-label*="Download" i], a[download]')
+# Visible wording of the plan's upload allowance notice, for example the attach
+# menu entry "Get Plus for more uploads / Or wait 23 hours to upload again".
+UPLOAD_LIMIT = r"""() => {
+  const pattern = /(get plus for more uploads|wait .{1,40} to upload again|upload limit|reached (your|the) .{0,30}upload)/i;
+  const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+  const hits = [];
+  for (let node = walker.nextNode(); node; node = walker.nextNode()) {
+    const text = (node.nodeValue || '').trim();
+    if (!text || !pattern.test(text) || !node.parentElement) continue;
+    const r = node.parentElement.getBoundingClientRect();
+    if (r.width > 0 && r.height > 0) hits.push(text.slice(0, 120));
+  }
+  return hits.slice(0, 3).join('. ');
+}"""
+# The composer has several file inputs (camera, photos, photos or videos,
+# files). References need one that accepts many images at once.
+BEST_FILE_INPUT = r"""(inputs) => {
+  const score = input => {
+    const accept = (input.getAttribute('accept') || '').toLowerCase();
+    if (!input.multiple) return 0;
+    if (accept === 'image/*') return 4;
+    if (accept.includes('image')) return 3;
+    return accept ? 1 : 2;
+  };
+  let best = 0;
+  inputs.forEach((input, index) => { if (score(input) > score(inputs[best])) best = index; });
+  return best;
+}"""
+COLLECT_IMAGES = r"""async (baseline) => {
+  const imgs = __REPLY_IMAGES__(baseline);
   const out = [];
   for (const img of imgs) {
     const src = img.currentSrc || img.src || '';
@@ -58,7 +182,39 @@ COLLECT_IMAGES = r"""async () => {
     out.push({src, b64, w: img.naturalWidth, h: img.naturalHeight});
   }
   return out;
+}""".replace("__REPLY_IMAGES__", _REPLY_IMAGES)
+
+
+PROMPT_BOX = '#prompt-textarea, [contenteditable="true"][data-placeholder]'
+
+# chatgpt.com serves a composer to signed-out visitors too, so a visible editor
+# does not prove a session. The signed-out page always offers these controls.
+SIGNED_OUT = r"""() => {
+  const visible = el => { const r = el.getBoundingClientRect(); return r.width > 0 && r.height > 0; };
+  // The same prompt appears as a dialog when a signed-out visitor exceeds a limit.
+  return Array.from(document.querySelectorAll('button, a')).some(el => visible(el)
+      && /^(log in|sign up|sign up for free)$/i.test((el.innerText || '').trim()))
+    || Array.from(document.querySelectorAll('[role=dialog]')).some(el => visible(el)
+      && /^log in or sign up/i.test((el.innerText || '').trim()));
 }"""
+
+SIGN_IN_HELP = ("ChatGPT is signed out in the dedicated Chrome profile. Close that Chrome, run "
+                "'python run.py login', sign in to chatgpt.com, close the window, then run "
+                "'python run.py browser-start'.")
+
+
+def prompt_box_selectors(cfg: Config) -> tuple[str, ...]:
+    configured = str(cfg.get("chatgpt.selectors.prompt_box", PROMPT_BOX) or PROMPT_BOX)
+    return (configured, '[contenteditable="true"][role="textbox"]', '#prompt-textarea',
+            '#mobile-composer-prompt', 'textarea[aria-label="Chat with ChatGPT"]')
+
+
+def signed_out(page) -> bool:
+    """True when the page shows ChatGPT's Log in / Sign up controls."""
+    try:
+        return bool(page.evaluate(SIGNED_OUT))
+    except Exception:
+        return False
 
 
 class ChatGPTWeb:
@@ -110,6 +266,8 @@ class ChatGPTWeb:
             self.page.on("filechooser", self._on_filechooser)
             self.page.goto(self._url(), wait_until="domcontentloaded")
             self.page.wait_for_timeout(1800)
+            if signed_out(self.page):
+                raise ChatGPTError(SIGN_IN_HELP)
             if not self._editor_visible():
                 raise ChatGPTError(
                     "ChatGPT's composer is unavailable. Sign in to chatgpt.com in the "
@@ -142,8 +300,7 @@ class ChatGPTWeb:
             self._pending_files = []
 
     def _editor(self):
-        for selector in (self._sel("prompt_box", '#prompt-textarea, [contenteditable="true"][data-placeholder]'),
-                         '[contenteditable="true"][role="textbox"]', '#prompt-textarea'):
+        for selector in prompt_box_selectors(self.cfg):
             try:
                 loc = self.page.locator(selector).first
                 if loc.count() and loc.is_visible(timeout=600):
@@ -164,31 +321,39 @@ class ChatGPTWeb:
                 self._chooser_error = str(exc)
 
     def _new_chat(self) -> None:
-        candidates = [self._sel("new_chat_button", 'a[aria-label*="New chat" i], button[aria-label*="New chat" i], [data-testid="create-new-chat-button"]'),
-                      'a[href="/"]']
-        for selector in candidates:
-            try:
-                loc = self.page.locator(selector).first
-                if loc.count() and loc.is_visible(timeout=700):
-                    loc.click(timeout=1500)
-                    self.page.wait_for_timeout(350)
-                    if self._editor_visible():
-                        return
-            except Exception:
-                continue
-        # Root is ChatGPT's new-chat surface. Do not reuse a possibly ambiguous
-        # conversation when the new-chat control could not be found.
+        """Open a verified empty conversation for exactly one request.
+
+        The site root is ChatGPT's new-chat surface. Loading it does not depend
+        on a sidebar control that may be collapsed, renamed, or leave the
+        previous conversation on screen.
+        """
         self.page.goto(self._url(), wait_until="domcontentloaded")
-        self.page.wait_for_timeout(800)
-        if not self._editor_visible():
-            raise ChatGPTError("Could not open a clean ChatGPT conversation")
+        deadline = time.monotonic() + 20
+        while not self._editor_visible():
+            if time.monotonic() >= deadline:
+                raise ChatGPTError("Could not open a clean ChatGPT conversation")
+            self.page.wait_for_timeout(300)
+        # The editor is drawn before the page has attached its handlers.
+        try:
+            self.page.wait_for_load_state("load", timeout=15000)
+        except Exception:
+            pass
+        self.page.wait_for_timeout(1500)
+        # A session can expire between slots of a long batch.
+        if signed_out(self.page):
+            raise ChatGPTError(SIGN_IN_HELP)
+        if self._user_count() or self._assistant_count():
+            raise ChatGPTError("ChatGPT did not open an empty conversation")
 
     def _file_input(self):
+        """The upload input that takes several images, not the single-shot camera input."""
         for selector in (self._sel("file_input", 'input[type="file"]'), 'input[type="file"]'):
             try:
                 loc = self.page.locator(selector)
-                if loc.count():
-                    return loc.first
+                if not loc.count():
+                    continue
+                index = int(loc.evaluate_all(BEST_FILE_INPUT))
+                return loc.nth(index)
             except Exception:
                 continue
         return None
@@ -237,39 +402,48 @@ class ChatGPTWeb:
             except Exception as exc:
                 raise ChatGPTError(f"Could not upload product references: {exc}") from exc
 
-        # File inputs or visible composer thumbnails must confirm the exact set.
+        # The composer must show exactly this set, finished uploading, on two
+        # consecutive checks before the prompt is submitted.
         deadline = time.monotonic() + float(self.cfg.get("chatgpt.upload_timeout_sec", 45))
-        last_count = -1
+        last_count, settled = -1, 0
+        attached_at, reattached = time.monotonic(), 0
         while time.monotonic() < deadline:
             if self._chooser_error:
                 raise ChatGPTError(f"Reference upload failed: {self._chooser_error}")
             try:
-                file_count = self.page.evaluate("""() => {
-                  const form = document.querySelector('form');
-                  const inputs = Array.from((form || document).querySelectorAll('input[type=file]'));
-                  return inputs.reduce((n, input) => n + (input.files ? input.files.length : 0), 0);
-                }""")
-                thumbs = self.page.evaluate("""() => {
-                  const form = document.querySelector('form');
-                  if (!form) return 0;
-                  return Array.from(form.querySelectorAll('img')).filter(img => {
-                    const r = img.getBoundingClientRect();
-                    return r.width >= 32 && r.height >= 32;
-                  }).length;
-                }""")
-                pending = self.page.evaluate("""() => {
-                  const form = document.querySelector('form') || document;
-                  return form.querySelectorAll('[role=progressbar], [aria-label^="Uploading" i]').length;
-                }""")
-                last_count = int(file_count) if int(file_count) else int(thumbs)
-                if last_count == len(paths) and int(pending) == 0:
+                state = self.page.evaluate(COMPOSER_ATTACHMENTS)
+                last_count = int(state["removable"] or state["previews"] or state["files"])
+                settled = settled + 1 if last_count == len(paths) and not int(state["pending"]) else 0
+                if settled >= 2:
                     self._pending_files = []
                     return
+                # An empty composer means the selection was ignored: either the
+                # plan's upload allowance is used up, or the page was not ready,
+                # in which case selecting again cannot duplicate files.
+                if (not last_count and not int(state["pending"]) and reattached < 2
+                        and not self._chooser_fired and time.monotonic() - attached_at > 4):
+                    notice = self._upload_limit_notice()
+                    if notice:
+                        self._pending_files = []
+                        raise ChatGPTLimitReached(
+                            f"ChatGPT is not accepting uploads on this account ({notice}). "
+                            "Reference photos are required for every panel.")
+                    retry = self._file_input()
+                    if retry is not None:
+                        retry.set_input_files([str(path) for path in paths], timeout=5000)
+                    reattached += 1
+                    attached_at = time.monotonic()
+            except ChatGPTError:
+                raise
             except Exception:
-                pass
+                settled = 0
             self.page.wait_for_timeout(350)
         self._pending_files = []
-        raise ChatGPTError(f"Reference upload was not confirmed: expected {len(paths)}, observed {max(0, last_count)}")
+        detail = f"expected {len(paths)}, observed {max(0, last_count)}"
+        if signed_out(self.page):
+            # Signed-out visitors may attach only a few files before a login prompt.
+            raise ChatGPTError(f"{SIGN_IN_HELP} (reference upload: {detail})")
+        raise ChatGPTError(f"Reference upload was not confirmed: {detail}")
 
     def _assistant_count(self) -> int:
         return int(self.page.evaluate(COUNT_ASSISTANT))
@@ -285,6 +459,62 @@ class ChatGPTWeb:
         except Exception:
             return False
 
+    def _generating(self) -> bool:
+        """The reply is still being produced: stop control shown or message streaming."""
+        if self._stop_visible():
+            return True
+        try:
+            return bool(self.page.evaluate(LAST_ASSISTANT_STREAMING))
+        except Exception:
+            return True
+
+    def _upload_limit_notice(self) -> str:
+        """The plan's upload-allowance notice, which ChatGPT shows in the attach menu."""
+        attach = self._sel("attach_button", 'button[aria-label*="Attach" i], button[aria-label*="Add files" i], button[data-testid*="composer-plus" i]')
+        try:
+            notice = str(self.page.evaluate(UPLOAD_LIMIT) or "")
+            if notice:
+                return notice
+            button = self.page.locator(attach).first
+            if not button.count() or not button.is_visible():
+                return ""
+            button.click(timeout=2000)
+            self.page.wait_for_timeout(700)
+            notice = str(self.page.evaluate(UPLOAD_LIMIT) or "")
+            self.page.keyboard.press("Escape")
+            return notice
+        except Exception:
+            return ""
+
+    def _dismiss_comparison(self) -> bool:
+        """Leave the "Which option do you prefer?" screen, which hides the reply."""
+        try:
+            prompt = self.page.get_by_text("Which option do you prefer?", exact=True).first
+            if not prompt.is_visible():
+                return False
+            # Skip keeps a reply without recording a preference on the user's behalf.
+            self.page.get_by_role("button", name="Skip", exact=True).first.click(timeout=2000)
+            self.page.wait_for_timeout(800)
+            return True
+        except Exception:
+            return False
+
+    def _send_button(self):
+        selector = self._sel("send_button", 'button[data-testid="send-button"], button[aria-label*="Send" i]')
+        # The control appears, or becomes enabled, only once text and uploads are in.
+        deadline = time.monotonic() + 8
+        while time.monotonic() < deadline:
+            try:
+                candidates = self.page.locator(selector)
+                for index in range(candidates.count()):
+                    button = candidates.nth(index)
+                    if button.is_visible() and button.is_enabled():
+                        return button
+            except Exception:
+                pass
+            self.page.wait_for_timeout(250)
+        return None
+
     def _submit(self, prompt: str) -> None:
         if not prompt.strip():
             raise ChatGPTError("Cannot submit an empty prompt")
@@ -297,10 +527,9 @@ class ChatGPTWeb:
         except Exception:
             editor.click()
             self.page.keyboard.insert_text(prompt)
-        button = self._sel("send_button", 'button[data-testid="send-button"], button[aria-label*="Send" i]')
+        send = self._send_button()
         try:
-            send = self.page.locator(button).first
-            if send.count() and send.is_visible(timeout=1000) and send.is_enabled():
+            if send is not None:
                 send.click(timeout=3000)
             else:
                 editor.press("Enter", timeout=2000)
@@ -315,10 +544,7 @@ class ChatGPTWeb:
 
     def _last_assistant_text(self) -> str:
         try:
-            return str(self.page.evaluate("""() => {
-              const nodes = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
-              return nodes.length ? (nodes[nodes.length - 1].innerText || '').trim() : '';
-            }"""))
+            return str(self.page.evaluate(LAST_ASSISTANT_TEXT))
         except Exception:
             return ""
 
@@ -326,7 +552,8 @@ class ChatGPTWeb:
         deadline = time.monotonic() + float(self.cfg.get("chatgpt.planning_timeout_sec", 240))
         previous, stable = "", 0
         while time.monotonic() < deadline:
-            if self._assistant_count() > self._baseline_assistant and not self._stop_visible():
+            self._dismiss_comparison()
+            if self._assistant_count() > self._baseline_assistant and not self._generating():
                 current = self._last_assistant_text()
                 if current and current == previous:
                     stable += 1
@@ -341,7 +568,7 @@ class ChatGPTWeb:
 
     def _collect_images(self) -> list[bytes]:
         try:
-            values = self.page.evaluate(COLLECT_IMAGES) or []
+            values = self.page.evaluate(COLLECT_IMAGES, self._baseline_assistant) or []
         except Exception as exc:
             raise ChatGPTError(f"Could not read ChatGPT's generated image: {exc}") from exc
         result = []
@@ -363,30 +590,75 @@ class ChatGPTWeb:
                 result.append(raw)
         return result
 
+    def _download_image(self, dest: Path) -> bytes | None:
+        """Download the newest generated image through ChatGPT's own viewer.
+
+        Clicking the image opens a viewer whose Download button saves the
+        original file. Returns None when that route is unavailable, so the
+        caller can read the image shown on the page instead.
+        """
+        folder = Path(dest).parent
+        temp = folder / f".tmp_download_{uuid.uuid4().hex}"
+        try:
+            preview = self.page.evaluate_handle(LAST_REPLY_IMAGE, self._baseline_assistant).as_element()
+            if preview is None:
+                return None
+            folder.mkdir(parents=True, exist_ok=True)
+            preview.scroll_into_view_if_needed(timeout=2000)
+            preview.click(timeout=3000)
+            selector = self._sel("download_button", DOWNLOAD_BUTTON)
+            button, deadline = None, time.monotonic() + 8
+            while button is None and time.monotonic() < deadline:
+                candidates = self.page.locator(selector)
+                button = next((candidates.nth(i) for i in range(candidates.count())
+                               if candidates.nth(i).is_visible() and candidates.nth(i).is_enabled()), None)
+                if button is None:
+                    self.page.wait_for_timeout(250)
+            if button is None:
+                return None
+            with self.page.expect_download(timeout=30000) as pending:
+                button.click(timeout=5000)
+            pending.value.save_as(str(temp))
+            return temp.read_bytes()
+        except Exception as exc:
+            log.warning("ChatGPT image download was unavailable (%s); reading the image from the page", exc)
+            return None
+        finally:
+            temp.unlink(missing_ok=True)
+            self._close_viewer()
+
+    def _close_viewer(self) -> None:
+        try:
+            close = self.page.locator('button[aria-label="Close viewer"]').first
+            if close.count() and close.is_visible():
+                close.click(timeout=2000)
+            else:
+                self.page.keyboard.press("Escape")
+        except Exception:
+            pass
+
     def _wait_image(self) -> None:
         timeout = float(self.cfg.get("chatgpt.generation_timeout_sec", 300))
         deadline = time.monotonic() + timeout
-        stable = 0
+        stable, previous = 0, []
         while time.monotonic() < deadline:
-            count = 0
+            self._dismiss_comparison()
             try:
-                count = int(self.page.evaluate("""() => {
-                  const nodes = Array.from(document.querySelectorAll('[data-message-author-role="assistant"]'));
-                  if (nodes.length <= %d) return 0;
-                  return Array.from(nodes[nodes.length - 1].querySelectorAll('img'))
-                    .filter(img => img.complete && img.naturalWidth >= 200 && img.naturalHeight >= 200).length;
-                }""" % self._baseline_assistant))
+                sources = list(self.page.evaluate(REPLY_IMAGE_SOURCES, self._baseline_assistant) or [])
             except Exception:
-                count = 0
-            if count and not self._stop_visible():
+                sources = []
+            # The same finished image must be shown on consecutive checks; a
+            # preview that is still rendering changes its source or size.
+            if sources and sources == previous and not self._generating():
                 stable += 1
                 if stable >= 3:
                     return
             else:
                 stable = 0
+            previous = sources
             self.page.wait_for_timeout(1000)
         text = self._last_assistant_text()[:500]
-        if self._assistant_count() > self._baseline_assistant and not self._stop_visible() and not self._collect_images():
+        if self._assistant_count() > self._baseline_assistant and not self._generating() and not self._collect_images():
             raise ChatGPTError("ChatGPT completed without a usable image" + (f": {text}" if text else ""))
         raise ChatGPTSubmissionUncertain("ChatGPT image generation completion is uncertain; automatic resend stopped")
 
@@ -423,16 +695,24 @@ class ChatGPTWeb:
         self._upload_images(reference_images)
         self._submit(prompt)
         self._wait_image()
-        images = self._collect_images()
-        if not images:
-            raise ChatGPTError("ChatGPT's latest response contained no downloadable image")
         # Only the newest assistant response is eligible; never accept a prior
-        # conversation image as the result for this slot.
+        # conversation image as the result for this slot. The viewer's Download
+        # button is preferred; the image shown on the page is the fallback.
         errors = []
+        downloaded = self._download_image(Path(dest))
+        if downloaded:
+            try:
+                digest = validator._save_candidate(downloaded, Path(dest))
+                return {"ok": True, "path": str(dest), "sha256": digest, "capture": "download"}
+            except Exception as exc:
+                errors.append(str(exc))
+        images = [raw for raw in self._collect_images() if raw != downloaded]
+        if not images and not errors:
+            raise ChatGPTError("ChatGPT's latest response contained no downloadable image")
         for raw in images:
             try:
                 digest = validator._save_candidate(raw, Path(dest))
-                return {"ok": True, "path": str(dest), "sha256": digest}
+                return {"ok": True, "path": str(dest), "sha256": digest, "capture": "page"}
             except Exception as exc:
                 errors.append(str(exc))
         raise ChatGPTError("ChatGPT image failed validation: " + "; ".join(errors[:3]))

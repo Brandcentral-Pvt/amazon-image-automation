@@ -15,8 +15,10 @@ import re
 import secrets
 import shutil
 import socket
+import tempfile
 import threading
 import time
+import zipfile
 import urllib.error
 import urllib.request
 from contextlib import asynccontextmanager, contextmanager
@@ -28,7 +30,7 @@ from typing import Any, Callable, Literal
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from filelock import Timeout
 from pydantic import Field, field_validator
@@ -38,7 +40,7 @@ from .api_settings import SettingsUpdate, StrictModel, persist_settings, public_
 from .config import Config, ConfigError, load_config, validate_out_folder
 from .browser import _gemini_cdp_endpoint
 from .gemini_session import (cdp_reachable, dedicated_profile_dir, open_automation_chrome,
-                             open_normal_login, verify_gemini_ui)
+                             open_normal_login, verify_chatgpt_ui, verify_gemini_ui)
 from .jobs import JobConflict, JobManager, UNFINISHED, public_job, utc_now
 from .pipeline import Pipeline, write_bundle_index
 from .provenance import current_proof as _current_proof
@@ -98,6 +100,33 @@ class GenerateRequest(ASINRequest):
     @classmethod
     def valid_slots(cls, values):
         return list(dict.fromkeys(normalize_slot(value) for value in values)) if values else values
+
+
+class DownloadRequest(ASINRequest):
+    """Generated images of one or more products, packed into a single ZIP."""
+    asins: list[str] = Field(min_length=1, max_length=200)
+    slotIds: list[str] | None = Field(default=None, min_length=1, max_length=8)
+    approvedOnly: bool = False
+
+    @field_validator("slotIds")
+    @classmethod
+    def valid_slots(cls, values):
+        return list(dict.fromkeys(normalize_slot(value) for value in values)) if values else values
+
+
+class OutputFolderRequest(StrictModel):
+    name: str = Field(min_length=1, max_length=64)
+
+    @field_validator("name")
+    @classmethod
+    def valid_name(cls, value):
+        name = validate_out_folder(value)
+        if not name:
+            raise ValueError("Enter a folder name.")
+        # A ten-character name would be listed as a product, not as a folder.
+        if ASIN_PATTERN.fullmatch(name.upper()):
+            raise ValueError("A folder name cannot look like an ASIN (ten letters or digits).")
+        return name
 
 
 class JobControlRequest(StrictModel):
@@ -550,20 +579,120 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
 
     protected = [Depends(authorize)]
 
-    @application.get("/api/outputs", dependencies=protected)
-    def list_outputs():
+    def output_folders() -> dict[str, Any]:
         """Existing batch/seller folders under output.root (never nested paths)."""
         base = cfg().out_root()
+
+        def products(directory: Path) -> int:
+            try:
+                return sum(entry.is_dir() and bool(ASIN_PATTERN.fullmatch(entry.name))
+                           for entry in directory.iterdir())
+            except OSError:
+                return 0
+
         folders = []
         if base.is_dir() and not base.is_symlink():
             for entry in base.iterdir():
+                # Names starting with "_" or "." are working directories, not batches.
                 if (entry.is_dir() and not entry.is_symlink()
                         and not ASIN_PATTERN.fullmatch(entry.name)):
                     try:
-                        folders.append(validate_out_folder(entry.name))
+                        name = validate_out_folder(entry.name)
                     except ValueError:
                         continue
-        return api_ok({"default": "", "folders": sorted(f for f in folders if f)})
+                    if name:
+                        folders.append({"name": name, "products": products(entry)})
+        folders.sort(key=lambda item: item["name"].casefold())
+        return {"default": "", "defaultProducts": products(base) if base.is_dir() else 0,
+                "folders": [item["name"] for item in folders], "details": folders}
+
+    @application.get("/api/outputs", dependencies=protected)
+    def list_outputs():
+        return api_ok(output_folders())
+
+    @application.post("/api/outputs", dependencies=protected, status_code=201)
+    def create_output(req: OutputFolderRequest):
+        """Create output/<name> so a batch or seller can be selected before its first job."""
+        base = cfg().out_root().resolve()
+        target = (base / req.name).resolve()
+        if target.parent != base:
+            raise HTTPException(422, "Output folder must be directly inside the output directory.")
+        existed = target.is_dir()
+        with operation_lock:
+            target.mkdir(parents=True, exist_ok=True)
+        return api_ok({**output_folders(), "created": req.name},
+                      f"Folder {req.name} already exists." if existed else f"Folder {req.name} created.")
+
+    @application.post("/api/download", dependencies=protected)
+    def download_images(req: DownloadRequest):
+        """Stream the current, verified generated images of the requested products as a ZIP."""
+        settings = scoped_settings(req.out)
+        wanted = set(req.slotIds or [])
+        files: list[tuple[Path, str]] = []
+        for asin in req.asins:
+            try:
+                slots = _slots(settings, asin)
+            except HTTPException:
+                continue  # unknown here; other requested products are still packed
+            for slot in slots:
+                if slot["status"] != "completed" or (wanted and slot["id"] not in wanted):
+                    continue
+                if req.approvedOnly and slot["reviewStatus"] != "approved":
+                    continue
+                path = _image_path(settings, asin, {"file": slot.get("file")})
+                if path:
+                    files.append((path, f"{asin}/{path.name}"))
+        if not files:
+            raise HTTPException(404, "No approved images to download yet." if req.approvedOnly
+                                else "No completed images to download yet.")
+        # Images are already compressed, so they are stored rather than deflated.
+        archive = tempfile.SpooledTemporaryFile(max_size=32 * 1024 * 1024)
+        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+            for path, name in files:
+                bundle.write(path, name)
+        size = archive.tell()
+        archive.seek(0)
+
+        def chunks():
+            try:
+                while block := archive.read(1024 * 1024):
+                    yield block
+            finally:
+                archive.close()
+
+        label = req.asins[0] if len(req.asins) == 1 else f"{len(req.asins)}-products"
+        filename = f"{settings.out_folder or 'images'}-{label}.zip"
+        return StreamingResponse(chunks(), media_type="application/zip", headers={
+            "Content-Disposition": f'attachment; filename="{filename}"', "Content-Length": str(size),
+            "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
+            "X-Image-Count": str(len(files))})
+
+    @application.get("/api/asins/{asin}/plan", dependencies=protected)
+    def get_plan(asin: str, out: str = ""):
+        """The saved creative plan: who planned it, the invented model, and each panel prompt."""
+        asin = normalize_asin(asin)
+        settings = scoped_settings(out)
+        directory = _asin_dir(settings, asin)
+        path = directory / "prompts" / "prompts.json"
+        if path.is_symlink() or not path.resolve().is_relative_to(directory):
+            raise ValueError("Prompt path is outside its ASIN directory.")
+        document = read_json(path, {})
+        if not isinstance(document, dict) or not document.get("slots"):
+            raise HTTPException(404, "No prompts have been prepared for this product yet.")
+        casting = document.get("casting") if isinstance(document.get("casting"), dict) else {}
+        return api_ok({
+            "plannedBy": str(document.get("planned_by") or "local"),
+            "provider": str(document.get("provider") or ""),
+            "modelRequired": bool(casting.get("model_required")),
+            "modelCard": _safe_detail(casting.get("model_card")),
+            "backgroundFamily": _safe_detail(casting.get("background_family")),
+            "audience": _safe_detail(casting.get("audience")),
+            "panels": [{"id": str(item.get("slot_id")), "order": item.get("order"),
+                        "title": str(item.get("title") or ""),
+                        "promptSource": str(item.get("prompt_source") or ""),
+                        "prompt": str(item.get("prompt") or "")}
+                       for item in document["slots"] if isinstance(item, dict)],
+        })
 
     @application.get("/api/asins", dependencies=protected)
     def list_asins(request: Request, search: str = "", status: list[str] = Query(default=[]),
@@ -757,33 +886,45 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         if cfg().get("gemini.browser_mode", "existing") != "existing":
             raise HTTPException(409, "Select Existing Chrome in Settings and save before connecting Gemini.")
 
+    def provider_labels() -> tuple[str, str, str]:
+        """Selected provider, its display name, and the account its site signs in with."""
+        provider = str(cfg().get("generation.provider", "gemini")).strip().lower()
+        return (("chatgpt", "ChatGPT", "ChatGPT") if provider == "chatgpt"
+                else ("gemini", "Gemini", "Google"))
+
     def gemini_connection() -> dict[str, Any]:
         settings = cfg()
+        provider, label, account = provider_labels()
         mode = str(settings.get("gemini.browser_mode", "existing"))
         profile = dedicated_profile_dir(settings)
         connected = False
         if mode == "existing":
             connected = cdp_reachable(_gemini_cdp_endpoint(settings))
+        # A check made for the other provider says nothing about this one.
+        if gemini_check and gemini_check.get("provider", provider) != provider:
+            gemini_check.clear()
         if not connected and gemini_check.get("state") not in (None, "sign_in_open"):
             gemini_check.clear()
         recent = (connected and gemini_check.get("checkedMonotonic") is not None
                   and time.monotonic() - gemini_check["checkedMonotonic"] <= 120)
         if mode != "existing":
             state = "unsupported"
-            detail = "Set browser connection to Existing Chrome in Settings to use the secure Gemini connect flow."
+            detail = f"Set browser connection to Existing Chrome in Settings to use the secure {label} connect flow."
         elif connected:
             state = gemini_check.get("state", "browser_ready") if recent else "browser_ready"
             detail = (gemini_check.get("detail") if recent else
-                      "Chrome is connected. Check the Gemini tab to confirm that the prompt editor is available.")
+                      f"Chrome is connected. Check the {label} tab to confirm that the prompt editor is available.")
         elif gemini_check.get("state") == "sign_in_open":
             state = "sign_in_open"
-            detail = "Sign in to Google in the normal Chrome window. Close that Chrome profile, then start the saved session."
+            detail = f"Sign in to {account} in the normal Chrome window. Close that Chrome profile, then start the saved session."
         else:
             state = "disconnected"
-            detail = ("A saved browser profile is available. Start the saved session, then check Gemini."
+            detail = (f"A saved browser profile is available. Start the saved session, then check {label}."
                       if profile.is_dir() else
-                      "Gemini is not connected. Select Connect Gemini to sign in using installed Google Chrome.")
+                      f"{label} is not connected. Select Connect {label} to sign in using installed Google Chrome.")
         return {
+            "provider": provider,
+            "providerLabel": label,
             "state": state,
             "detail": detail,
             "browserMode": mode,
@@ -807,39 +948,43 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                     open_normal_login(cfg())
                 except (RuntimeError, OSError, ValueError) as exc:
                     raise HTTPException(409, _safe_detail(exc)) from exc
+            provider, _label, account = provider_labels()
             gemini_check.clear()
-            gemini_check["state"] = "sign_in_open"
-        return api_ok(gemini_connection(), "Normal Chrome opened for Google sign-in. Close it after signing in.")
+            gemini_check.update(state="sign_in_open", provider=provider)
+        return api_ok(gemini_connection(), f"Normal Chrome opened for {account} sign-in. Close it after signing in.")
 
     @application.post("/api/gemini/start", dependencies=protected)
     def start_gemini_browser(request: Request):
         require_local_gemini_action(request)
         with operation_lock:
             with _write_lock(cfg()):
+                label = provider_labels()[1]
                 if not dedicated_profile_dir(cfg()).is_dir():
-                    raise HTTPException(409, "No saved Chrome profile yet. Select Connect Gemini and sign in first.")
+                    raise HTTPException(409, f"No saved Chrome profile yet. Select Connect {label} and sign in first.")
                 try:
                     open_automation_chrome(cfg())
                 except (RuntimeError, OSError, ValueError) as exc:
                     raise HTTPException(409, _safe_detail(exc)) from exc
             gemini_check.clear()
-        return api_ok(gemini_connection(), "Chrome started using the same saved Google profile.")
+        return api_ok(gemini_connection(), "Chrome started using the same saved profile.")
 
     @application.post("/api/gemini/verify", dependencies=protected)
     def verify_gemini_connection(request: Request):
         require_local_gemini_action(request)
         with operation_lock:
+            provider, label, _account = provider_labels()
             with _write_lock(cfg()):
-                result = verify_gemini_ui(cfg())
+                result = (verify_chatgpt_ui if provider == "chatgpt" else verify_gemini_ui)(cfg())
             gemini_check.clear()
             if result["state"] != "disconnected":
                 gemini_check.update({
+                    "provider": provider,
                     "state": result["state"],
                     "detail": result["detail"],
                     "checkedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
                     "checkedMonotonic": time.monotonic(),
                 })
-        return api_ok(gemini_connection(), "Gemini browser check completed.")
+        return api_ok(gemini_connection(), f"{label} browser check completed.")
 
     @application.get("/health", include_in_schema=False)
     def liveness():
@@ -852,10 +997,12 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         mode = settings.get("gemini.browser_mode", "existing")
         reachable = _probe_cdp(settings.get("gemini.cdp_url", "http://127.0.0.1:9222")) if mode == "existing" else None
         provider = str(settings.get("generation.provider", "gemini")).lower()
-        gemini_verified = bool(reachable and gemini_check.get("state") == "ready"
-                               and gemini_check.get("checkedMonotonic") is not None
-                               and time.monotonic() - gemini_check["checkedMonotonic"] <= 120)
-        verified = provider == "gemini" and gemini_verified
+        checked = bool(reachable and gemini_check.get("state") == "ready"
+                       and gemini_check.get("checkedMonotonic") is not None
+                       and time.monotonic() - gemini_check["checkedMonotonic"] <= 120)
+        checked_provider = gemini_check.get("provider", "gemini")
+        gemini_verified = checked and checked_provider == "gemini"
+        verified = checked and checked_provider == provider
         provider_label = "ChatGPT" if provider == "chatgpt" else "Gemini"
         gemini_detail = (
             "Gemini editor was verified recently. Quota and future login validity are not guaranteed."
@@ -866,7 +1013,9 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             if mode == "existing" else
             "Isolated browser mode is configured. Browser authentication has not been tested.")
         provider_detail = (
-            "Chrome is reachable. Sign in to chatgpt.com in this dedicated profile; the ChatGPT editor is not verified by this health check."
+            "ChatGPT editor was verified recently. Image quota and future login validity are not guaranteed."
+            if provider == "chatgpt" and verified else
+            "Chrome is reachable. Open the ChatGPT connection to check that chatgpt.com is signed in."
             if provider == "chatgpt" and reachable else
             "The local Chrome session is disconnected. Start the saved browser session."
             if provider == "chatgpt" else

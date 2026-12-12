@@ -159,3 +159,69 @@ def test_images_editor_ready_when_only_rich_textarea_is_visible():
 
     result = classify_gemini_page(Page(), 'div[contenteditable="true"][role="textbox"]')
     assert result["state"] == "ready"
+
+
+def chatgpt_cfg(tmp_path):
+    config = cfg(tmp_path)
+    config.data["generation"] = {"provider": "chatgpt"}
+    config.data["chatgpt"] = {"url": "https://chatgpt.com/"}
+    return config
+
+
+def test_chatgpt_provider_opens_chatgpt_not_gemini(tmp_path):
+    config = chatgpt_cfg(tmp_path)
+    with patch("src.gemini_session.installed_chrome", return_value=Path("/chrome")), \
+         patch("src.gemini_session.cdp_reachable", return_value=False), \
+         patch("src.gemini_session.subprocess.Popen") as popen:
+        open_normal_login(config)
+    assert popen.call_args.args[0][-1] == "https://chatgpt.com/"
+    with patch("src.gemini_session.installed_chrome", return_value=Path("/chrome")), \
+         patch("src.gemini_session.cdp_reachable", side_effect=[False, True]), \
+         patch("src.gemini_session.subprocess.Popen") as popen:
+        open_automation_chrome(config)
+    args = popen.call_args.args[0]
+    assert args[-1] == "https://chatgpt.com/"
+    assert not any("gemini.google.com" in arg for arg in args)
+
+
+class FakeChatGPTPage:
+    def __init__(self, url="https://chatgpt.com/", signed_out=False, editor=True):
+        self.url = url
+        self._signed_out = signed_out
+        self._editor = editor
+
+    def evaluate(self, _script):
+        return self._signed_out
+
+    def locator(self, _selector):
+        from unittest.mock import Mock
+        locator = Mock()
+        locator.first.is_visible.return_value = self._editor
+        return locator
+
+
+def test_chatgpt_signed_out_composer_is_not_reported_ready():
+    from src.gemini_session import classify_chatgpt_page
+
+    selectors = ("#prompt-textarea",)
+    assert classify_chatgpt_page(FakeChatGPTPage(), selectors)["state"] == "ready"
+    # chatgpt.com shows a composer to signed-out visitors as well.
+    signed_out = classify_chatgpt_page(FakeChatGPTPage(signed_out=True), selectors)
+    assert signed_out["state"] == "needs_login"
+    auth = classify_chatgpt_page(
+        FakeChatGPTPage(url="https://auth.openai.com/log-in", editor=False), selectors)
+    assert auth["state"] == "needs_login"
+    loading = classify_chatgpt_page(FakeChatGPTPage(editor=False), selectors)
+    assert loading["state"] == "browser_ready"
+
+
+def test_provider_check_uses_the_selected_site(tmp_path):
+    from src import gemini_session
+
+    with patch.object(gemini_session, "verify_chatgpt_ui", return_value={"state": "ready"}) as chatgpt, \
+         patch.object(gemini_session, "verify_gemini_ui", return_value={"state": "ready"}) as gemini:
+        gemini_session.verify_provider_ui(chatgpt_cfg(tmp_path))
+        chatgpt.assert_called_once()
+        gemini.assert_not_called()
+        gemini_session.verify_provider_ui(cfg(tmp_path))
+        gemini.assert_called_once()

@@ -196,6 +196,22 @@ def test_ambiguous_submission_stops_entire_batch_without_retry(generation):
     assert pipeline.load_manifest(ASIN)["slots"][SLOT_IDS[0]]["attempts"] == 1
 
 
+def test_plan_limit_stops_the_batch_and_every_slot_names_the_reason(generation):
+    pipeline, driver = generation
+    class LimitReached(RuntimeError):
+        stops_batch = True
+    driver.error = LimitReached("ChatGPT is not accepting uploads on this account")
+    pipeline.cfg.data["gemini"]["slot_retries"] = 2
+    result = pipeline.generate([ASIN])
+    assert result["slots_failed"] == 8
+    # No retry of the first slot and no attempt at the other seven.
+    assert len(driver.calls) == 1
+    slots = pipeline.load_manifest(ASIN)["slots"]
+    assert "not accepting uploads" in slots[SLOT_IDS[0]]["error"]
+    for slot_id in SLOT_IDS[1:]:
+        assert slots[slot_id]["error"].startswith("Batch stopped: ChatGPT is not accepting uploads")
+
+
 def test_checkpoint_cancellation_propagates(generation):
     pipeline, driver = generation
     def cancel():

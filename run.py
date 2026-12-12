@@ -111,23 +111,35 @@ def _asins(args) -> list[str]:
     return out
 
 
+def _provider_label(cfg) -> str:
+    from src.backends import provider_name
+
+    return "ChatGPT" if provider_name(cfg) == "chatgpt" else "Gemini"
+
+
 def cmd_login(args) -> int:
+    from src.backends import backend_url
     from src.gemini_session import open_normal_login
 
-    profile = open_normal_login(_config(args))
+    cfg = _config(args)
+    profile = open_normal_login(cfg)
     print(f"Installed Google Chrome opened with persistent profile: {profile}")
-    print("Sign in to Google and open Gemini in that normal browser window.")
+    if _provider_label(cfg) == "ChatGPT":
+        print(f"Sign in to ChatGPT at {backend_url(cfg)} in that normal browser window.")
+    else:
+        print("Sign in to Google and open Gemini in that normal browser window.")
     print("Close ALL windows using this dedicated profile after sign-in.")
     print("Then run: python run.py browser-start")
-    print("The profile is reused across runs. Google may still require reauthentication.")
+    print("The profile is reused across runs. The site may still require reauthentication.")
     return 0
 
 
 def cmd_browser_start(args) -> int:
     from src.gemini_session import open_automation_chrome
 
-    profile, launched = open_automation_chrome(_config(args))
-    print(f"{'Started' if launched else 'Reusing'} Chrome for Gemini with profile: {profile}")
+    cfg = _config(args)
+    profile, launched = open_automation_chrome(cfg)
+    print(f"{'Started' if launched else 'Reusing'} Chrome for {_provider_label(cfg)} with profile: {profile}")
     print("Run: python run.py browser-status")
     print("Chrome stays open after generation finishes.")
     return 0
@@ -264,7 +276,7 @@ def cmd_health(args) -> int:
     5. Required directories exist
     6. Playwright is installed
     """
-    from src.gemini_session import browser_status, verify_gemini_ui
+    from src.gemini_session import browser_status, verify_provider_ui
     import subprocess
     import sys
     
@@ -352,18 +364,19 @@ def cmd_health(args) -> int:
             exists = logs_dir.exists()
             print(f"   Logs: {'[OK]' if exists else '[FAIL]'} {logs_dir}")
     
-    # 6. Optional: Full Gemini UI verification
+    # 6. Optional: full UI verification of the selected provider
     if args.deep:
-        print("\n6. Gemini UI Verification (deep check):")
+        label = _provider_label(cfg)
+        print(f"\n6. {label} UI Verification (deep check):")
         try:
-            ui_result = verify_gemini_ui(cfg)
+            ui_result = verify_provider_ui(cfg)
             print(f"   State: {ui_result['state']}")
             print(f"   Detail: {ui_result['detail']}")
             if ui_result['state'] == 'ready':
-                print("   [OK] Gemini ready for generation")
+                print(f"   [OK] {label} ready for generation")
             elif ui_result['state'] == 'needs_login':
-                print("   [FAIL] Google sign-in required")
-                print("      Run: python run.py login")
+                print(f"   [FAIL] {label} sign-in required")
+                print("      Close this Chrome, then run: python run.py login")
             else:
                 print("   [WARN] Browser connected but UI state uncertain")
         except Exception as exc:
@@ -538,7 +551,7 @@ def build_parser() -> argparse.ArgumentParser:
                    notes="", asins=None, asin=None, out="")
     sub = p.add_subparsers(dest="cmd", required=True)
 
-    _common(sub.add_parser("login", help="open normal installed Chrome for a persistent Google sign-in"))
+    _common(sub.add_parser("login", help="open normal installed Chrome to sign in to the selected provider (Gemini or ChatGPT)"))
     _common(sub.add_parser("browser-start", help="start attachable Chrome with that same dedicated profile"))
     _common(sub.add_parser("browser-status", help="check local Chrome debugger availability without accessing cookies"))
 
@@ -557,7 +570,7 @@ def build_parser() -> argparse.ArgumentParser:
     health_sp = sub.add_parser("health", help="comprehensive system health check")
     _common(health_sp)
     health_sp.add_argument("--deep", action="store_true",
-                           help="also verify Gemini UI readiness (requires Chrome running with CDP)")
+                           help="also verify the selected provider's UI readiness (requires Chrome running with CDP)")
 
     _common(sub.add_parser("auto", help="single-command: auto-start Chrome + scrape + generate (full workflow)"))
 
