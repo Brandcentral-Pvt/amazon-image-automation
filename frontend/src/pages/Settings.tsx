@@ -23,7 +23,6 @@ interface Field {
   min?: number;
   max?: number;
   readOnly?: boolean;
-  default?: number | string | boolean;
 }
 const fields: Record<Group, Field[]> = {
   generation: [
@@ -37,7 +36,6 @@ const fields: Record<Group, Field[]> = {
   ],
   chatgpt: [
     { key: "maxReferenceImages", label: "Maximum reference images", type: "number", min: 1, max: 20 },
-    { key: "parallelTabs", label: "Parallel ChatGPT tabs (1-8)", type: "number", min: 1, max: 8, default: 7 },
     { key: "generationTimeoutSec", label: "Image generation timeout (seconds)", type: "number", min: 30, max: 900 },
     { key: "planningTimeoutSec", label: "Prompt planning timeout (seconds)", type: "number", min: 30, max: 900 },
     { key: "uploadTimeoutSec", label: "Reference upload timeout (seconds)", type: "number", min: 10, max: 180 },
@@ -148,6 +146,12 @@ const fields: Record<Group, Field[]> = {
       label: "Use the selected website model to plan prompts for all eight panels",
       type: "check",
       help: "The plan is validated and wrapped in local product-fidelity rules; if planning fails, local prompts are used.",
+    },
+    {
+      key: "autoGenerateAfterScrape",
+      label: "Auto-generate images after scrape",
+      type: "check",
+      help: "When enabled, image generation starts automatically right after a successful scrape — no manual step needed.",
     },
   ],
   scraper: [
@@ -417,10 +421,8 @@ export function SettingsPage() {
                                 value={
                                   typeof value === "number" ||
                                   typeof value === "string"
-                                    ? String(value)
-                                    : field.default != null
-                                      ? String(field.default)
-                                      : ""
+                                    ? value
+                                    : ""
                                 }
                                 min={field.min}
                                 max={field.max}

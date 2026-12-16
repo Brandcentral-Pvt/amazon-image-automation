@@ -154,6 +154,9 @@ studio:
   model_policy: fresh
   # Main image is always pure white. This controls supporting images only.
   background_policy: consistent
+  # Automatically start image generation right after a successful scrape,
+  # so you don't have to open the Generation page and click manually.
+  auto_generate_after_scrape: true
 
 # Explicit seller corrections take priority over local category inference.
 casting:

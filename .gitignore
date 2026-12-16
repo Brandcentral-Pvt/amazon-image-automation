@@ -14,8 +14,6 @@ data/tracking.csv
 data/tracking.csv.lock
 data/*.sqlite3*
 data/*.worker.lock
-data/.users.json
-data/.users.json.tmp
 frontend/node_modules/
 frontend/dist/
 frontend/coverage/

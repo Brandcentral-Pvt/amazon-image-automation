@@ -138,12 +138,11 @@ export interface Settings {
   };
   chatgpt: {
     maxReferenceImages: number;
-    parallelTabs: number;
     generationTimeoutSec: number;
     planningTimeoutSec: number;
     uploadTimeoutSec: number;
   };
-  studio: { panelWidth: number; panelHeight: number; panelCount: number; aiPlanning: boolean };
+  studio: { panelWidth: number; panelHeight: number; panelCount: number; aiPlanning: boolean; autoGenerateAfterScrape: boolean };
   scraper: {
     domain: string;
     locale: string;

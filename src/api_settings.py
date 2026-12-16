@@ -154,6 +154,7 @@ SETTINGS_MAP = {
         "panelWidth": ("studio.panel_width", 1536),
         "panelHeight": ("studio.panel_height", 2048),
         "aiPlanning": ("studio.ai_planning", True),
+        "autoGenerateAfterScrape": ("studio.auto_generate_after_scrape", True),
     },
     "scraper": {
         "domain": ("amazon.domain", "amazon.in"), "locale": ("amazon.locale", "en-IN"),

@@ -47,7 +47,6 @@ const settings: Settings = {
   generation: { provider: "gemini" },
   chatgpt: {
     maxReferenceImages: 6,
-    parallelTabs: 7,
     generationTimeoutSec: 300,
     planningTimeoutSec: 240,
     uploadTimeoutSec: 45,
@@ -66,7 +65,7 @@ const settings: Settings = {
     newChatPerSlot: false,
     aspectRatio: "3:4",
   },
-  studio: { panelWidth: 1536, panelHeight: 2048, panelCount: 8, aiPlanning: true },
+  studio: { panelWidth: 1536, panelHeight: 2048, panelCount: 8, aiPlanning: true, autoGenerateAfterScrape: true },
   scraper: {
     domain: "amazon.in",
     locale: "en-IN",

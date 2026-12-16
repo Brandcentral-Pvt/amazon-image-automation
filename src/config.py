@@ -143,6 +143,8 @@ class Config:
             raise ConfigError("studio.model_policy must be fresh or preserve_reference")
         if self.get("studio.background_policy", "consistent") not in ("consistent", "preserve_reference"):
             raise ConfigError("studio.background_policy must be consistent or preserve_reference")
+        if not isinstance(self.get("studio.auto_generate_after_scrape", True), bool):
+            raise ConfigError("studio.auto_generate_after_scrape must be true or false")
         check_provider = str(self.get("generation.provider", "gemini")).strip().lower()
         for key in ("enabled", "reject_reference_echo", "reject_duplicate_panel"):
             if self.get(f"{check_provider}.image_check.{key}", True) is False:
