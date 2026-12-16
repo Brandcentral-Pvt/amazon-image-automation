@@ -50,11 +50,12 @@ def ensure_dir(path: Path | str) -> Path:
     return p
 
 
-def operation_lock(cfg, timeout: float = 30):
-    """Serialize browser/file mutations across API workers and CLI processes."""
+def operation_lock(cfg, user_id: str | None = None, timeout: float = 30):
+    """Serialize browser/file mutations per user so each user gets their own browser window."""
     from filelock import FileLock
     directory = ensure_dir(cfg.out_root() / ".locks")
-    return FileLock(str(directory / "pipeline.lock"), timeout=timeout)
+    suffix = f"_{user_id}" if user_id else ""
+    return FileLock(str(directory / f"pipeline{suffix}.lock"), timeout=timeout)
 
 
 def utc_now() -> str:

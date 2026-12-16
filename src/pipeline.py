@@ -95,11 +95,13 @@ def write_bundle_index(cfg: Config, asin: str, manifest: dict[str, Any]) -> None
 class Pipeline:
     def __init__(self, cfg: Config, dry_run: bool = False, force: bool = False,
                  on_event: Callable[[dict], None] | None = None,
-                 check_control: Callable[[], None] | None = None):
+                 check_control: Callable[[], None] | None = None,
+                 user_id: str | None = None):
         cfg.validate()
         self.cfg, self.dry_run, self.force = cfg, dry_run, force
         self.on_event, self.check_control = on_event, check_control
         self.tracker = build_tracker(cfg)
+        self.user_id = user_id
 
     def _checkpoint(self) -> None:
         if self.check_control:
@@ -310,14 +312,17 @@ class Pipeline:
         return plan
 
     def generate(self, asins: list[str], only_slots: list[str] | None = None,
-                 extra_notes: str = "") -> dict[str, Any]:
+                 extra_notes: str = "", user_id: str | None = None) -> dict[str, Any]:
         asins = self._asins(asins)
         selected = list(SLOT_IDS) if only_slots is None else list(dict.fromkeys(only_slots))
         if not selected or any(s not in SLOT_IDS for s in selected):
             raise ValueError("only_slots must contain one or more canonical slot IDs")
+        if user_id:
+            self.user_id = user_id
         stats = {"ok": 0, "failed": 0, "slots_ok": 0, "slots_failed": 0}
-        self._event("plan", asins=asins, slots_total=len(selected) * len(asins))
-        with operation_lock(self.cfg):
+        self._event("plan", asins=asins, slots_total=len(selected) * len(asins),
+                    user_id=self.user_id)
+        with operation_lock(self.cfg, user_id=self.user_id):
             for asin in asins:
                 self._checkpoint()
                 self._event("asin_start", asin=asin, stage="generate")
@@ -345,7 +350,8 @@ class Pipeline:
                         result = {"ok": 1}
                         self._event("asin_complete", asin=asin, status="prepared")
                     else:
-                        result = self._generate_one(None, asin, product, bundle, refs, only_slots=selected)
+                        result = self._generate_one(None, asin, product, bundle, refs,
+                                                    only_slots=selected, user_id=self.user_id)
                 except PipelineCancelled:
                     raise
                 except Exception as exc:
@@ -370,7 +376,8 @@ class Pipeline:
         return stats
 
     def _generate_one(self, client, asin: str, product: ProductData, bundle: list[dict],
-                      refs: list[Path], master: str = "", only_slots: list[str] | None = None) -> dict[str, int]:
+                      refs: list[Path], master: str = "", only_slots: list[str] | None = None,
+                      user_id: str | None = None) -> dict[str, int]:
         """Prepare cache state before opening a browser; fake clients support offline tests."""
         if not refs:
             raise ValueError("Product reference images are mandatory")
@@ -433,11 +440,15 @@ class Pipeline:
         else:
             manifest.pop("model_anchor", None)
         self.save_manifest(asin, manifest)
+        if user_id:
+            manifest["user_id"] = user_id
+        self.save_manifest(asin, manifest)
         if not pending:
             return self._finish(asin, product, manifest, cached, 0)
         if client is None:
             driver_class = get_driver(self.cfg)
-            with driver_class(self.cfg, headless=self.cfg.get("browser.headless", False)) as generator:
+            with driver_class(self.cfg, headless=self.cfg.get("browser.headless", False),
+                              user_id=user_id) as generator:
                 return self._run_pending(generator, asin, product, pending, refs, manifest,
                                          accepted, reference_hashes, seen, cached, state)
         return self._run_pending(client, asin, product, pending, refs, manifest,

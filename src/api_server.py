@@ -79,6 +79,7 @@ def normalize_slot(value: str) -> str:
 class ASINRequest(StrictModel):
     asins: list[str] = Field(min_length=1, max_length=1000)
     out: str = Field(default="", max_length=64)
+    user_id: str = Field(default="default", max_length=64)
 
     @field_validator("asins")
     @classmethod
@@ -89,6 +90,14 @@ class ASINRequest(StrictModel):
     @classmethod
     def valid_out(cls, value):
         return validate_out_folder(value)
+
+    @field_validator("user_id")
+    @classmethod
+    def valid_user_id(cls, value):
+        import re as _re
+        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value or ""):
+            raise ValueError("User ID must be letters, digits, dot, underscore or hyphen (max 64 chars).")
+        return value or "default"
 
 
 class GenerateRequest(ASINRequest):
@@ -510,10 +519,13 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
 
     def execute(kind: str, payload: dict, event: Callable, control: Callable) -> dict:
         settings = _scoped_config(cfg(), payload.get("out", ""))
+        user_id = str(payload.get("user_id", "default"))
         if kind in {"generate", "scrape"}:
-            pipe = Pipeline(settings, force=payload.get("force", False), on_event=event, check_control=control)
+            pipe = Pipeline(settings, force=payload.get("force", False), on_event=event, check_control=control,
+                           user_id=user_id)
             if kind == "generate":
-                return pipe.generate(payload["asins"], only_slots=payload.get("onlySlots"), extra_notes=payload.get("notes", ""))
+                return pipe.generate(payload["asins"], only_slots=payload.get("onlySlots"),
+                                     extra_notes=payload.get("notes", ""), user_id=user_id)
             products = pipe.scrape(payload["asins"])
             good = sum(product.scrape_status == "ok" for product in products.values())
             return {"ok": good, "failed": len(payload["asins"]) - good}
