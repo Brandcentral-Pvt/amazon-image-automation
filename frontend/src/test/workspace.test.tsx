@@ -47,6 +47,7 @@ const settings: Settings = {
   generation: { provider: "gemini" },
   chatgpt: {
     maxReferenceImages: 6,
+    parallelTabs: 7,
     generationTimeoutSec: 300,
     planningTimeoutSec: 240,
     uploadTimeoutSec: 45,

@@ -23,6 +23,7 @@ interface Field {
   min?: number;
   max?: number;
   readOnly?: boolean;
+  default?: number | string | boolean;
 }
 const fields: Record<Group, Field[]> = {
   generation: [
@@ -36,6 +37,7 @@ const fields: Record<Group, Field[]> = {
   ],
   chatgpt: [
     { key: "maxReferenceImages", label: "Maximum reference images", type: "number", min: 1, max: 20 },
+    { key: "parallelTabs", label: "Parallel ChatGPT tabs (1-8)", type: "number", min: 1, max: 8, default: 7 },
     { key: "generationTimeoutSec", label: "Image generation timeout (seconds)", type: "number", min: 30, max: 900 },
     { key: "planningTimeoutSec", label: "Prompt planning timeout (seconds)", type: "number", min: 30, max: 900 },
     { key: "uploadTimeoutSec", label: "Reference upload timeout (seconds)", type: "number", min: 10, max: 180 },
@@ -415,8 +417,10 @@ export function SettingsPage() {
                                 value={
                                   typeof value === "number" ||
                                   typeof value === "string"
-                                    ? value
-                                    : ""
+                                    ? String(value)
+                                    : field.default != null
+                                      ? String(field.default)
+                                      : ""
                                 }
                                 min={field.min}
                                 max={field.max}

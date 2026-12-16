@@ -33,7 +33,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, StreamingResponse
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from filelock import Timeout
-from pydantic import Field, field_validator
+from pydantic import BaseModel, Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .api_settings import SettingsUpdate, StrictModel, persist_settings, public_settings, validate_cdp_url
@@ -46,6 +46,7 @@ from .pipeline import Pipeline, write_bundle_index
 from .provenance import current_proof as _current_proof
 from .prompt_gallery import SLOT_IDS
 from .utils import PROJECT_ROOT, image_fingerprint, operation_lock as pipeline_lock, read_json, sha256_file, verify_generated_image, write_json
+from .user_management import user_manager, UserManager
 from .wm_clean import _engine_dir, _resolve_model, clean_generated_image
 
 log = logging.getLogger("amz.api")
@@ -592,10 +593,24 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         if not credentials or credentials.scheme.lower() != "bearer" or not secrets.compare_digest(credentials.credentials.encode(), expected.encode()):
             raise HTTPException(401, "A valid dashboard API token is required.")
 
+    def authorize_user(request: Request) -> dict[str, Any]:
+        """Validate per-user API token from X-User-Token header."""
+        token = request.headers.get("x-user-token")
+        if not token:
+            raise HTTPException(401, "Authentication required. Provide X-User-Token header.")
+        user = user_manager.get_user_by_token(token)
+        if not user:
+            raise HTTPException(401, "Invalid or expired user token. Please log in again.")
+        if user.get("status") != "active":
+            raise HTTPException(403, "User account is not active.")
+        return user
+
     def manager(request: Request) -> JobManager:
         return request.app.state.jobs
 
-    protected = [Depends(authorize)]
+    # Public endpoints (no auth required) vs user-authenticated endpoints
+    public = []
+    protected = [Depends(authorize_user)]
 
     def output_folders() -> dict[str, Any]:
         """Existing batch/seller folders under output.root (never nested paths)."""
@@ -1080,6 +1095,143 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 saved.out_root().mkdir(parents=True, exist_ok=True)
                 current_config[0] = saved
         return api_ok(public_settings(saved), "Settings validated and saved.")
+
+    # ------------------------------------------------------------------ auth models (regular BaseModel, no extra="forbid")
+
+    class LoginRequest(BaseModel):
+        username: str = Field(min_length=1, max_length=64)
+        password: str = Field(min_length=1, max_length=128)
+
+    class RegisterRequest(BaseModel):
+        username: str = Field(min_length=3, max_length=64)
+        password: str = Field(min_length=6, max_length=128)
+        email: str = Field(max_length=128)
+        role: str = Field(default="user")
+
+    class ChangePasswordRequest(BaseModel):
+        old_password: str = Field(min_length=1, max_length=128)
+        new_password: str = Field(min_length=6, max_length=128)
+
+    class EmailTokenRequest(BaseModel):
+        email: str = Field(max_length=128)
+
+    # ------------------------------------------------------------------ auth routes (no auth required)
+
+    @application.post("/api/auth/login")
+    def api_login(req: LoginRequest):
+        try:
+            user = user_manager.authenticate(req.username, req.password)
+        except Exception as exc:
+            log.exception("Login authentication error for user %s", req.username)
+            raise HTTPException(500, "Authentication service error.") from exc
+        if not user:
+            log.warning("Failed login attempt for user: %s", req.username)
+            raise HTTPException(401, "Invalid username or password.")
+        log.info("Successful login for user: %s (role=%s)", req.username, user.get("role"))
+        return api_ok({
+            "token": user["api_token"],
+            "user": {k: v for k, v in user.items() if k not in ("password_hash", "salt", "api_token")},
+        }, "Login successful.")
+
+    @application.post("/api/auth/register")
+    def api_register(req: RegisterRequest):
+        user = user_manager.create_user(
+            req.username, req.password, req.email, req.role
+        )
+        if not user:
+            raise HTTPException(409, "User already exists.")
+        return api_ok({
+            "token": user["api_token"],
+            "user": {k: v for k, v in user.items() if k not in ("password_hash", "salt", "api_token")},
+        }, "Registration successful.")
+
+    @application.post("/api/auth/logout")
+    def api_logout():
+        return api_ok(None, "Logged out. Clear your stored token on the client side.")
+
+    @application.get("/api/auth/me")
+    def api_me(request: Request):
+        user = authorize_user(request)
+        return api_ok({"user": user})
+
+    @application.post("/api/auth/change-password")
+    def api_change_password(req: ChangePasswordRequest, request: Request):
+        user = authorize_user(request)
+        if not user_manager.change_password(user["username"], req.old_password, req.new_password):
+            raise HTTPException(400, "Current password is incorrect.")
+        return api_ok(None, "Password changed successfully.")
+
+    @application.post("/api/auth/rotate-token")
+    def api_rotate_token(request: Request):
+        user = authorize_user(request)
+        new_token = user_manager.rotate_token(user["username"])
+        if not new_token:
+            raise HTTPException(404, "User not found.")
+        return api_ok({"token": new_token}, "API token rotated successfully.")
+
+    @application.post("/api/auth/token-from-email")
+    def api_token_from_email(req: EmailTokenRequest):
+        """Generate a new API token for the user with the given email address.
+        No authentication required - any existing user can request their token."""
+        result = user_manager.generate_token_for_email(req.email)
+        if not result:
+            raise HTTPException(404, "No user found with that email address.")
+        return api_ok(
+            {
+                "token": result["api_token"],
+                "user": {
+                    "username": result["username"],
+                    "email": result["email"],
+                    "role": result["role"],
+                    "status": result["status"],
+                },
+            },
+            "API token generated successfully.",
+        )
+
+    # ------------------------------------------------------------------ user management routes (admin only)
+
+    def _require_admin(user: dict[str, Any]) -> dict[str, Any]:
+        if user.get("role") not in ("super_admin", "admin"):
+            raise HTTPException(403, "Admin access required.")
+        return user
+
+    @application.get("/api/users")
+    def api_list_users(request: Request):
+        current = authorize_user(request)
+        _require_admin(current)
+        return api_ok({"users": user_manager.list_users()})
+
+    @application.get("/api/users/{username}")
+    def api_get_user(username: str, request: Request):
+        current = authorize_user(request)
+        if username != current["username"] and current.get("role") != "super_admin":
+            raise HTTPException(403, "Can only view your own profile unless super admin.")
+        user = user_manager.get_user(username)
+        if not user:
+            raise HTTPException(404, "User not found.")
+        return api_ok({"user": user})
+
+    @application.put("/api/users/{username}")
+    def api_update_user(username: str, req: RegisterRequest, request: Request):
+        current = authorize_user(request)
+        if username != current["username"] and current.get("role") != "super_admin":
+            raise HTTPException(403, "Can only edit your own profile unless super admin.")
+        user = user_manager.update_user(username, {
+            "email": req.email,
+            "role": req.role,
+        }, modified_by=current["username"])
+        if not user:
+            raise HTTPException(404, "User not found.")
+        return api_ok({"user": user}, "User updated.")
+
+    @application.delete("/api/users/{username}")
+    def api_delete_user(username: str, request: Request):
+        current = authorize_user(request)
+        _require_admin(current)
+        if not user_manager.delete_user(username):
+            raise HTTPException(404, "User not found or cannot be deleted.")
+        return api_ok(None, "User deleted.")
 
     return application
 

@@ -138,6 +138,7 @@ export interface Settings {
   };
   chatgpt: {
     maxReferenceImages: number;
+    parallelTabs: number;
     generationTimeoutSec: number;
     planningTimeoutSec: number;
     uploadTimeoutSec: number;
