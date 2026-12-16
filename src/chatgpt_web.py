@@ -237,6 +237,10 @@ class ChatGPTWeb:
         self._pending_files: list[Path] = []
         self._chooser_error = ""
         self._chooser_fired = False
+        # Batch/session state for single-chat multi-generation
+        self._batch_active: bool = False
+        self._reference_images: list[Path] = []
+        self._seen_hashes: set[str] = set()
 
     def __enter__(self):
         self.start()
@@ -311,6 +315,24 @@ class ChatGPTWeb:
 
     def _editor_visible(self) -> bool:
         return self._editor() is not None
+
+    def _clear_composer(self) -> None:
+        """Remove all attached files/previews from the composer for a fresh generation."""
+        try:
+            # Click remove buttons for any attached files
+            remove_buttons = self.page.locator('button[aria-label^="Remove" i]')
+            for i in range(remove_buttons.count()):
+                try:
+                    btn = remove_buttons.nth(i)
+                    if btn.is_visible():
+                        btn.click()
+                        self.page.wait_for_timeout(200)
+                except Exception:
+                    pass
+            # Wait for previews to clear
+            self.page.wait_for_timeout(500)
+        except Exception:
+            pass
 
     def _on_filechooser(self, chooser) -> None:
         self._chooser_fired = True
@@ -671,18 +693,38 @@ class ChatGPTWeb:
         return self._validator
 
     def set_completed_images(self, paths: list[Path]) -> None:
-        self._prepare_validator([]).set_completed_images(paths)
+        """Track pipeline-validated completed images to avoid re-downloading them."""
+        accepted = set()
+        for value in paths:
+            path = Path(value)
+            accepted.add(image_fingerprint(path))
+        self._seen_hashes = accepted
 
     def begin_batch(self, reference_images: list[Path] | None = None) -> None:
-        # ChatGPT uses an isolated conversation for each plan or image request.
-        return None
+        """Open a single ChatGPT conversation and upload reference images for reuse across generations."""
+        refs = [Path(p) for p in (reference_images or [])]
+        self._reference_images = refs
+        self._ref_hashes = {image_fingerprint(path) for path in refs}
+        self._seen_hashes = set()
+        self._new_chat()
+        self._upload_images(refs)
+        self._batch_active = True
 
     def restart_batch(self, reference_images: list[Path] | None = None) -> None:
-        return None
+        """Recover in a fresh conversation while preserving accepted images."""
+        accepted = set(self._seen_hashes)
+        self.begin_batch(reference_images=reference_images or self._reference_images)
+        self._seen_hashes = accepted
 
     def plan_prompts(self, request: str, reference_images: list[Path]) -> str:
-        self._new_chat()
-        self._upload_images(reference_images)
+        # If batch is active, reuse the existing chat; otherwise start a new one
+        if not self._batch_active:
+            self._new_chat()
+            self._upload_images(reference_images)
+        else:
+            # Clear any previous attachments in the composer
+            self._clear_composer()
+            self._upload_images(reference_images)
         self._submit(request)
         return self._wait_text()
 
@@ -691,8 +733,14 @@ class ChatGPTWeb:
         if dry_run:
             return {"ok": True, "path": str(dest), "dry_run": True}
         validator = self._prepare_validator(reference_images)
-        self._new_chat()
-        self._upload_images(reference_images)
+        # If batch is active, reuse the existing chat; otherwise start a new one
+        if not self._batch_active:
+            self._new_chat()
+            self._upload_images(reference_images)
+        else:
+            # Clear any previous attachments in the composer
+            self._clear_composer()
+            self._upload_images(reference_images)
         self._submit(prompt)
         self._wait_image()
         # Only the newest assistant response is eligible; never accept a prior
