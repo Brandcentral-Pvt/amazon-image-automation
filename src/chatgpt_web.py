@@ -543,20 +543,30 @@ class ChatGPTWeb:
         editor = self._editor()
         if editor is None:
             raise ChatGPTError("ChatGPT prompt composer is unavailable")
+        # Ensure editor is focused and ready
+        editor.click()
+        self.page.wait_for_timeout(300)
         self._baseline_assistant, self._baseline_user = self._assistant_count(), self._user_count()
+        # Fill the prompt
         try:
             editor.fill(prompt, timeout=5000)
         except Exception:
             editor.click()
             self.page.keyboard.insert_text(prompt)
+        # Wait for send button to become enabled
         send = self._send_button()
-        try:
-            if send is not None:
-                send.click(timeout=3000)
-            else:
+        if send is None:
+            # Try pressing Enter as fallback
+            try:
                 editor.press("Enter", timeout=2000)
-        except Exception as exc:
-            raise ChatGPTSubmissionUncertain(f"ChatGPT submission outcome is uncertain: {exc}") from exc
+            except Exception as exc:
+                raise ChatGPTSubmissionUncertain(f"Send button not found and Enter key failed: {exc}") from exc
+        else:
+            try:
+                send.click(timeout=3000)
+            except Exception as exc:
+                raise ChatGPTSubmissionUncertain(f"Send button click failed: {exc}") from exc
+        # Confirm message was submitted (user count increases)
         deadline = time.monotonic() + float(self.cfg.get("chatgpt.submit_timeout_sec", 20))
         while time.monotonic() < deadline:
             if self._user_count() > self._baseline_user:
@@ -724,6 +734,7 @@ class ChatGPTWeb:
         else:
             # Clear any previous file attachments in the composer (references are in history)
             self._clear_composer()
+            self.page.wait_for_timeout(800)  # let UI settle after clearing
         self._submit(request)
         return self._wait_text()
 
@@ -739,6 +750,7 @@ class ChatGPTWeb:
         else:
             # Clear any previous file attachments in the composer (references are in history)
             self._clear_composer()
+            self.page.wait_for_timeout(800)  # let UI settle after clearing
         self._submit(prompt)
         self._wait_image()
         # Only the newest assistant response is eligible; never accept a prior
