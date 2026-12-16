@@ -237,10 +237,6 @@ class ChatGPTWeb:
         self._pending_files: list[Path] = []
         self._chooser_error = ""
         self._chooser_fired = False
-        # Batch/session state for single-chat multi-generation
-        self._batch_active: bool = False
-        self._reference_images: list[Path] = []
-        self._seen_hashes: set[str] = set()
 
     def __enter__(self):
         self.start()
@@ -315,24 +311,6 @@ class ChatGPTWeb:
 
     def _editor_visible(self) -> bool:
         return self._editor() is not None
-
-    def _clear_composer(self) -> None:
-        """Remove all attached files/previews from the composer for a fresh generation."""
-        try:
-            # Click remove buttons for any attached files
-            remove_buttons = self.page.locator('button[aria-label^="Remove" i]')
-            for i in range(remove_buttons.count()):
-                try:
-                    btn = remove_buttons.nth(i)
-                    if btn.is_visible():
-                        btn.click()
-                        self.page.wait_for_timeout(200)
-                except Exception:
-                    pass
-            # Wait for previews to clear
-            self.page.wait_for_timeout(500)
-        except Exception:
-            pass
 
     def _on_filechooser(self, chooser) -> None:
         self._chooser_fired = True
@@ -543,30 +521,20 @@ class ChatGPTWeb:
         editor = self._editor()
         if editor is None:
             raise ChatGPTError("ChatGPT prompt composer is unavailable")
-        # Ensure editor is focused and ready
-        editor.click()
-        self.page.wait_for_timeout(300)
         self._baseline_assistant, self._baseline_user = self._assistant_count(), self._user_count()
-        # Fill the prompt
         try:
             editor.fill(prompt, timeout=5000)
         except Exception:
             editor.click()
             self.page.keyboard.insert_text(prompt)
-        # Wait for send button to become enabled
         send = self._send_button()
-        if send is None:
-            # Try pressing Enter as fallback
-            try:
-                editor.press("Enter", timeout=2000)
-            except Exception as exc:
-                raise ChatGPTSubmissionUncertain(f"Send button not found and Enter key failed: {exc}") from exc
-        else:
-            try:
+        try:
+            if send is not None:
                 send.click(timeout=3000)
-            except Exception as exc:
-                raise ChatGPTSubmissionUncertain(f"Send button click failed: {exc}") from exc
-        # Confirm message was submitted (user count increases)
+            else:
+                editor.press("Enter", timeout=2000)
+        except Exception as exc:
+            raise ChatGPTSubmissionUncertain(f"ChatGPT submission outcome is uncertain: {exc}") from exc
         deadline = time.monotonic() + float(self.cfg.get("chatgpt.submit_timeout_sec", 20))
         while time.monotonic() < deadline:
             if self._user_count() > self._baseline_user:
@@ -703,38 +671,18 @@ class ChatGPTWeb:
         return self._validator
 
     def set_completed_images(self, paths: list[Path]) -> None:
-        """Track pipeline-validated completed images to avoid re-downloading them."""
-        accepted = set()
-        for value in paths:
-            path = Path(value)
-            accepted.add(image_fingerprint(path))
-        self._seen_hashes = accepted
+        self._prepare_validator([]).set_completed_images(paths)
 
     def begin_batch(self, reference_images: list[Path] | None = None) -> None:
-        """Open a single ChatGPT conversation and upload reference images for reuse across generations."""
-        refs = [Path(p) for p in (reference_images or [])]
-        self._reference_images = refs
-        self._ref_hashes = {image_fingerprint(path) for path in refs}
-        self._seen_hashes = set()
-        self._new_chat()
-        self._upload_images(refs)
-        self._batch_active = True
+        # ChatGPT uses an isolated conversation for each plan or image request.
+        return None
 
     def restart_batch(self, reference_images: list[Path] | None = None) -> None:
-        """Recover in a fresh conversation while preserving accepted images."""
-        accepted = set(self._seen_hashes)
-        self.begin_batch(reference_images=reference_images or self._reference_images)
-        self._seen_hashes = accepted
+        return None
 
     def plan_prompts(self, request: str, reference_images: list[Path]) -> str:
-        # If batch is active, reuse the existing chat; otherwise start a new one
-        if not self._batch_active:
-            self._new_chat()
-            self._upload_images(reference_images)
-        else:
-            # Clear any previous file attachments in the composer (references are in history)
-            self._clear_composer()
-            self.page.wait_for_timeout(800)  # let UI settle after clearing
+        self._new_chat()
+        self._upload_images(reference_images)
         self._submit(request)
         return self._wait_text()
 
@@ -743,14 +691,8 @@ class ChatGPTWeb:
         if dry_run:
             return {"ok": True, "path": str(dest), "dry_run": True}
         validator = self._prepare_validator(reference_images)
-        # If batch is active, reuse the existing chat; otherwise start a new one
-        if not self._batch_active:
-            self._new_chat()
-            self._upload_images(reference_images)
-        else:
-            # Clear any previous file attachments in the composer (references are in history)
-            self._clear_composer()
-            self.page.wait_for_timeout(800)  # let UI settle after clearing
+        self._new_chat()
+        self._upload_images(reference_images)
         self._submit(prompt)
         self._wait_image()
         # Only the newest assistant response is eligible; never accept a prior
