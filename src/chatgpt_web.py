@@ -722,9 +722,8 @@ class ChatGPTWeb:
             self._new_chat()
             self._upload_images(reference_images)
         else:
-            # Clear any previous attachments in the composer
+            # Clear any previous file attachments in the composer (references are in history)
             self._clear_composer()
-            self._upload_images(reference_images)
         self._submit(request)
         return self._wait_text()
 
@@ -738,9 +737,8 @@ class ChatGPTWeb:
             self._new_chat()
             self._upload_images(reference_images)
         else:
-            # Clear any previous attachments in the composer
+            # Clear any previous file attachments in the composer (references are in history)
             self._clear_composer()
-            self._upload_images(reference_images)
         self._submit(prompt)
         self._wait_image()
         # Only the newest assistant response is eligible; never accept a prior
