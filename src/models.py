@@ -73,6 +73,7 @@ class SlotSpec:
     intent: str
     template: str
     allowed_text: bool = True
+    batch_group: str = ""
 
     @classmethod
     def from_yaml(cls, raw: dict[str, Any]) -> "SlotSpec":
@@ -84,6 +85,7 @@ class SlotSpec:
             intent=raw.get("intent", ""),
             template=raw.get("template", raw.get("body", "")),
             allowed_text=bool(raw.get("allowed_text", True)),
+            batch_group=raw.get("batch_group", ""),
         )
 
 

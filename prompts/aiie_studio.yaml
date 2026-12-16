@@ -1,12 +1,15 @@
 title: Gemini product studio, eight panels
 # Shared rules are embedded into every prompt by src/prompts.py.
 # Each slot produces one real PNG at studio.panel_width x studio.panel_height.
+# batch_group: slots with the same group are generated together in one parallel batch.
+# Hero (01) is always solo first. Other groups share reference context for consistency.
 slots:
   - id: 01_hero_white
     order: 1
     title: Main product image on pure white
     file: 01_hero_white.png
     allowed_text: false
+    batch_group: "hero"
     intent: Clear main image with the complete product visible.
     body: |
       Use a pure white background (#FFFFFF). Show the entire garment on the
@@ -21,6 +24,7 @@ slots:
     title: Supported rear view
     file: 02_back_view.png
     allowed_text: false
+    batch_group: "construction"
     intent: Show rear construction only when the source supports it.
     body: |
       Show the established model in a natural rear view with the complete garment
@@ -33,6 +37,7 @@ slots:
     title: Side or three-quarter view
     file: 03_side_view.png
     allowed_text: false
+    batch_group: "construction"
     intent: Show the visible profile and drape accurately.
     body: |
       Show the same model at a supported side or three-quarter angle. Keep the
@@ -44,6 +49,7 @@ slots:
     title: Visible materials and finish
     file: 04_craft_story.png
     allowed_text: false
+    batch_group: "construction"
     intent: Emphasize visible workmanship without inventing manufacturing claims.
     body: |
       Create one wide commercial scene featuring the complete garment and its
@@ -57,6 +63,7 @@ slots:
     title: Natural lifestyle view
     file: 05_lifestyle.png
     allowed_text: false
+    batch_group: "lifestyle"
     intent: Present the unchanged garment in a believable context.
     body: |
       Present the same model and garment in a natural, age-appropriate everyday
@@ -69,6 +76,7 @@ slots:
     title: One styling scenario
     file: 06_styling_lookbook.png
     allowed_text: false
+    batch_group: "lifestyle"
     intent: Provide one useful styling view without changing the product.
     body: |
       Show one restrained, age-appropriate styling scenario using the same model
@@ -81,6 +89,7 @@ slots:
     title: Feature highlight
     file: 07_feature_highlight.png
     allowed_text: true
+    batch_group: "features"
     intent: Clean editorial feature callout — 3–5 verified attributes with minimal graphics.
     body: |
       Clean editorial feature callout panel on a neutral layout. Show the unchanged
@@ -95,6 +104,7 @@ slots:
     title: Detail close-up
     file: 08_detail_closeup.png
     allowed_text: true
+    batch_group: "features"
     intent: Tight macro detail — texture, stitching, hardware, finish. No text or measurements.
     body: |
       Tight macro detail shot — ONE focused close-up showing texture, stitching,

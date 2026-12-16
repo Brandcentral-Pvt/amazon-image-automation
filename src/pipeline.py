@@ -591,99 +591,220 @@ class Pipeline:
                      accepted, reference_hashes, seen, cached, state) -> dict[str, int]:
         self._checkpoint()
         parallel_tabs = int(self.cfg.get("gemini.parallel_tabs", 8))
-        if parallel_tabs > 1 and len(pending) > 1 and hasattr(client, "generate_parallel"):
-            return self._run_pending_parallel(client, asin, product, pending, refs, manifest,
-                                              accepted, reference_hashes, seen, cached, state,
-                                              parallel_tabs)
-        # In a sequential chat the first model panel must still exist before the
-        # remaining panels so they can be seeded with that accepted identity.
-        if state["model_required"] and state["anchor"] is None and len(pending) > 1:
-            index = next((i for i, item in enumerate(pending)
-                          if item["slot_id"] in MODEL_SLOT_IDS), None)
-            if index:
-                pending.insert(0, pending.pop(index))
-        batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
-        client.begin_batch(reference_images=batch_refs)
-        client.set_completed_images(accepted)
+
+        # Group pending items by batch_group, sort groups by min order
+        batch_groups = {}
+        for item in pending:
+            group = item.get("batch_group", "default")
+            batch_groups.setdefault(group, []).append(item)
+
+        # Sort groups by the minimum order of slots in each group
+        group_order = sorted(batch_groups.items(),
+                             key=lambda g: min(item["order"] for item in g[1]))
+
+        # If parallel tabs > 1 and there are multiple items, we can still use parallel
+        # but we need to process batch groups sequentially for consistency
+        use_parallel = parallel_tabs > 1 and hasattr(client, "generate_parallel")
+
         retries = int(self.cfg.get("gemini.slot_retries", 2))
         ok, failed, stop_reason = cached, 0, ""
         anchor_blocked = False
-        for index, item in enumerate(pending):
-            self._checkpoint()
-            sid = item["slot_id"]
-            if anchor_blocked and sid in MODEL_SLOT_IDS:
-                message = ("Skipped: the first model panel did not complete; retry so "
-                           "every panel uses one consistent model")
-                manifest["slots"][sid].update(status="failed", error=message,
-                                              attempts=0, at=utc_now())
-                failed += 1
+
+        for group_name, group_items in group_order:
+            if stop_reason:
+                # Stop all remaining groups
+                for item in group_items:
+                    record = manifest["slots"][item["slot_id"]]
+                    record.update(status="failed", error=stop_reason, attempts=0, at=utc_now())
+                    failed += 1
+                    self._event("slot_complete", asin=asin, slot_id=item["slot_id"],
+                                status="failed", error=stop_reason)
                 self.save_manifest(asin, manifest)
-                self._event("slot_complete", asin=asin, slot_id=sid,
-                            status="failed", error=message)
-                continue
-            destination = safe_child(self.asin_dir(asin), "generated", item["target_file"])
-            record = manifest["slots"][sid]
-            record.update(status="generating", at=utc_now())
+                break
+
+            # Sort items within group by order
+            group_items.sort(key=lambda x: x["order"])
+
+            # If parallel and group has multiple items, use parallel generation
+            if use_parallel and len(group_items) > 1:
+                group_ok, group_failed, group_stop = self._run_pending_batch_parallel(
+                    client, asin, product, group_items, refs, manifest,
+                    accepted, reference_hashes, seen, ok, failed, stop_reason,
+                    state, parallel_tabs, group_name)
+                ok, failed, stop_reason = group_ok, group_failed, group_stop
+                if state["anchor"] is not None:
+                    anchor_blocked = False  # anchor established, no longer blocked
+            else:
+                # Sequential processing within the batch group
+                for index, item in enumerate(group_items):
+                    self._checkpoint()
+                    sid = item["slot_id"]
+                    if anchor_blocked and sid in MODEL_SLOT_IDS:
+                        message = ("Skipped: the first model panel did not complete; retry so "
+                                   "every panel uses one consistent model")
+                        manifest["slots"][sid].update(status="failed", error=message,
+                                                      attempts=0, at=utc_now())
+                        failed += 1
+                        self.save_manifest(asin, manifest)
+                        self._event("slot_complete", asin=asin, slot_id=sid,
+                                    status="failed", error=message)
+                        continue
+                    destination = safe_child(self.asin_dir(asin), "generated", item["target_file"])
+                    record = manifest["slots"][sid]
+                    record.update(status="generating", at=utc_now())
+                    self.save_manifest(asin, manifest)
+                    self._event("slot_start", asin=asin, slot_id=sid)
+                    last_error, attempt = None, 0
+                    restarted = False
+                    batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
+                    client.begin_batch(reference_images=batch_refs)
+                    client.set_completed_images(accepted)
+                    if stop_reason:
+                        last_error = RuntimeError(stop_reason)
+                    else:
+                        for attempt in range(1, retries + 2):
+                            try:
+                                self._checkpoint()
+                                if (attempt == 1 and index > 0 and not restarted
+                                        and self.cfg.get("gemini.new_chat_per_slot", False)):
+                                    batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
+                                    client.restart_batch(reference_images=batch_refs)
+                                    client.set_completed_images(accepted)
+                                    restarted = True
+                                if attempt > 1:
+                                    human_delay(self.cfg.get("gemini.slot_retry_delay_sec", [10, 20]), "slot retry")
+                                    self._checkpoint()
+                                    batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
+                                    client.restart_batch(reference_images=batch_refs)
+                                    client.set_completed_images(accepted)
+                                    restarted = True
+                                result = client.generate_image(prompt=item["prompt"], reference_images=batch_refs,
+                                                               dest=destination, dry_run=False)
+                                self._accept_slot_result(asin, item, destination, result, manifest,
+                                                         reference_hashes, seen, accepted, client, attempt, state)
+                                ok += 1
+                                last_error = None
+                                break
+                            except PipelineCancelled:
+                                record.update(status="pending", error="Cancelled at a checkpoint", at=utc_now())
+                                self.save_manifest(asin, manifest)
+                                raise
+                            except Exception as exc:
+                                last_error = exc
+                                log.error("%s %s attempt %s: %s", asin, sid, attempt, exc)
+                                if getattr(exc, "unsafe_to_retry", False):
+                                    stop_reason = ("Batch stopped after ambiguous Gemini submission; "
+                                                   "inspect the live chat before retrying")
+                                    break
+                                if getattr(exc, "stops_batch", False):
+                                    stop_reason = f"Batch stopped: {exc}"
+                                    break
+                    if last_error is not None:
+                        record.update(status="failed", error=str(last_error)[:600], attempts=attempt, at=utc_now())
+                        failed += 1
+                    if state["model_required"] and state["anchor"] is None and sid in MODEL_SLOT_IDS:
+                        anchor_blocked = True
+                    else:
+                        anchor_blocked = False
+                    self.save_manifest(asin, manifest)
+                    self._event("slot_complete", asin=asin, slot_id=sid, status=record["status"],
+                                error=record.get("error", ""))
+
+        return self._finish(asin, product, manifest, ok, failed)
+
+    def _run_pending_batch_parallel(self, client, asin, product, group_items, refs, manifest,
+                                    accepted, reference_hashes, seen, ok, failed, stop_reason,
+                                    state, parallel_tabs: int, group_name: str) -> tuple[int, int, str]:
+        """Run a batch group in parallel, handling anchor-first logic."""
+        items_by_id = {item["slot_id"]: item for item in group_items}
+        destinations = {
+            item["slot_id"]: safe_child(self.asin_dir(asin), "generated", item["target_file"])
+            for item in group_items
+        }
+        client.set_completed_images(accepted)
+
+        def make_task(item: dict) -> dict[str, Any]:
+            return {
+                "slot_id": item["slot_id"],
+                "prompt": item["prompt"],
+                "reference_images": self._batch_refs(refs, accepted, product, state["anchor"]),
+                "dest": destinations[item["slot_id"]],
+            }
+
+        def on_start(sid: str) -> None:
+            manifest["slots"][sid].update(status="generating", at=utc_now())
             self.save_manifest(asin, manifest)
             self._event("slot_start", asin=asin, slot_id=sid)
-            last_error, attempt = None, 0
-            restarted = False
-            desired = self._batch_refs(refs, accepted, product, state["anchor"])
-            if index > 0 and desired != batch_refs:
-                batch_refs = desired
-                client.restart_batch(reference_images=batch_refs)
-                client.set_completed_images(accepted)
-                restarted = True
-            if stop_reason:
-                last_error = RuntimeError(stop_reason)
-            else:
-                for attempt in range(1, retries + 2):
-                    try:
-                        self._checkpoint()
-                        if (attempt == 1 and index > 0 and not restarted
-                                and self.cfg.get("gemini.new_chat_per_slot", False)):
-                            batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
-                            client.restart_batch(reference_images=batch_refs)
-                            client.set_completed_images(accepted)
-                            restarted = True
-                        if attempt > 1:
-                            human_delay(self.cfg.get("gemini.slot_retry_delay_sec", [10, 20]), "slot retry")
-                            self._checkpoint()
-                            batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
-                            client.restart_batch(reference_images=batch_refs)
-                            client.set_completed_images(accepted)
-                            restarted = True
-                        result = client.generate_image(prompt=item["prompt"], reference_images=batch_refs,
-                                                       dest=destination, dry_run=False)
-                        self._accept_slot_result(asin, item, destination, result, manifest,
-                                                 reference_hashes, seen, accepted, client, attempt, state)
-                        ok += 1
-                        last_error = None
-                        break
-                    except PipelineCancelled:
-                        record.update(status="pending", error="Cancelled at a checkpoint", at=utc_now())
-                        self.save_manifest(asin, manifest)
-                        raise
-                    except Exception as exc:
-                        last_error = exc
-                        log.error("%s %s attempt %s: %s", asin, sid, attempt, exc)
-                        if getattr(exc, "unsafe_to_retry", False):
-                            stop_reason = ("Batch stopped after ambiguous Gemini submission; "
-                                           "inspect the live chat before retrying")
-                            break
-                        if getattr(exc, "stops_batch", False):
-                            # A plan allowance cannot clear between slots or retries.
-                            stop_reason = f"Batch stopped: {exc}"
-                            break
-            if last_error is not None:
-                record.update(status="failed", error=str(last_error)[:600], attempts=attempt, at=utc_now())
-                failed += 1
-            if state["model_required"] and state["anchor"] is None and sid in MODEL_SLOT_IDS:
-                anchor_blocked = True
+
+        def on_success(sid: str, result: dict[str, Any]) -> None:
+            nonlocal ok
+            attempt = int(result.get("attempts") or 1)
+            self._accept_slot_result(asin, items_by_id[sid], destinations[sid], result,
+                                     manifest, reference_hashes, seen, accepted, client, attempt, state)
+            ok += 1
+            self._event("slot_complete", asin=asin, slot_id=sid, status="ok", error="")
+
+        def on_error(sid: str, exc: Exception, attempt: int) -> None:
+            nonlocal failed, stop_reason
+            manifest["slots"][sid].update(status="failed", error=str(exc)[:600],
+                                          attempts=attempt, at=utc_now())
             self.save_manifest(asin, manifest)
-            self._event("slot_complete", asin=asin, slot_id=sid, status=record["status"],
-                        error=record.get("error", ""))
-        return self._finish(asin, product, manifest, ok, failed)
+            failed += 1
+            self._event("slot_complete", asin=asin, slot_id=sid, status="failed",
+                        error=manifest["slots"][sid]["error"])
+            if getattr(exc, "stops_batch", False):
+                stop_reason = f"Batch stopped: {exc}"
+
+        def run(tasks: list[dict[str, Any]], tabs: int) -> None:
+            client.generate_parallel(
+                tasks,
+                parallel_tabs=tabs,
+                on_slot_start=on_start,
+                on_slot_success=on_success,
+                on_slot_error=on_error,
+                check_control=self._checkpoint,
+                get_refs=lambda: self._batch_refs(refs, accepted, product, state["anchor"]),
+            )
+
+        try:
+            # Anchor-first logic for model panels in this batch group
+            anchor_first = (bool(self.cfg.get("gemini.parallel_anchor_first", True))
+                            and state["model_required"] and state["anchor"] is None
+                            and len(group_items) > 1)
+            anchor_index = (next((i for i, item in enumerate(group_items)
+                                  if item["slot_id"] in MODEL_SLOT_IDS), None)
+                            if anchor_first else None)
+            if anchor_index is not None:
+                run([make_task(group_items[anchor_index])], 1)
+                remaining = [item for i, item in enumerate(group_items) if i != anchor_index]
+                if state["anchor"] is None:
+                    # Never launch other model panels without anchor
+                    message = ("Skipped: the first model panel did not complete; retry so "
+                               "every panel uses one consistent model")
+                    blocked = [item for item in remaining if item["slot_id"] in MODEL_SLOT_IDS]
+                    remaining = [item for item in remaining if item["slot_id"] not in MODEL_SLOT_IDS]
+                    for item in blocked:
+                        sid = item["slot_id"]
+                        manifest["slots"][sid].update(status="failed", error=message,
+                                                      attempts=0, at=utc_now())
+                        failed += 1
+                        self._event("slot_complete", asin=asin, slot_id=sid,
+                                    status="failed", error=message)
+                    if blocked:
+                        self.save_manifest(asin, manifest)
+                if remaining:
+                    run([make_task(item) for item in remaining], parallel_tabs)
+            else:
+                run([make_task(item) for item in group_items], parallel_tabs)
+        except PipelineCancelled:
+            for sid in items_by_id:
+                slot = manifest["slots"].get(sid, {})
+                if slot.get("status") == "generating":
+                    slot.update(status="pending", error="Cancelled at a checkpoint", at=utc_now())
+            self.save_manifest(asin, manifest)
+            raise
+
+        return ok, failed, stop_reason
 
     def _finish(self, asin, product, manifest, ok, failed) -> dict[str, int]:
         complete = sum(manifest["slots"].get(s, {}).get("status") == "ok" for s in SLOT_IDS)
