@@ -7,6 +7,7 @@ import {
   Route,
   Routes,
   useLocation,
+  useNavigate,
 } from "react-router-dom";
 import {
   Boxes,
@@ -20,6 +21,7 @@ import {
   Settings,
   Sparkles,
   Users,
+  Store,
   UserRound,
   X,
 } from "lucide-react";
@@ -35,7 +37,8 @@ import { SettingsPage } from "./pages/Settings";
 import { HelpPage } from "./pages/Help";
 import { AccountPage, UsersPage } from "./pages/Users";
 import { ErrorNotice, Loading } from "./components/Common";
-import type { User } from "./types";
+import { SellersPage } from "./pages/Sellers";
+import type { OutputFolders, User } from "./types";
 
 const navigation = [
   { path: "/dashboard", label: "Overview", icon: LayoutDashboard },
@@ -43,14 +46,15 @@ const navigation = [
   { path: "/generation", label: "Generation", icon: Play },
   { path: "/images", label: "Image library", icon: Images },
   { path: "/watermark", label: "Watermark checks", icon: Sparkles },
-  { path: "/settings", label: "Settings", icon: Settings },
-  { path: "/users", label: "User management", icon: Users },
+  { path: "/sellers", label: "Seller management", icon: Store, admin: true },
+  { path: "/settings", label: "Settings", icon: Settings, admin: true },
+  { path: "/users", label: "User management", icon: Users, admin: true },
   { path: "/account", label: "My account", icon: UserRound },
   { path: "/help", label: "Operator guide", icon: CircleHelp },
 ];
 
 export default function App() {
-  const { connection, connect, api } = useSession();
+  const { connection, connect, api, output, setOutput } = useSession();
   const [logoutError, setLogoutError] = useState<unknown>();
   const [signingOut, setSigningOut] = useState(false);
   const account = useQuery({
@@ -61,6 +65,22 @@ export default function App() {
     staleTime: 0,
     refetchInterval: 60000,
   });
+  const employee = account.data?.role === "employee" && !account.data.mustChangePassword;
+  const folders = useQuery({
+    queryKey: [api?.key, "/api/outputs"],
+    queryFn: ({ signal }) => api!.get<OutputFolders>("/api/outputs", signal),
+    enabled: Boolean(api && employee),
+    retry: false,
+    refetchInterval: 5000,
+    staleTime: 0,
+  });
+  const available = (folders.data?.details || []).filter(f => f.available !== false && f.active !== false);
+  const selected = available.some(f => f.name === output);
+  useEffect(() => {
+    if (employee && folders.data && !folders.error && !selected) {
+      setOutput(available[0]?.name || "");
+    }
+  }, [employee, folders.data, folders.error, output, selected]);
   async function logout() {
     if (!api || signingOut) return;
     setSigningOut(true); setLogoutError(null);
@@ -89,6 +109,16 @@ export default function App() {
     return () => media.removeEventListener("change", change);
   }, []);
   const location = useLocation();
+  const navigate = useNavigate();
+  const previousOutput = useRef(output);
+  useEffect(() => {
+    if (previousOutput.current !== output) {
+      previousOutput.current = output;
+      if (location.search || location.pathname.startsWith("/asins/")) {
+        navigate(location.pathname.startsWith("/asins/") ? "/asins" : location.pathname, {replace:true});
+      }
+    }
+  }, [output, location.pathname, location.search, navigate]);
   useEffect(() => {
     setOpen(false);
     window.scrollTo?.(0, 0);
@@ -134,10 +164,12 @@ export default function App() {
     <button className="button secondary" onClick={() => connect(null)}>Return to sign in</button>
   </section></main>;
   const user = account.data;
-  if (user.role !== "admin" || user.mustChangePassword) return <div className="workspace">
+  if (user.mustChangePassword) return <div className="workspace">
     <header className="topbar"><strong>Amazon image workspace</strong><button className="button secondary" disabled={signingOut} onClick={() => void logout()}>Sign out</button></header>
     <main className="main-content"><ErrorNotice error={logoutError} /><AccountPage user={user} /></main>
   </div>;
+  const admin = user.role === "admin";
+  const sellerReady = admin || (!folders.error && selected);
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content">
@@ -176,7 +208,7 @@ export default function App() {
         </button>
         <p className="nav-label">WORKSPACE</p>
         <nav aria-label="Main navigation">
-          {navigation.map((item) => (
+          {navigation.filter(item => admin || !item.admin).map((item) => (
             <NavLink
               key={item.path}
               to={item.path}
@@ -220,7 +252,7 @@ export default function App() {
             <span className="topbar-title">Product image workspace</span>
           </div>
           <div className="row">
-            <OutputSwitcher />
+            <OutputSwitcher admin={admin} />
             <span className="endpoint" title={user.username}>{user.name}</span>
             <span className="endpoint" title={connection.url}>
               {connection.url.replace(/^https?:\/\//, "")}
@@ -238,16 +270,24 @@ export default function App() {
         </header>
         <main id="main-content" className="main-content">
           <ErrorNotice error={logoutError} />
-          <Routes>
+          {!sellerReady && location.pathname !== "/account" ? (
+            <section className="panel">
+              <h2>{folders.isPending ? "Loading assigned sellers" : folders.error ? "Unable to load sellers" : available.length ? "Selecting seller" : folders.data?.details?.length ? "Assigned seller folder unavailable" : "No sellers assigned"}</h2>
+              <ErrorNotice error={folders.error} onRetry={() => void folders.refetch()} />
+              {!folders.isPending && !folders.error && !available.length && <p>Ask your administrator to assign an active seller to your account. You cannot access unassigned product data.</p>}
+              <Link to="/account" className="button secondary">My account</Link>
+            </section>
+          ) : <Routes key={output}>
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
-            <Route path="/dashboard" element={<Dashboard />} />
+            <Route path="/dashboard" element={<Dashboard admin={admin} />} />
             <Route path="/asins" element={<AsinsPage />} />
             <Route path="/asins/:asin" element={<AsinDetail />} />
-            <Route path="/generation" element={<GenerationPage />} />
+            <Route path="/generation" element={<GenerationPage admin={admin} />} />
             <Route path="/images" element={<ImagesPage />} />
-            <Route path="/watermark" element={<WatermarkPage />} />
-            <Route path="/settings" element={<SettingsPage />} />
-            <Route path="/users" element={<UsersPage current={user} />} />
+            <Route path="/watermark" element={<WatermarkPage admin={admin} />} />
+            <Route path="/sellers" element={admin ? <SellersPage /> : <Navigate to="/dashboard" replace />} />
+            <Route path="/settings" element={admin ? <SettingsPage /> : <Navigate to="/dashboard" replace />} />
+            <Route path="/users" element={admin ? <UsersPage current={user} /> : <Navigate to="/dashboard" replace />} />
             <Route path="/account" element={<AccountPage user={user} />} />
             <Route path="/help" element={<HelpPage />} />
             <Route
@@ -261,7 +301,7 @@ export default function App() {
                 </div>
               }
             />
-          </Routes>
+          </Routes>}
           <footer className="page-footer">
             Gemini image workflow{" "}
             <span>

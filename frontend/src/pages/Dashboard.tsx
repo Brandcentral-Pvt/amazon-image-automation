@@ -13,9 +13,9 @@ import {
 } from "../components/Common";
 import { JobsPanel } from "../components/Jobs";
 
-export function Dashboard() {
+export function Dashboard({ admin = true }: { admin?: boolean }) {
   const stats = useResource<Stats>("/api/stats", 10000),
-    health = useResource<Health>("/api/health", 15000);
+    health = useResource<Health>("/api/health", 15000, admin);
   const metrics = [
     {
       label: "Products in workspace",
@@ -77,7 +77,7 @@ export function Dashboard() {
         ))}
       </div>
       <div className="overview-grid">
-        <Panel
+        {admin && <Panel
           title="System checks"
           action={
             <RefreshButton
@@ -130,7 +130,7 @@ export function Dashboard() {
               </p>
             </div>
           ) : null}
-        </Panel>
+        </Panel>}
         <Panel className="workflow-panel" title="Your next step">
           <p className="muted">
             Each output moves through three separate checkpoints.

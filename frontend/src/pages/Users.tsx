@@ -121,7 +121,7 @@ export function AccountPage({ user }: { user: User }) {
   return <>
     <Heading title={user.mustChangePassword ? "Change your temporary password" : "My account"}
       description={user.mustChangePassword ? "Choose a new password before using the workspace." : user.name + " (" + user.username + ")"} />
-    {!user.mustChangePassword && user.role === "employee" && <Notice>Your account is active. Workspace access will be enabled when seller assignments are available.</Notice>}
+    {!user.mustChangePassword && user.role === "employee" && <Notice>Your account can access only sellers assigned by your administrator.</Notice>}
     <Panel title="Change password">
       <form className="form-grid" onSubmit={change}>
         <label>Current password<input type="password" value={current} onChange={e=>setCurrent(e.target.value)} autoComplete="current-password" maxLength={128} required/></label>

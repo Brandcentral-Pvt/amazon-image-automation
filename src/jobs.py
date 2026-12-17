@@ -80,6 +80,7 @@ class JobStore:
             "retryOf": retry_of, "parentJobId": parent_id, "childJobId": None,
             "payload": payload, "results": {},
             "ownerId": payload.get("user_id"),
+            "sellerId": payload.get("seller_id"), "outputFolder": payload.get("out", ""),
         }
 
     @staticmethod
@@ -224,14 +225,14 @@ class JobManager:
         self._wake.set()
         return public_job(record)
 
-    def control(self, job_id: str, action: str) -> dict[str, Any]:
+    def control(self, job_id: str, action: str, *, retry_scope: dict | None = None) -> dict[str, Any]:
         if action == "retry":
             previous = self.store.get(job_id)
             if not previous:
                 raise KeyError(job_id)
             if previous["status"] not in {"failed", "partial", "cancelled", "interrupted"}:
                 raise JobConflict("Only failed, partial, cancelled or interrupted jobs can be retried.")
-            payload = dict(previous["payload"])
+            payload = {**previous["payload"], **(retry_scope or {})}
             if previous["kind"] == "generate":
                 payload["force"] = False
             record = self.store.create(previous["kind"], payload, retry_of=job_id)

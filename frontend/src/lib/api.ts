@@ -79,7 +79,7 @@ export function normalizeOutputFolder(value: string): string {
 
 export function readOutputFolder(): string {
   try {
-    return normalizeOutputFolder(localStorage.getItem(OUTPUT_KEY) || "");
+    return normalizeOutputFolder(sessionStorage.getItem(OUTPUT_KEY) || "");
   } catch {
     return "";
   }
@@ -87,8 +87,8 @@ export function readOutputFolder(): string {
 
 export function storeOutputFolder(value: string) {
   const text = normalizeOutputFolder(value);
-  if (text) localStorage.setItem(OUTPUT_KEY, text);
-  else localStorage.removeItem(OUTPUT_KEY);
+  if (text) sessionStorage.setItem(OUTPUT_KEY, text);
+  else sessionStorage.removeItem(OUTPUT_KEY);
   return text;
 }
 

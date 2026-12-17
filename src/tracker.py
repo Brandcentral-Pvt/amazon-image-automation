@@ -10,7 +10,7 @@ from typing import Any
 from filelock import FileLock
 
 from .config import Config
-from .utils import atomic_write_bytes, ensure_dir, log, utc_now
+from .utils import atomic_write_bytes, direct_child, ensure_dir, log, utc_now
 
 DEFAULT_COLUMNS = ["asin", "status", "product_title", "brand", "base_images_found",
                    "slots_done", "bundle_path", "error", "updated_at"]
@@ -110,9 +110,19 @@ class SheetsTracker(Tracker):
                           values=[self._row(job)], value_input_option="RAW")
 
 
+def tracking_csv_path(cfg: Config) -> Path:
+    # An ASIN may exist in multiple sellers. A globally keyed CSV or shared
+    # Google sheet would overwrite data and leak titles/status across sellers.
+    if cfg.out_folder:
+        return direct_child(cfg.out_root(), "tracking.csv")
+    return cfg.resolve(cfg.get("sheet.csv_path", "data/tracking.csv"))
+
+
 def build_tracker(cfg: Config) -> Tracker:
     if not cfg.get("sheet.enabled", True):
         return NullTracker()
+    if cfg.out_folder:
+        return CsvTracker(tracking_csv_path(cfg), cfg.get("sheet.columns", DEFAULT_COLUMNS))
     backend = str(cfg.get("sheet.backend", "csv")).lower()
     if backend not in {"csv", "gspread"}:
         raise ValueError("sheet.backend must be csv or gspread")
@@ -121,5 +131,5 @@ def build_tracker(cfg: Config) -> Tracker:
             return SheetsTracker(cfg)
         except Exception as exc:
             log.error("Google Sheets unavailable (%s); using the configured CSV fallback", exc)
-    return CsvTracker(cfg.resolve(cfg.get("sheet.csv_path", "data/tracking.csv")),
+    return CsvTracker(tracking_csv_path(cfg),
                       cfg.get("sheet.columns", DEFAULT_COLUMNS))

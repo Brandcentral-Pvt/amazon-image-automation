@@ -49,7 +49,8 @@ blobs and object URLs are revoked when previews unmount.
 - Watermark checks: queued cleanup and actual per-image engine results.
 - Settings: current server configuration with validated persisted changes.
 - User management: create, edit, disable and reset accounts; inspect account activity.
-- My account: change passwords and sign out. Employees remain blocked from operational routes until seller assignments are implemented.
+- Seller management (admin only): register new or existing folders, assign employees, rename/archive sellers and inspect assignment audit history.
+- My account: change passwords and sign out. Employees access only their assigned active sellers. The picker, product data, jobs, reviews and binary downloads are seller-scoped. Global settings and provider connection controls remain admin-only.
 - Operator guide: current Gemini session, job and review behavior.
 
 All mutations display API errors. Empty or failed data is never replaced with

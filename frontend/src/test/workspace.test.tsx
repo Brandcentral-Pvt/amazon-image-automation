@@ -16,6 +16,7 @@ import type { Settings, Slot } from "../types";
 import { useState } from "react";
 import App from "../App";
 import { UsersPage } from "../pages/Users";
+import { SellersPage } from "../pages/Sellers";
 import type { User } from "../types";
 
 const admin = { id: "abc123", username: "admin", name: "Test Admin", role: "admin", active: true, mustChangePassword: false, createdAt: 1 };
@@ -501,17 +502,17 @@ it("opens mobile navigation, closes on route change, and restores focus on Escap
 });
 
 
-it("keeps employee sessions out of operational pages until seller assignments are enabled", async () => {
+it("keeps unassigned employees out of operational pages", async () => {
   const calls: string[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string) => {
     calls.push(url);
-    return url.endsWith("/api/auth/me") ? reply({...admin, role:"employee"}) : reply([]);
+    return url.endsWith("/api/auth/me") ? reply({...admin, role:"employee"}) : reply({default:"", defaultProducts:0, folders:[], details:[]});
   }));
   mount(<App />, "/settings");
-  expect(await screen.findByRole("heading", {name:"My account"})).toBeInTheDocument();
+  expect(await screen.findByRole("heading", {name:"No sellers assigned"})).toBeInTheDocument();
   expect(screen.queryByRole("link", {name:"Settings"})).not.toBeInTheDocument();
   expect(screen.queryByRole("link", {name:"User management"})).not.toBeInTheDocument();
-  expect(calls.every(url=>url.endsWith("/api/auth/me"))).toBe(true);
+  expect(calls.every(url=>url.endsWith("/api/auth/me") || url.endsWith("/api/outputs"))).toBe(true);
 });
 
 it("requires a temporary password change even for an administrator", async () => {
@@ -553,4 +554,69 @@ it("creates a named employee using the admin users API and refreshes the list", 
   expect(await screen.findByText("Operator One")).toBeInTheDocument();
   expect(sent).toEqual([{username:"operator",name:"Operator One",password:"long temporary password",role:"employee"}]);
   expect(screen.getByLabelText("Temporary password")).toHaveValue("");
+});
+
+it("opens only assigned sellers for an employee and scopes generation to the selected seller", async () => {
+  const calls: string[] = [], posts: unknown[] = [];
+  const assigned = {default:"", defaultProducts:0, folders:["seller-one","seller-two"], details:[
+    {name:"seller-one",label:"Seller One",sellerId:"s1",products:2,active:true,available:true},
+    {name:"seller-two",label:"Seller Two",sellerId:"s2",products:1,active:true,available:true},
+  ]};
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+    const path = new URL(url).pathname;
+    calls.push(url);
+    if (path === "/api/auth/me") return reply({...admin, id:"employee1",name:"Operator",role:"employee"});
+    if (path === "/api/outputs") return reply(assigned);
+    if (path === "/api/workspace/options") return reply({provider:"gemini",watermarkEnabled:false});
+    if (path === "/api/generate" && init.method === "POST") {
+      posts.push(JSON.parse(String(init.body))); return reply({jobId:"job-real"},202);
+    }
+    return reply([]);
+  }));
+  const user = userEvent.setup();
+  mount(<App />, "/generation");
+  await screen.findByRole("heading",{name:"Build the product image set"});
+  await waitFor(() => expect(screen.getByLabelText("Output folder")).toHaveValue("seller-one"));
+  expect(screen.getByRole("option",{name:"Seller One (2)"})).toBeInTheDocument();
+  expect(screen.queryByRole("option",{name:/Default folder|New folder/})).not.toBeInTheDocument();
+  for (const name of ["Settings","User management","Seller management"]) {
+    expect(screen.queryByRole("link",{name})).not.toBeInTheDocument();
+  }
+  await user.type(screen.getByLabelText("ASINs"),"B012345678");
+  await user.selectOptions(screen.getByLabelText("Output folder"),"seller-two");
+  await waitFor(() => expect(screen.getByLabelText("ASINs")).toHaveValue(""));
+  await user.type(screen.getByLabelText("ASINs"),"B012345678");
+  const button = screen.getByRole("button",{name:"Queue image generation"});
+  await waitFor(() => expect(button).toBeEnabled());
+  await user.click(button);
+  await waitFor(() => expect(posts).toEqual([{asins:["B012345678"],notes:"",force:false,out:"seller-two"}]));
+  expect(calls.some(url=>/\/api\/(settings|gemini|users|health)/.test(url))).toBe(false);
+  expect(calls.some(url=>url.includes("/api/jobs?out=seller-two"))).toBe(true);
+});
+
+it("registers a seller and assigns an active employee from seller management", async () => {
+  const people = [admin, {...admin,id:"employee1",username:"operator",name:"Operator One",role:"employee"},
+                  {...admin,id:"disabled",username:"disabled",name:"Disabled Operator",role:"employee",active:false}];
+  const rows: unknown[] = [], posts: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit = {}) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/users") return reply(people);
+    if (path === "/api/outputs") return reply({default:"",defaultProducts:0,folders:[],details:[]});
+    if (path === "/api/sellers/audit") return reply([]);
+    if (path === "/api/sellers" && init.method === "POST") {
+      const payload = JSON.parse(String(init.body)); posts.push(payload);
+      const seller = {...payload, id:"s1",active:true,createdAt:1}; rows.push(seller);
+      return reply(seller,201);
+    }
+    return reply(rows);
+  }));
+  const user = userEvent.setup();
+  mount(<SellersPage />);
+  await user.type(screen.getByLabelText("Seller name"),"Brand One");
+  expect(screen.getByLabelText("Folder name")).toHaveValue("seller-brand-one");
+  await user.click(await screen.findByRole("checkbox",{name:/Operator One/}));
+  expect(screen.queryByRole("checkbox",{name:/Disabled Operator/})).not.toBeInTheDocument();
+  await user.click(screen.getByRole("button",{name:"Create seller"}));
+  await waitFor(() => expect(posts).toEqual([{name:"Brand One",folder:"seller-brand-one",employeeIds:["employee1"],adoptExisting:false}]));
+  expect(await screen.findByText("Brand One")).toBeInTheDocument();
 });

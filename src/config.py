@@ -9,7 +9,7 @@ from urllib.parse import urlsplit
 
 import yaml
 
-from .utils import PROJECT_ROOT, log, parse_aspect, safe_child, validate_asin
+from .utils import PROJECT_ROOT, log, parse_aspect, direct_child, validate_asin
 
 _ENV_PATTERN = re.compile(r"\$\{([A-Z0-9_]+)(?::-([^}]*))?\}")
 _OUT_FOLDER_PATTERN = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}")
@@ -23,7 +23,7 @@ def validate_out_folder(value: str | None) -> str:
     if not text:
         return ""
     if (not _OUT_FOLDER_PATTERN.fullmatch(text) or text.endswith(".")
-            or text.casefold() in _WINDOWS_RESERVED):
+            or text.split(".", 1)[0].casefold() in _WINDOWS_RESERVED):
         raise ValueError(
             "Output folder must be one safe name using letters, digits, dot, "
             "underscore or hyphen (maximum 64 characters).")
@@ -68,6 +68,7 @@ class Config:
         self.data = _expand(data)
         self.path = path
         self.out_folder = ""
+        self.seller_id: str | None = None
 
     def get(self, dotted: str, default: Any = None) -> Any:
         node: Any = self.data
@@ -201,10 +202,10 @@ class Config:
     def out_root(self) -> Path:
         p = Path(self.get("output.root", "output"))
         base = (p if p.is_absolute() else PROJECT_ROOT / p).resolve()
-        return safe_child(base, self.out_folder) if self.out_folder else base
+        return direct_child(base, self.out_folder) if self.out_folder else base
 
     def asin_dir(self, asin: str) -> Path:
-        return safe_child(self.out_root(), validate_asin(asin))
+        return direct_child(self.out_root(), validate_asin(asin))
 
     def resolve(self, value: str | Path) -> Path:
         p = Path(value)
