@@ -51,7 +51,7 @@ if (!blocks.length) return [];
 const out = [];
 for (const img of blocks[blocks.length - 1].querySelectorAll('img')) {
   const src = img.currentSrc || img.src || '';
-  if (!img.complete || img.naturalWidth < 200 || img.naturalHeight < 200 || !src) continue;
+  if (!img.complete || img.naturalWidth < 200 || img.naturalHeight < 200 || !src || src.startsWith('blob:')) continue;
   let b64 = '';
   try {
     const response = await fetch(src, {credentials: 'include'});
@@ -65,6 +65,17 @@ for (const img of blocks[blocks.length - 1].querySelectorAll('img')) {
 }
 return out;
 }"""
+# Snapshot image identities before submission, independently of response count.
+JS_GENERATED_SOURCES = """selector => Array.from(document.querySelectorAll(selector))
+  .filter(i => !i.closest('user-query, [data-message-author-role="user"]')
+    && !i.classList.contains('preview-image'))
+  .map(i => i.currentSrc || i.src || '').filter(Boolean)"""
+JS_NEW_GENERATED = """({selector, baseline}) => Array.from(document.querySelectorAll(selector))
+  .filter(i => !i.closest('user-query, [data-message-author-role="user"]')
+    && !i.classList.contains('preview-image') && i.complete
+    && i.naturalWidth >= 200 && i.naturalHeight >= 200
+    && (i.currentSrc || i.src) && !baseline.includes(i.currentSrc || i.src))
+  .map(i => i.currentSrc || i.src)"""
 JS_USER_MESSAGES = """
 () => Array.from(document.querySelectorAll('user-query, [data-message-author-role="user"]'))
   .map(el => (el.innerText || '').trim().replace(/\\s+/g, ' '))
@@ -1251,6 +1262,7 @@ class GeminiWeb:
         else:
             raise GeminiError("Gemini is still generating the previous response")
         
+        self._baseline_sources = self.page.evaluate(JS_GENERATED_SOURCES, self._generated_selector()) or []
         self._baseline_images = int(self.page.evaluate(JS_COUNT_IMAGES))
         self._baseline_blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
         users = self.page.evaluate(JS_USER_MESSAGES) or []
@@ -1326,10 +1338,20 @@ class GeminiWeb:
         
         raise GeminiSubmissionUncertain("Gemini prompt acceptance could not be verified after retries; automatic resend stopped")
 
+    def _generated_selector(self) -> str:
+        return self._sel("generated_image", 'model-response img, message-content img')
+
+    def _new_generated_sources(self) -> list[str]:
+        baseline = getattr(self, "_baseline_sources", None)
+        if baseline is None:
+            return []
+        return self.page.evaluate(JS_NEW_GENERATED, {
+            "selector": self._generated_selector(), "baseline": baseline,
+        }) or []
+
     def _new_reply_ready(self) -> bool:
         try:
-            return (int(self.page.evaluate(JS_COUNT_BLOCKS)) > self._baseline_blocks
-                    and int(self.page.evaluate(JS_COUNT_LAST)) > 0)
+            return bool(self._new_generated_sources())
         except Exception:
             return False
 
@@ -1523,9 +1545,11 @@ class GeminiWeb:
 
     def collect_images(self) -> list[dict[str, Any]]:
         """Images of the LATEST reply only (batch-chat safe: THIS slot's panel)."""
-        if int(self.page.evaluate(JS_COUNT_BLOCKS)) <= self._baseline_blocks:
+        sources = set(self._new_generated_sources())
+        if not sources:
             return []
         items = self.page.evaluate(JS_COLLECT_LAST) or []
+        items = [item for item in items if item.get("src") in sources]
         out: list[dict[str, Any]] = []
         for item in items:
             raw: bytes | None = None
@@ -1548,32 +1572,44 @@ class GeminiWeb:
         return out
 
     def download_via_button(self, dest: Path) -> Path | None:
-        """Capture only a download explicitly requested inside the newest response."""
-        if int(self.page.evaluate(JS_COUNT_BLOCKS)) <= self._baseline_blocks:
+        """Open the new generated image and use Gemini's native download."""
+        sources = set(self._new_generated_sources())
+        if not sources:
             return None
-        containers = self.page.locator("model-response")
-        if not containers.count():
-            containers = self.page.locator("message-content, .model-response-text")
-        if not containers.count():
+        images = self.page.locator(self._generated_selector())
+        img = None
+        for index in reversed(range(images.count())):
+            item = images.nth(index)
+            if item.evaluate("i => i.currentSrc || i.src") in sources:
+                img = item
+                break
+        if img is None:
             return None
-        response = containers.last
-        try:
-            img = response.locator("img").last
-            img.scroll_into_view_if_needed(timeout=2000)
-            img.hover(timeout=3000)
-            self.page.wait_for_timeout(500)
-        except Exception:
-            pass
         selector = self._sel("download_button", 'button[aria-label*="Download" i]')
-        buttons = response.locator(selector)
-        button = next((buttons.nth(i) for i in range(buttons.count())
-                       if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()), None)
-        if button is None:
-            return None
+        selector += ', button[title*="Download" i]'
         candidate = dest.parent / f".tmp_download_{uuid.uuid4().hex}"
+        opened = False
         try:
+            self.page.bring_to_front()
+            img.scroll_into_view_if_needed(timeout=5000)
+            img.click(timeout=10000)
+            opened = True
+            # Preview controls can be outside model-response. Require a visible
+            # enabled control after opening the specific new image.
+            buttons = self.page.locator(selector)
+            deadline = time.monotonic() + 15
+            button = None
+            while time.monotonic() < deadline:
+                visible = [buttons.nth(i) for i in range(buttons.count())
+                           if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()]
+                if len(visible) == 1:
+                    button = visible[0]
+                    break
+                self.page.wait_for_timeout(250)
+            if button is None:
+                return None
             self._expecting_download = True
-            with self.page.expect_download(timeout=30000) as pending:
+            with self.page.expect_download(timeout=60000) as pending:
                 button.click(timeout=5000)
             pending.value.save_as(str(candidate))
             self._save_candidate(candidate.read_bytes(), dest)
@@ -1586,6 +1622,8 @@ class GeminiWeb:
         finally:
             self._expecting_download = False
             candidate.unlink(missing_ok=True)
+            if opened:
+                self._dismiss_lightbox()
 
     def dump_diagnostics(self, tag: str = "probe") -> dict[str, Any]:
         """Save DOM + screenshot + button inventory. Share these to fix selectors."""
@@ -1736,19 +1774,7 @@ class GeminiWeb:
                     raise GeminiError("Could not confirm Gemini image generation mode")
             self.send_prompt(prompt)
             self.wait_for_generation()
-            rejected = []
-            for image in sorted(self.collect_images(), key=lambda item: len(item["bytes"]), reverse=True):
-                try:
-                    digest = self._save_candidate(image["bytes"], dest)
-                    self._slots_generated = getattr(self, "_slots_generated", 0) + 1
-                    return {"ok": True, "path": str(dest), "sha256": digest}
-                except GeminiError as exc:
-                    rejected.append(str(exc))
-            saved = self.download_via_button(dest)
-            if saved is None:
-                raise GeminiError("No validated image captured" + (": " + "; ".join(rejected) if rejected else ""))
-            self._slots_generated = getattr(self, "_slots_generated", 0) + 1
-            return {"ok": True, "path": str(saved)}
+            return self._capture_generated_output(dest)
         finally:
             self._pending_dest = self._handled_download = None
             self._pending_files = []
@@ -1756,25 +1782,24 @@ class GeminiWeb:
                 human_delay(self.cfg.get("gemini.between_slots_sec", [15, 30]), "between slots")
 
     def _capture_generated_output(self, dest: Path) -> dict[str, Any]:
-        """Collect or download and strictly validate the newest generated image."""
-        self._dismiss_lightbox()
-        rejected = []
-        for image in sorted(self.collect_images(), key=lambda item: len(item["bytes"]), reverse=True):
-            try:
-                digest = self._save_candidate(image["bytes"], dest)
-                self._slots_generated = getattr(self, "_slots_generated", 0) + 1
-                return {"ok": True, "path": str(dest), "sha256": digest}
-            except GeminiError as exc:
-                rejected.append(str(exc))
+        """Prefer native download; never resubmit after a capture failure."""
         try:
-            self.page.bring_to_front()
-        except Exception:
-            pass
-        saved = self.download_via_button(dest)
-        if saved is None:
-            raise GeminiError("No validated image captured" + (": " + "; ".join(rejected) if rejected else ""))
-        self._slots_generated = getattr(self, "_slots_generated", 0) + 1
-        return {"ok": True, "path": str(saved)}
+            for _ in range(2):
+                saved = self.download_via_button(dest)
+                if saved is not None:
+                    self._slots_generated = getattr(self, "_slots_generated", 0) + 1
+                    return {"ok": True, "path": str(saved)}
+            # HTTP-backed legacy responses can still be collected directly.
+            for image in sorted(self.collect_images(), key=lambda item: len(item["bytes"]), reverse=True):
+                try:
+                    digest = self._save_candidate(image["bytes"], dest)
+                    self._slots_generated = getattr(self, "_slots_generated", 0) + 1
+                    return {"ok": True, "path": str(dest), "sha256": digest}
+                except GeminiError:
+                    continue
+        except Exception as exc:
+            raise GeminiSubmissionUncertain("Gemini generated an image but capture failed; automatic resend stopped") from exc
+        raise GeminiSubmissionUncertain("Gemini generated an image but no validated download was captured; automatic resend stopped")
 
     def _poll_generation_step(self, *, check_rate_limit: bool = False) -> str:
         """One non-blocking generation progress check: 'running', 'ready', or raises GeminiError."""
@@ -1816,6 +1841,7 @@ class GeminiWeb:
         else:
             raise GeminiError("Gemini is still generating the previous response")
 
+        self._baseline_sources = self.page.evaluate(JS_GENERATED_SOURCES, self._generated_selector()) or []
         self._baseline_images = int(self.page.evaluate(JS_COUNT_IMAGES))
         self._baseline_blocks = int(self.page.evaluate(JS_COUNT_BLOCKS))
         users = self.page.evaluate(JS_USER_MESSAGES) or []
