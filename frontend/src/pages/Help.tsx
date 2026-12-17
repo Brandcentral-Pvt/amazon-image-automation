@@ -52,7 +52,7 @@ export function HelpPage() {
             in again. Google may still expire or revoke your session.
           </p>
           <p className="muted">
-            The browser controls are local only and require your API token. A
+            The browser controls are local by default and require an administrator session. A
             reachable Chrome debugger is not proof that Gemini can generate
             an image or that your account has quota remaining.
           </p>
@@ -118,7 +118,7 @@ export function HelpPage() {
             <dt>API cannot be reached</dt>
             <dd>
               Start the backend, confirm its address and allowed dashboard
-              origin, then reconnect using the current local token.
+              origin, then sign in with your individual account. Remote sign-in requires HTTPS.
             </dd>
             <dt>Scrape failed</dt>
             <dd>
@@ -139,7 +139,7 @@ export function HelpPage() {
         </Panel>
         <Panel title="Data and access">
           <p>
-            The API token authorizes local operations. It stays in session
+            Your individual session authorizes operations. The session token stays in session
             storage and is sent only in request headers. Image previews use
             authenticated downloads, not token-bearing URLs.
           </p>
@@ -149,7 +149,7 @@ export function HelpPage() {
             records.
           </p>
           <p>
-            Do not share the API token or expose a Chrome debugging endpoint to
+            Do not share account credentials or expose a Chrome debugging endpoint to
             the internet.
           </p>
         </Panel>

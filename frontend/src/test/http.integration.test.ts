@@ -2,6 +2,8 @@ import { ApiClient } from "../lib/api";
 import type {
   Asin,
   Health,
+  LoginResult,
+  User,
   Job,
   Settings,
   Slot,
@@ -165,4 +167,16 @@ it("reports Gemini connection truthfully over real HTTP and rejects browser laun
   for (const action of ["connect", "start", "verify"]) {
     await expect(api.post("/api/gemini/" + action, {})).rejects.toMatchObject({ status: 409 });
   }
+});
+
+it("authenticates an individual user and revokes the HTTP session on logout", async () => {
+  const password = process.env.FRONTEND_HTTP_PASSWORD;
+  if (!password) throw new Error("Missing integration fixture password");
+  const anonymous = new ApiClient({url, token:""});
+  const result = await anonymous.post<LoginResult>("/api/auth/login", {username:"admin",password});
+  expect(result.user.role).toBe("admin");
+  const authenticated = new ApiClient({url,token:result.token});
+  expect((await authenticated.get<User>("/api/auth/me")).username).toBe("admin");
+  await authenticated.post("/api/auth/logout",{});
+  await expect(authenticated.get("/api/jobs")).rejects.toMatchObject({status:401});
 });

@@ -8,6 +8,28 @@ export interface Connection {
   url: string;
   token: string;
 }
+export type UserRole = "admin" | "employee";
+export interface User {
+  id: string;
+  username: string;
+  name: string;
+  role: UserRole;
+  active: boolean;
+  mustChangePassword: boolean;
+  createdAt: number;
+}
+export interface LoginResult {
+  token: string;
+  user: User;
+  expiresAt: number;
+}
+export interface AuthAudit {
+  id: number;
+  at: number;
+  actor_id: string | null;
+  target_id: string | null;
+  action: string;
+}
 export interface Asin {
   asin: string;
   title: string;
@@ -49,6 +71,7 @@ export interface Slot {
 }
 export type JobAction = "pause" | "resume" | "cancel" | "retry";
 export interface Job {
+  ownerId?: string | null;
   id: string;
   kind: "scrape" | "generate" | "watermark";
   asins: string[];

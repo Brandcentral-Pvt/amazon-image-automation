@@ -57,7 +57,7 @@ python run.py health
 python -m pytest -q
 ```
 
-`requirements.txt` includes the API dependencies. Development tools are in `requirements-dev.txt`. An optional `.env` can supply `API_TOKEN` or Google Sheets credential environment variables. Generation uses your Google browser session.
+`requirements.txt` includes the API dependencies. Development tools are in `requirements-dev.txt`. An optional `.env` can supply Google Sheets credential environment variables. Generation uses your Google browser session.
 
 ## Secure Google Chrome sign-in and persistent Gemini profile
 
@@ -309,15 +309,19 @@ python bot.py clean B0DEMO1234
 
 ## Dashboard and authenticated API
 
-Start the backend in the Python environment:
+### First-time administrator setup (also required when upgrading)
+
+On the backend Windows computer, open the repository with its Python environment active:
 
 ```sh
+python -m pip install -r requirements.txt
+python -m src.auth create-admin
 python -m src.api_server
 ```
 
-It listens on `http://127.0.0.1:8000` by default. All `/api` routes, including images, require a bearer token. Token precedence is `API_TOKEN`, then `api.auth_token`, then a locally generated `.api-token` file. A configured token must be at least 24 characters with no whitespace. Read your local token file and paste the value into the dashboard connection form. Do not commit or share the token.
+The administrator command prompts for a username, display name and password (at least 15 characters). It works only while the user database is empty. If you forget the administrator password, run `python -m src.auth reset-admin` locally. There are no default accounts, public registration routes, or legacy bearer-token fallback. Old `API_TOKEN`, `api.auth_token`, and `.api-token` credentials are no longer accepted: remove them when the upgrade is verified. Existing output folders, config, and job history are retained.
 
-Start the frontend in another terminal:
+Start the local frontend in another terminal:
 
 ```sh
 cd frontend
@@ -325,37 +329,19 @@ npm ci
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173` and connect to the local API URL. The token stays in that tab's `sessionStorage` and is sent as an Authorization header. Image previews and downloads use authenticated fetches. `VITE_API_URL` can set the initial API address. Configure exact dashboard origins in `api.allowed_origins` if you change the frontend URL.
+Open `http://127.0.0.1:5173`, use the local API URL and sign in with your new administrator account. Administrators can create named employees or additional administrators in **User management**, change roles, deactivate accounts, reset temporary passwords and review recent account activity. New users must change their temporary password before entering the workspace. A disabled account, changed role or changed password revokes its existing sessions. Passwords use salted scrypt hashes, and only token hashes are stored in the authentication database. Sessions expire after 12 hours or 30 minutes without a request; login attempts are throttled. The dashboard retains its session token in tab-scoped session storage, not URLs or persistent local storage. Each new job records the authenticated creator's user ID; historical jobs may not have an owner.
 
-### LAN access from another device
+**Phase 1 access boundary:** every existing product, seller folder, binary/download, job, review, settings and provider-browser endpoint is administrator-only. Employee accounts have their own account/password screens but cannot access operational data until seller assignments are implemented. Do not promote employees to administrator as a workaround. Job execution remains single-worker.
 
-Bind both servers to all LAN interfaces. Either pass the flags:
+The user database defaults to `data/auth.sqlite3` (override with `api.auth_db`). Keep the database and the server's configuration private, back them up safely and set restrictive Windows filesystem ACLs for the backend service account. Do not put this data in a shared employee-accessible network folder or repository. Amazon API credentials are write-only in settings; blank updates preserve existing credentials. Remove a credential deliberately in local config while the API is stopped.
 
-```sh
-python run.py api --host 0.0.0.0
-python run.py dashboard --host 0.0.0.0
-```
+### Remote LAN access
 
-or set the defaults in `config.yaml`:
+Remote clients require HTTPS. The API rejects password and session traffic over non-loopback HTTP, even on a trusted LAN. Do not expose the Vite development server, Python listener or Chrome CDP endpoint to employees or to the public internet.
 
-```yaml
-api:
-  host: 0.0.0.0
-  port: 8000
-  allowed_origins:
-    - http://127.0.0.1:5173
-    # Add http://<hostname>:5173 only if you use a hostname instead of an IP.
-  allow_remote_browser_controls: true
-dashboard:
-  host: 0.0.0.0
-  port: 5173
-```
+For the central Windows host, use a trusted TLS reverse proxy serving the built frontend and forwarding `/api/*` to the loopback API at `http://127.0.0.1:8000`. Set `VITE_API_URL` to the HTTPS dashboard origin before building with `npm run build`. Configure the proxy to replace untrusted forwarded headers, forward the real client address and HTTPS scheme, and serve `index.html` for SPA routes. Keep Uvicorn's trusted forwarded-proxy list restricted to the local proxy; never trust arbitrary client IPs. If frontend and API origins differ, add the exact HTTPS frontend origin to `api.allowed_origins`. Use a trusted CA certificate on every employee computer. Browser connection controls remain host-local unless `api.allow_remote_browser_controls: true` is explicitly configured; only authenticated administrators can use those controls.
 
-When `api.host` is non-loopback, the API automatically trusts dashboard origins for this PC's detected LAN IPv4 addresses on the configured `dashboard.port`. The startup output lists them. Open `http://<this-PC-IP>:5173` from the other device and connect to `http://<this-PC-IP>:8000` with the same bearer token. Add a hostname origin to `api.allowed_origins` only if you browse via a hostname.
-
-Remote clients can review images and run pipeline jobs. Chrome connect/verify actions remain local-only unless `api.allow_remote_browser_controls: true` is set; enabling it lets any client with the bearer token launch or verify the Chrome session on this PC. Keep the token private, use this only on a trusted LAN, and do not expose either port directly to the internet. The dashboard's Vite proxy also forwards `/api` to `127.0.0.1:8000`, so entering the dashboard address (`http://<this-PC-IP>:5173`) as the API URL works without a CORS entry; the proxy forwards the real client address so the local-only browser check still applies.
-
-The dashboard provides product scraping, slot selection, generation jobs, image review, optional cleanup, settings, and real job controls. When `studio.auto_generate_after_scrape` is enabled, a completed scrape queues a linked generation job for successfully scraped ASINs only. Scraping and generation have independent progress and results. The current application still uses a single job worker and shared application bearer token, not employee or seller access control; do not expose it as a multi-user service. SQLite stores jobs in `data/jobs.sqlite3` by default, configurable with `api.jobs_db`. Use one API worker process; a process lock prevents conflicting workers from sharing its job database. CLI/API file mutations also share an output-directory operation lock.
+The dashboard provides scraping, slot selection, generation jobs, image review, optional cleanup, settings, and real job controls. When `studio.auto_generate_after_scrape` is enabled, a completed scrape queues a linked generation job for successfully scraped ASINs only. Scraping and generation have independent progress and results. SQLite stores jobs in `data/jobs.sqlite3` by default, configurable with `api.jobs_db`. Use one API worker process; a process lock prevents conflicting workers from sharing its job database. CLI/API file mutations also share an output-directory operation lock.
 
 Pause and cancel take effect at safe checkpoints. They do not interrupt an external browser call already in progress. After a process shutdown, interrupted jobs remain visible; the operator chooses Retry, which resumes from validated outputs. Settings persist atomically, preserve private values, and cannot be changed while jobs are queued or active.
 

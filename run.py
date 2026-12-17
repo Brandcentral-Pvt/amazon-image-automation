@@ -76,13 +76,8 @@ def _print_network_hint(host: str, port: int, dashboard_port: int | None = None)
     for ip in addresses:
         print(f"  Network URL: http://{ip}:{port}")
     if dashboard_port:
-        if addresses:
-            origins = ", ".join(f"http://{ip}:{dashboard_port}" for ip in addresses)
-            print("  Trusted LAN dashboard origins (added automatically):")
-            print(f"    {origins}")
-            print("  Add a hostname origin to api.allowed_origins if you use one.")
-        else:
-            print(f"  Add http://<this-PC-IP>:{dashboard_port} to api.allowed_origins in config.yaml.")
+        print("  Remote sign-in requires a trusted HTTPS reverse proxy.")
+        print("  Set the exact HTTPS dashboard origin in api.allowed_origins if using a separate origin.")
 
 
 def _asins(args) -> list[str]:
@@ -391,7 +386,7 @@ def cmd_api(args) -> int:
 
     The default bind is loopback only. Use ``--host 0.0.0.0`` (or
     ``api.host: 0.0.0.0`` in config.yaml) to expose it to the LAN. Every
-    request still requires the bearer token. In production, run behind a
+    request still requires an individual authenticated session. Remote access requires HTTPS; run behind a
     reverse proxy with TLS. For local development, this command starts the
     server in the foreground.
     """

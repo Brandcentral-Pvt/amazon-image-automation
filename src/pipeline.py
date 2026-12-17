@@ -184,66 +184,63 @@ class Pipeline:
 
         asins = self._asins(asins)
         products = {}
-
-        # Try API-based fetching first
-        try:
-            log.info("Fetching %d ASINs via API (PA-API/SP-API)", len(asins))
-            api_products = fetch_products_via_api(asins, self.cfg)
-            for asin, product in api_products.items():
-                products[asin] = product
-                log.info("%s: fetched via API (%s)", asin, "ok" if product.scrape_status == "ok" else product.scrape_status)
-        except Exception as exc:
-            log.warning("API fetch failed: %s", exc)
-
-        # Identify ASINs that need scraping fallback
-        api_fetched = set(products.keys())
-        remaining_asins = [asin for asin in asins if asin not in api_fetched]
-
-        # Scrape remaining ASINs
-        if remaining_asins:
-            log.info("Falling back to scraping for %d ASINs", len(remaining_asins))
-            with operation_lock(self.cfg):
-                for asin in remaining_asins:
-                    self._checkpoint()
-                    self._event("asin_start", asin=asin, stage="scrape")
-                    product = None
-                    try:
+        # Regardless of the data source, a scrape is successful only after the
+        # current reference gallery and product provenance have been committed.
+        with operation_lock(self.cfg):
+            self._checkpoint()
+            try:
+                api_products = fetch_products_via_api(asins, self.cfg)
+            except Exception:
+                log.warning("Amazon API fetch failed; falling back to the browser scraper")
+                api_products = {}
+            for asin in asins:
+                self._checkpoint()
+                self._event("asin_start", asin=asin, stage="scrape")
+                product = api_products.get(asin)
+                try:
+                    references = []
+                    if product and product.asin == asin and product.scrape_status == "ok" and product.image_urls:
+                        try:
+                            references = download_base_images(product, self.asin_dir(asin), self.cfg)
+                        except PipelineCancelled:
+                            raise
+                        except Exception:
+                            log.warning("%s: API reference download failed; using browser scraper", asin)
+                    if not references:
                         product = scrape_many([asin], self.cfg).get(asin)
                         if product is None:
                             raise ValueError("Scraper returned no product for the requested ASIN")
                         if product.scrape_status != "ok":
                             raise ValueError(product.scrape_error or "Product scrape failed")
                         references = download_base_images(product, self.asin_dir(asin), self.cfg)
-                        if not references:
-                            raise ValueError("Current source-image refresh failed; previous references were not reused")
-                        manifest = self.load_manifest(asin)
-                        source_digest = compute_source_digest(product, [image_fingerprint(p) for p in references])
-                        changed = manifest.get("source_digest") != source_digest
-                        manifest["source_digest"] = source_digest
-                        manifest["product"] = product.to_dict()
-                        manifest["stages"]["scrape"] = {"status": "ok", "at": utc_now()}
-                        manifest["stages"]["base_images"] = {
-                            "status": "ok" if len(references) >= len(product.image_urls) else "partial",
-                            "count": len(references), "gallery_items": len(product.image_urls),
-                            "files": [p.relative_to(self.asin_dir(asin)).as_posix() for p in references]}
-                        # Until prompts and all reference digests are revalidated, a new scrape
-                        # must not leave previous assets marked current or approved.
-                        if changed:
-                            for previous in manifest["slots"].values():
-                                previous["status"] = "stale"
-                                previous["review_status"] = "pending"
-                                previous.pop("review", None)
-                        write_json(safe_child(self.asin_dir(asin), "product.json"), product.to_dict())
-                        self.report(asin, product, manifest, "scraped")
-                        self._event("asin_complete", asin=asin, stage="scrape", status="scraped")
-                    except PipelineCancelled:
-                        raise
-                    except Exception as exc:
-                        product = product or ProductData(asin=asin, domain=self.cfg.get("amazon.domain"))
-                        product.scrape_status, product.scrape_error = "failed", str(exc)[:600]
-                        write_json(safe_child(self.asin_dir(asin), "product.json"), product.to_dict())
-                        self._failure(asin, product, "scrape", exc)
-                    products[asin] = product
+                    if not references:
+                        raise ValueError("Current source-image refresh failed; previous references were not reused")
+                    manifest = self.load_manifest(asin)
+                    source_digest = compute_source_digest(product, [image_fingerprint(p) for p in references])
+                    changed = manifest.get("source_digest") != source_digest
+                    manifest["source_digest"] = source_digest
+                    manifest["product"] = product.to_dict()
+                    manifest["stages"]["scrape"] = {"status": "ok", "at": utc_now()}
+                    manifest["stages"]["base_images"] = {
+                        "status": "ok" if len(references) >= len(product.image_urls) else "partial",
+                        "count": len(references), "gallery_items": len(product.image_urls),
+                        "files": [p.relative_to(self.asin_dir(asin)).as_posix() for p in references]}
+                    if changed:
+                        for previous in manifest["slots"].values():
+                            previous["status"] = "stale"
+                            previous["review_status"] = "pending"
+                            previous.pop("review", None)
+                    write_json(safe_child(self.asin_dir(asin), "product.json"), product.to_dict())
+                    self.report(asin, product, manifest, "scraped")
+                    self._event("asin_complete", asin=asin, stage="scrape", status="scraped")
+                except PipelineCancelled:
+                    raise
+                except Exception as exc:
+                    product = product or ProductData(asin=asin, domain=self.cfg.get("amazon.domain"))
+                    product.scrape_status, product.scrape_error = "failed", str(exc)[:600]
+                    write_json(safe_child(self.asin_dir(asin), "product.json"), product.to_dict())
+                    self._failure(asin, product, "scrape", exc)
+                products[asin] = product
         return products
 
     def _gate(self, path: Path, refs: set[str], seen: set[str]) -> dict:

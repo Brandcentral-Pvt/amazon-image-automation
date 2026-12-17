@@ -23,6 +23,7 @@ import yaml
 from PIL import Image
 
 from src.api_server import create_app
+from src.auth import AuthStore, auth_path
 from src.config import Config
 from src.models import ProductData
 from src.pipeline import compute_input_digest, compute_source_digest
@@ -68,9 +69,12 @@ def main() -> int:
                                   "watermark": {"status": "disabled"}}
             },
         })
-        token = "frontend-http-fixture-token-only"
+        password = "frontend http fixture password only"
+        auth = AuthStore(auth_path(cfg, directory))
+        auth.create_user("admin", "Integration Admin", password, "admin", bootstrap=True)
+        token = auth.login("admin", password, "127.0.0.1")["token"]
         app = create_app(config_loader=lambda: Config(yaml.safe_load(config_path.read_text()), config_path),
-                         project_root=directory, token=token, start_worker=False)
+                         project_root=directory, start_worker=False)
         listener = socket.socket()
         listener.bind(("127.0.0.1", 0))
         server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
@@ -83,7 +87,7 @@ def main() -> int:
             listener.close()
             raise RuntimeError("Disposable HTTP API failed to start.")
         environment = {**os.environ, "FRONTEND_HTTP_URL": f"http://127.0.0.1:{listener.getsockname()[1]}",
-                       "FRONTEND_HTTP_TOKEN": token}
+                       "FRONTEND_HTTP_TOKEN": token, "FRONTEND_HTTP_PASSWORD": password}
         try:
             npm = "npm.cmd" if os.name == "nt" else "npm"
             return subprocess.run([npm, "exec", "--", "vitest", "run", "--config", "vite.integration.config.ts"],

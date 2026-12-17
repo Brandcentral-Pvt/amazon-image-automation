@@ -15,7 +15,10 @@ import { Tabs } from "../components/Tabs";
 import type { Settings, Slot } from "../types";
 import { useState } from "react";
 import App from "../App";
+import { UsersPage } from "../pages/Users";
+import type { User } from "../types";
 
+const admin = { id: "abc123", username: "admin", name: "Test Admin", role: "admin", active: true, mustChangePassword: false, createdAt: 1 };
 const reply = (data: unknown, status = 200) =>
   new Response(
     JSON.stringify({
@@ -105,16 +108,17 @@ const slot: Slot = {
 it("requires a successful authenticated connection before saving credentials", async () => {
   const fetcher = vi
     .fn()
-    .mockResolvedValueOnce(reply("Invalid token", 401))
-    .mockResolvedValueOnce(reply({}));
+    .mockResolvedValueOnce(reply("Invalid username or password", 401))
+    .mockResolvedValueOnce(reply({ token:"local-test-token", user:admin, expiresAt:123 }));
   vi.stubGlobal("fetch", fetcher);
   const user = userEvent.setup();
   mount(<ConnectionScreen />, "/", false);
-  await user.type(screen.getByLabelText("API token"), "local-test-token");
-  await user.click(screen.getByRole("button", { name: "Connect workspace" }));
-  expect(await screen.findByRole("alert")).toHaveTextContent("Invalid token");
+  await user.type(screen.getByLabelText("Username"), "admin");
+  await user.type(screen.getByLabelText("Password", {exact:true}), "test password for admin");
+  await user.click(screen.getByRole("button", { name: "Sign in" }));
+  expect(await screen.findByRole("alert")).toHaveTextContent("Invalid username or password");
   expect(sessionStorage.getItem(CONNECTION_KEY)).toBeNull();
-  await user.click(screen.getByRole("button", { name: "Connect workspace" }));
+  await user.click(screen.getByRole("button", { name: "Sign in" }));
   await waitFor(() =>
     expect(sessionStorage.getItem(CONNECTION_KEY)).toContain(
       "local-test-token",
@@ -393,6 +397,7 @@ it("moves keyboard focus and selected tab with arrow keys", async () => {
 });
 
 function emptyApi(url: string) {
+  if (url.endsWith("/api/auth/me")) return reply(admin);
   if (url.endsWith("/api/settings")) return reply(settings);
   if (url.endsWith("/api/health"))
     return reply({
@@ -452,9 +457,9 @@ it("renders and navigates every operational route without placeholder data", asy
     ).toBeInTheDocument();
   }
   expect(screen.queryByText("Demo product")).not.toBeInTheDocument();
-  await user.click(screen.getByRole("button", { name: "Disconnect server" }));
+  await user.click(screen.getByRole("button", { name: "Sign out" }));
   expect(
-    await screen.findByRole("heading", { name: "Connect to your server" }),
+    await screen.findByRole("heading", { name: "Sign in to your workspace" }),
   ).toBeInTheDocument();
   expect(sessionStorage.getItem(CONNECTION_KEY)).toBeNull();
 });
@@ -478,7 +483,7 @@ it("opens mobile navigation, closes on route change, and restores focus on Escap
   expect(
     screen.queryByRole("navigation", { name: "Main navigation" }),
   ).not.toBeInTheDocument();
-  const trigger = screen.getByRole("button", { name: "Open navigation" });
+  const trigger = await screen.findByRole("button", { name: "Open navigation" });
   await user.click(trigger);
   expect(
     screen.getByRole("dialog", { name: "Workspace navigation" }),
@@ -493,4 +498,59 @@ it("opens mobile navigation, closes on route change, and restores focus on Escap
   expect(trigger).toHaveAttribute("aria-expanded", "false");
   expect(trigger).toHaveFocus();
   expect(document.body.style.overflow).toBe("");
+});
+
+
+it("keeps employee sessions out of operational pages until seller assignments are enabled", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string) => {
+    calls.push(url);
+    return url.endsWith("/api/auth/me") ? reply({...admin, role:"employee"}) : reply([]);
+  }));
+  mount(<App />, "/settings");
+  expect(await screen.findByRole("heading", {name:"My account"})).toBeInTheDocument();
+  expect(screen.queryByRole("link", {name:"Settings"})).not.toBeInTheDocument();
+  expect(screen.queryByRole("link", {name:"User management"})).not.toBeInTheDocument();
+  expect(calls.every(url=>url.endsWith("/api/auth/me"))).toBe(true);
+});
+
+it("requires a temporary password change even for an administrator", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => reply({...admin, mustChangePassword:true})));
+  mount(<App />, "/users");
+  expect(await screen.findByRole("heading", {name:"Change your temporary password"})).toBeInTheDocument();
+  expect(screen.queryByRole("link", {name:"User management"})).not.toBeInTheDocument();
+});
+
+it("clears an expired session before displaying the workspace", async () => {
+  vi.stubGlobal("fetch", vi.fn(async () => reply("Session expired.",401)));
+  mount(<App />, "/dashboard");
+  expect(await screen.findByRole("heading", {name:"Sign in to your workspace"})).toBeInTheDocument();
+  expect(sessionStorage.getItem(CONNECTION_KEY)).toBeNull();
+});
+
+
+it("creates a named employee using the admin users API and refreshes the list", async () => {
+  const people: User[] = [admin as User];
+  const sent: unknown[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    if (url.endsWith("/api/users/audit")) return reply([]);
+    if (url.endsWith("/api/users") && init.method === "POST") {
+      const payload = JSON.parse(String(init.body));
+      sent.push(payload);
+      const employee: User = { id:"employee1", name:payload.name, username:payload.username, role:"employee", active:true, mustChangePassword:true, createdAt:2 };
+      people.push(employee);
+      return reply(employee,201);
+    }
+    return reply([...people]);
+  }));
+  const user = userEvent.setup();
+  mount(<UsersPage current={admin as User} />);
+  await screen.findByText("Test Admin (you)");
+  await user.type(screen.getByLabelText("Username"),"operator");
+  await user.type(screen.getByLabelText("Full name"),"Operator One");
+  await user.type(screen.getByLabelText("Temporary password"),"long temporary password");
+  await user.click(screen.getByRole("button",{name:"Create user"}));
+  expect(await screen.findByText("Operator One")).toBeInTheDocument();
+  expect(sent).toEqual([{username:"operator",name:"Operator One",password:"long temporary password",role:"employee"}]);
+  expect(screen.getByLabelText("Temporary password")).toHaveValue("");
 });

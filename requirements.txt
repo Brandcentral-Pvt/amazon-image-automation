@@ -9,3 +9,5 @@ google-auth==2.63.1
 fastapi==0.141.1
 uvicorn==0.52.1
 filelock==4.3.2
+
+httpx==0.28.1
