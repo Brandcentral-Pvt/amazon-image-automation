@@ -143,6 +143,8 @@ export interface Settings {
     uploadTimeoutSec: number;
   };
   studio: { panelWidth: number; panelHeight: number; panelCount: number; aiPlanning: boolean; autoGenerateAfterScrape: boolean };
+  paapi: { accessKey: string; secretKey: string; associateTag: string; marketplace: string };
+  spapi: { clientId: string; clientSecret: string; refreshToken: string; marketplaceId: string; region: string };
   scraper: {
     domain: string;
     locale: string;

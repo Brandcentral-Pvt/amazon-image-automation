@@ -66,6 +66,8 @@ const settings: Settings = {
     aspectRatio: "3:4",
   },
   studio: { panelWidth: 1536, panelHeight: 2048, panelCount: 8, aiPlanning: true, autoGenerateAfterScrape: true },
+  paapi: { accessKey: "", secretKey: "", associateTag: "", marketplace: "IN" },
+  spapi: { clientId: "", clientSecret: "", refreshToken: "", marketplaceId: "A21TJRUUN4KGV", region: "eu" },
   scraper: {
     domain: "amazon.in",
     locale: "en-IN",

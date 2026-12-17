@@ -13,11 +13,11 @@ import {
 import { Tabs } from "../components/Tabs";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
 
-type Group = "generation" | "chatgpt" | "gemini" | "studio" | "scraper" | "watermark" | "output";
+type Group = "generation" | "chatgpt" | "gemini" | "studio" | "scraper" | "watermark" | "output" | "paapi" | "spapi";
 interface Field {
   key: string;
   label: string;
-  type: "number" | "text" | "check" | "select" | "pair";
+  type: "number" | "text" | "check" | "select" | "pair" | "password";
   options?: string[];
   help?: string;
   min?: number;
@@ -153,6 +153,19 @@ const fields: Record<Group, Field[]> = {
       type: "check",
       help: "When enabled, image generation starts automatically right after a successful scrape — no manual step needed.",
     },
+  ],
+  paapi: [
+    { key: "accessKey", label: "PA-API Access Key", type: "password", help: "Your Product Advertising API 5.0 Access Key" },
+    { key: "secretKey", label: "PA-API Secret Key", type: "password", help: "Your Product Advertising API 5.0 Secret Key" },
+    { key: "associateTag", label: "Associate Tag", type: "text", help: "Your Amazon Associates Tracking ID (e.g., yourtag-21)" },
+    { key: "marketplace", label: "Marketplace", type: "text", help: "Marketplace code (e.g., IN, US, UK, DE)" },
+  ],
+  spapi: [
+    { key: "clientId", label: "SP-API Client ID", type: "password", help: "Your LWA Client ID" },
+    { key: "clientSecret", label: "SP-API Client Secret", type: "password", help: "Your LWA Client Secret" },
+    { key: "refreshToken", label: "SP-API Refresh Token", type: "password", help: "Your LWA Refresh Token" },
+    { key: "marketplaceId", label: "Marketplace ID", type: "text", help: "Amazon marketplace ID (e.g., A21TJRUUN4KGV for India)" },
+    { key: "region", label: "Region", type: "text", help: "SP-API region (eu, na, fe)" },
   ],
   scraper: [
     { key: "domain", label: "Amazon marketplace domain", type: "text" },
@@ -302,6 +315,8 @@ export function SettingsPage() {
     { id: "chatgpt", label: "ChatGPT" },
     { id: "gemini", label: "Gemini" },
     { id: "studio", label: "Image output" },
+    { id: "paapi", label: "PA-API 5.0" },
+    { id: "spapi", label: "SP-API" },
     { id: "scraper", label: "Amazon scraper" },
     { id: "watermark", label: "Watermark engine" },
     { id: "output", label: "Storage" },

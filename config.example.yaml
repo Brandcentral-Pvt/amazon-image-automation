@@ -191,6 +191,26 @@ sheet:
   credentials_file: service-account.json
   columns: [asin, status, product_title, brand, base_images_found, slots_done, bundle_path, error, updated_at]
 
+# Amazon Product Advertising API (PA-API 5.0) credentials.
+# Primary data source - faster than scraping, with scraping as fallback.
+# Get credentials from: https://webservices.amazon.in/paapi5/documentation/
+paapi:
+  # access_key: "YOUR_PA_API_ACCESS_KEY"       # PA-API Access Key
+  # secret_key: "YOUR_PA_API_SECRET_KEY"       # PA-API Secret Key
+  # associate_tag: "YOUR_ASSOCIATE_TAG-21"     # Your Amazon Associates Tracking ID
+  # marketplace: "IN"                          # Marketplace code (IN, US, UK, DE, etc.)
+  # Or set via env: PAAPI_ACCESS_KEY, PAAPI_SECRET_KEY, PAAPI_ASSOCIATE_TAG
+
+# Amazon Selling Partner API (SP-API) credentials.
+# Alternative to PA-API for sellers with SP-API access.
+# Get credentials from: https://developer-docs.amazon.com/sp-api/docs/getting-started
+spapi:
+  # client_id: "YOUR_SP_API_CLIENT_ID"         # LWA Client ID
+  # client_secret: "YOUR_SP_API_CLIENT_SECRET" # LWA Client Secret
+  # refresh_token: "YOUR_SP_API_REFRESH_TOKEN" # LWA Refresh Token
+  # marketplace_id: "A21TJRUUN4KGV"            # Amazon.in marketplace ID
+  # region: "eu"                               # Region: eu, na, fe
+
 # The API binds to loopback by default. All /api routes require a bearer token.
 # API_TOKEN overrides api.auth_token; otherwise .api-token is generated locally.
 # LAN access: set host to 0.0.0.0 (or run with --host 0.0.0.0) and add the

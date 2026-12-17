@@ -103,6 +103,21 @@ class ScraperSettings(StrictModel):
         return GeminiSettings.delay_range(value)
 
 
+class PAAPISettings(StrictModel):
+    accessKey: str | None = Field(default=None, max_length=100)
+    secretKey: str | None = Field(default=None, max_length=100)
+    associateTag: str | None = Field(default=None, max_length=100)
+    marketplace: str | None = Field(default=None, max_length=10)
+
+
+class SPAPISettings(StrictModel):
+    clientId: str | None = Field(default=None, max_length=100)
+    clientSecret: str | None = Field(default=None, max_length=100)
+    refreshToken: str | None = Field(default=None, max_length=500)
+    marketplaceId: str | None = Field(default=None, max_length=20)
+    region: str | None = Field(default=None, max_length=10)
+
+
 class WatermarkSettings(StrictModel):
     enabled: bool | None = None
     engineDir: str | None = Field(default=None, max_length=1000)
@@ -126,6 +141,8 @@ class SettingsUpdate(StrictModel):
     scraper: ScraperSettings | None = None
     watermark: WatermarkSettings | None = None
     output: OutputSettings | None = None
+    paapi: PAAPISettings | None = None
+    spapi: SPAPISettings | None = None
 
 
 SETTINGS_MAP = {
@@ -172,6 +189,19 @@ SETTINGS_MAP = {
     },
     "output": {
         "root": ("output.root", "output"), "keepBaseImages": ("output.keep_base_images", True),
+    },
+    "paapi": {
+        "accessKey": ("paapi.access_key", ""),
+        "secretKey": ("paapi.secret_key", ""),
+        "associateTag": ("paapi.associate_tag", ""),
+        "marketplace": ("paapi.marketplace", "IN"),
+    },
+    "spapi": {
+        "clientId": ("spapi.client_id", ""),
+        "clientSecret": ("spapi.client_secret", ""),
+        "refreshToken": ("spapi.refresh_token", ""),
+        "marketplaceId": ("spapi.marketplace_id", "A21TJRUUN4KGV"),
+        "region": ("spapi.region", "eu"),
     },
 }
 
