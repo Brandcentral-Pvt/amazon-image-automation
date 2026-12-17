@@ -8,10 +8,11 @@ validated by the operator.
 from __future__ import annotations
 
 import base64
+from collections import deque
 import time
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from .config import Config
 from .utils import image_fingerprint, log
@@ -25,6 +26,11 @@ class ChatGPTSubmissionUncertain(ChatGPTError):
     """The request may have been accepted; retrying could make a duplicate image."""
 
     unsafe_to_retry = True
+
+
+class ChatGPTSessionUnavailable(ChatGPTError):
+    """The signed-in provider session is no longer available."""
+    stops_batch = True
 
 
 class ChatGPTLimitReached(ChatGPTError):
@@ -238,9 +244,6 @@ class ChatGPTWeb:
         self._pending_files: list[Path] = []
         self._chooser_error = ""
         self._chooser_fired = False
-        # Parallel tab management
-        self._parallel_pages: list = []
-        self._parallel_baselines: dict[int, tuple[int, int]] = {}
 
     def __enter__(self):
         self.start()
@@ -271,7 +274,7 @@ class ChatGPTWeb:
             self.page.goto(self._url(), wait_until="domcontentloaded")
             self.page.wait_for_timeout(1800)
             if signed_out(self.page):
-                raise ChatGPTError(SIGN_IN_HELP)
+                raise ChatGPTSessionUnavailable(SIGN_IN_HELP)
             if not self._editor_visible():
                 raise ChatGPTError(
                     "ChatGPT's composer is unavailable. Sign in to chatgpt.com in the "
@@ -345,7 +348,7 @@ class ChatGPTWeb:
         self.page.wait_for_timeout(1500)
         # A session can expire between slots of a long batch.
         if signed_out(self.page):
-            raise ChatGPTError(SIGN_IN_HELP)
+            raise ChatGPTSessionUnavailable(SIGN_IN_HELP)
         if self._user_count() or self._assistant_count():
             raise ChatGPTError("ChatGPT did not open an empty conversation")
 
@@ -446,7 +449,10 @@ class ChatGPTWeb:
         detail = f"expected {len(paths)}, observed {max(0, last_count)}"
         if signed_out(self.page):
             # Signed-out visitors may attach only a few files before a login prompt.
-            raise ChatGPTError(f"{SIGN_IN_HELP} (reference upload: {detail})")
+            raise ChatGPTSessionUnavailable(f"{SIGN_IN_HELP} (reference upload: {detail})")
+        notice = self._upload_limit_notice()
+        if notice:
+            raise ChatGPTLimitReached(f"ChatGPT is not accepting uploads on this account ({notice}).")
         raise ChatGPTError(f"Reference upload was not confirmed: {detail}")
 
     def _assistant_count(self) -> int:
@@ -699,6 +705,9 @@ class ChatGPTWeb:
         self._upload_images(reference_images)
         self._submit(prompt)
         self._wait_image()
+        return self._capture_image(Path(dest), validator)
+
+    def _capture_image(self, dest: Path, validator) -> dict[str, Any]:
         # Only the newest assistant response is eligible; never accept a prior
         # conversation image as the result for this slot. The viewer's Download
         # button is preferred; the image shown on the page is the fallback.
@@ -723,6 +732,24 @@ class ChatGPTWeb:
 
     # ------------------------------------------------------------------ parallel tabs
 
+    def _parallel_driver(self):
+        """One page and independent composer state per request, on this Playwright thread."""
+        driver = ChatGPTWeb(self.cfg, self.headless, self.user_id)
+        driver.page = self._ctx.new_page()
+        try:
+            driver.page.on("filechooser", driver._on_filechooser)
+        except BaseException:
+            driver.page.close()
+            raise
+        return driver
+
+    @staticmethod
+    def _close_parallel_driver(driver) -> None:
+        try:
+            driver.page.close()
+        except Exception:
+            log.warning("Could not close a ChatGPT generation tab", exc_info=True)
+
     def generate_parallel(
         self,
         tasks: list[dict[str, Any]],
@@ -734,323 +761,122 @@ class ChatGPTWeb:
         check_control: Callable[[], None] | None = None,
         get_refs: Callable[[], list[Path]] | None = None,
     ) -> dict[str, int]:
-        """Run pending slots concurrently across multiple ChatGPT tabs.
+        """Submit verified requests in bounded tabs, polling each without blocking on a reply.
 
-        Slot 01 (hero) runs solo first to establish the model anchor, then the
-        remaining slots generate in parallel tabs for faster completion.
-        Uses sequential setup + parallel polling (avoids Playwright sync API
-        threading limits while achieving true server-side parallelism).
+        Never automatically resend a submitted or ambiguous request. Each task
+        has its own attachment state, reply baseline and deadline. Already
+        submitted tabs are drained after a batch-stopping error; no new ones
+        are submitted. Cancellation closes only automation-owned pages.
         """
         if not tasks:
             return {"ok": 0, "failed": 0}
+        if self._ctx is None:
+            raise ChatGPTError("Parallel generation requires an active browser context")
+        from .pipeline import PipelineCancelled
 
-        import time as _t
-
-        n_tabs = max(1, min(8, parallel_tabs or int(self.cfg.get("chatgpt.parallel_tabs", 8)), len(tasks)))
-        retries = int(self.cfg.get("chatgpt.slot_retries", 2))
+        n_tabs = max(1, min(8, parallel_tabs or int(self.cfg.get("chatgpt.parallel_tabs", 7)), len(tasks)))
+        pending = deque(sorted(tasks, key=lambda task: task["slot_id"]))
+        active: list[dict[str, Any]] = []
         stats = {"ok": 0, "failed": 0}
-        stop_reason = ""
+        stop_reason: Exception | None = None
+        timeout = float(self.cfg.get("chatgpt.generation_timeout_sec", 300))
+        anchor_first = bool(self.cfg.get("chatgpt.parallel_anchor_first", True))
 
-        # Sort: slot 01 (hero) first, then remaining
-        ordered = sorted(tasks, key=lambda t: t["slot_id"])
-        hero = [t for t in ordered if t["slot_id"] == "01_hero_white"]
-        rest = [t for t in ordered if t["slot_id"] != "01_hero_white"]
+        def checkpoint():
+            if check_control:
+                check_control()
 
-        # ---------- Helper: run one slot setup on a page ----------
-        def _setup_and_submit(page, task):
-            """Navigate, upload refs, submit prompt on one page. Returns error or None."""
-            sid = task["slot_id"]
-            dest = Path(task["dest"])
-            prompt = task["prompt"]
-            refs = list(get_refs() if get_refs else task["reference_images"])
+        def failure(task, exc, attempt=1):
+            nonlocal stop_reason
+            if getattr(exc, "unsafe_to_retry", False) or getattr(exc, "stops_batch", False):
+                stop_reason = exc
+            stats["failed"] += 1
+            if on_slot_error:
+                on_slot_error(task["slot_id"], exc, attempt)
 
-            page.goto(self._url(), wait_until="domcontentloaded")
-            page.wait_for_timeout(1500)
+        try:
+            while pending or active:
+                checkpoint()
+                if stop_reason:
+                    while pending:
+                        failure(pending.popleft(), ChatGPTError(f"Batch stopped: {stop_reason}"), 0)
 
-            if signed_out(page):
-                return ChatGPTError(SIGN_IN_HELP)
-
-            editor = self._editor_on_page(page)
-            if editor is None:
-                return ChatGPTError("ChatGPT composer unavailable in tab")
-
-            # Upload references
-            self._pending_files, self._chooser_error = refs, ""
-            self._chooser_fired = False
-            upload = self._file_input_on_page(page)
-            if upload is not None:
-                upload.set_input_files([str(p) for p in refs], timeout=5000)
-
-            # Wait for uploads to settle
-            deadline = _t.monotonic() + float(self.cfg.get("chatgpt.upload_timeout_sec", 45))
-            settled = 0
-            while _t.monotonic() < deadline:
-                try:
-                    state = page.evaluate(COMPOSER_ATTACHMENTS)
-                    count = int(state["removable"] or state["previews"] or state["files"])
-                    settled = settled + 1 if count == len(refs) and not int(state["pending"]) else 0
-                    if settled >= 2:
+                # If called with a full pack directly, finish the hero first.
+                # Pipeline also supplies the accepted hero as a reference.
+                while pending and not stop_reason and len(active) < n_tabs:
+                    if anchor_first and any(row["task"]["slot_id"] == "01_hero_white" for row in active):
                         break
-                except Exception:
-                    settled = 0
-                page.wait_for_timeout(350)
-
-            # Submit prompt
-            editor.click()
-            page.wait_for_timeout(300)
-            try:
-                editor.fill(prompt, timeout=5000)
-            except Exception:
-                editor.click()
-                page.keyboard.insert_text(prompt)
-
-            send = self._send_button_on_page(page)
-            if send is not None:
-                send.click(timeout=3000)
-            else:
-                editor.press("Enter", timeout=2000)
-
-            # Wait for submission confirmed
-            baseline_user = self._user_count_on_page(page)
-            deadline2 = _t.monotonic() + float(self.cfg.get("chatgpt.submit_timeout_sec", 20))
-            while _t.monotonic() < deadline2:
-                if self._user_count_on_page(page) > baseline_user:
-                    return None
-                page.wait_for_timeout(250)
-            return ChatGPTSubmissionUncertain("ChatGPT did not confirm submission")
-
-        # ---------- Helper: collect result from one page ----------
-        def _collect_result(page, task, dest):
-            """Wait for image generation and save result."""
-            sid = task["slot_id"]
-            validator = self._prepare_validator(list(get_refs() if get_refs else task["reference_images"]))
-
-            # Wait for image to stabilize
-            deadline3 = _t.monotonic() + float(self.cfg.get("chatgpt.generation_timeout_sec", 300))
-            stable, previous = 0, []
-            while _t.monotonic() < deadline3:
-                try:
-                    sources = list(page.evaluate(REPLY_IMAGE_SOURCES, 0) or [])
-                except Exception:
-                    sources = []
-                if sources and sources == previous:
-                    stable += 1
-                    if stable >= 3:
-                        break
-                else:
-                    stable = 0
-                previous = sources
-                page.wait_for_timeout(1000)
-
-            # Try download via viewer
-            downloaded = self._download_image_in_page(page, dest)
-            if downloaded:
-                try:
-                    digest = validator._save_candidate(downloaded, dest)
-                    return {"ok": True, "path": str(dest), "sha256": digest, "capture": "download"}
-                except Exception as exc:
-                    return {"ok": False, "error": str(exc)}
-
-            # Fallback: read images from page
-            images = [raw for raw in self._collect_images_in_page(page) if raw != downloaded]
-            if not images:
-                return {"ok": False, "error": "No downloadable image in tab"}
-            for raw in images:
-                try:
-                    digest = validator._save_candidate(raw, dest)
-                    return {"ok": True, "path": str(dest), "sha256": digest, "capture": "page"}
-                except Exception as exc:
-                    return {"ok": False, "error": str(exc)}
-            return {"ok": False, "error": "Image failed validation in tab"}
-
-        # ---------- Phase 1: Hero (slot 01) solo ----------
-        for task in hero:
-            sid = task["slot_id"]
-            dest = Path(task["dest"])
-            page = self._ctx.new_page()
-            self._parallel_pages.append(page)
-            page.on("filechooser", self._on_filechooser)
-            try:
-                if on_slot_start:
-                    on_slot_start(sid)
-                exc = _setup_and_submit(page, task)
-                if exc:
-                    on_slot_error(sid, exc, 1)
-                    stats["failed"] += 1
-                    stop_reason = str(exc)[:200]
-                    page.close()
-                    continue
-                result = _collect_result(page, task, dest)
-                if result.get("ok"):
-                    on_slot_success(sid, result)
-                    stats["ok"] += 1
-                else:
-                    on_slot_error(sid, RuntimeError(result.get("error", "unknown")), 1)
-                    stats["failed"] += 1
-            finally:
-                try:
-                    page.close()
-                except Exception:
-                    pass
-
-        # ---------- Phase 2: Remaining slots in parallel tabs ----------
-        if rest and not stop_reason:
-            pages = []
-            page_tasks = []
-            try:
-                # Setup all tabs sequentially
-                for task in rest:
-                    sid = task["slot_id"]
-                    dest = Path(task["dest"])
-                    page = self._ctx.new_page()
-                    self._parallel_pages.append(page)
-                    page.on("filechooser", self._on_filechooser)
-                    pages.append(page)
-                    page_tasks.append(task)
-                    if on_slot_start:
-                        on_slot_start(sid)
-                    exc = _setup_and_submit(page, task)
-                    if exc:
-                        on_slot_error(sid, exc, 1)
-                        stats["failed"] += 1
-                        stop_reason = str(exc)[:200]
-
-                # Poll all pages for completion
-                active = list(zip(pages, page_tasks))
-                while active:
-                    still_active = []
-                    for page, task in active:
-                        sid = task["slot_id"]
-                        dest = Path(task["dest"])
-                        try:
-                            sources = list(page.evaluate(REPLY_IMAGE_SOURCES, 0) or [])
-                            # Check if image is stable
-                            if sources:
-                                # Try to collect result
-                                result = _collect_result(page, task, dest)
-                                if result.get("ok"):
-                                    on_slot_success(sid, result)
-                                    stats["ok"] += 1
-                                else:
-                                    on_slot_error(sid, RuntimeError(result.get("error", "unknown")), 1)
-                                    stats["failed"] += 1
-                                continue  # Done with this page
-                            still_active.append((page, task))
-                        except Exception:
-                            still_active.append((page, task))
-                    active = still_active
-                    if active:
-                        _t.sleep(1)
-            finally:
-                for page in pages:
+                    checkpoint()
+                    task = pending.popleft()
+                    driver = None
                     try:
-                        page.close()
-                    except Exception:
-                        pass
+                        if on_slot_start:
+                            on_slot_start(task["slot_id"])
+                        refs = list(get_refs() if get_refs else task["reference_images"])
+                        driver = self._parallel_driver()
+                        driver._new_chat()
+                        checkpoint()
+                        driver._upload_images(refs)
+                        checkpoint()
+                        driver._submit(task["prompt"])
+                        active.append({"task": task, "driver": driver, "refs": refs,
+                                       "deadline": time.monotonic() + timeout,
+                                       "previous": [], "stable": 0})
+                        driver = None  # Ownership transferred to active.
+                    except PipelineCancelled:
+                        raise
+                    except Exception as exc:
+                        failure(task, exc)
+                    finally:
+                        if driver is not None:
+                            self._close_parallel_driver(driver)
+                    # Interleave setup with polling instead of waiting for every
+                    # upload to finish before inspecting the first submitted tab.
+                    break
 
-        return stats
-
-    def _editor_on_page(self, page):
-        for selector in prompt_box_selectors(self.cfg):
-            try:
-                loc = page.locator(selector).first
-                if loc.count() and loc.is_visible(timeout=600):
-                    return loc
-            except Exception:
-                continue
-        return None
-
-    def _file_input_on_page(self, page):
-        for selector in (self._sel("file_input", 'input[type="file"]'), 'input[type="file"]'):
-            try:
-                loc = page.locator(selector)
-                if not loc.count():
-                    continue
-                index = int(loc.evaluate_all(BEST_FILE_INPUT))
-                return loc.nth(index)
-            except Exception:
-                continue
-        return None
-
-    def _send_button_on_page(self, page):
-        selector = self._sel("send_button", 'button[data-testid="send-button"], button[aria-label*="Send" i]')
-        deadline = time.monotonic() + 8
-        while time.monotonic() < deadline:
-            try:
-                candidates = page.locator(selector)
-                for index in range(candidates.count()):
-                    button = candidates.nth(index)
-                    if button.is_visible() and button.is_enabled():
-                        return button
-            except Exception:
-                pass
-            page.wait_for_timeout(250)
-        return None
-
-    def _user_count_on_page(self, page):
-        try:
-            return int(page.evaluate(COUNT_USER))
-        except Exception:
-            return 0
-
-    def _download_image_in_page(self, page, dest: Path):
-        """Trigger download of the latest generated image in a page."""
-        temp = None
-        try:
-            folder = Path(dest).parent
-            temp = folder / f".tmp_download_{uuid.uuid4().hex}"
-            folder.mkdir(parents=True, exist_ok=True)
-            img_js = LAST_REPLY_IMAGE.replace("__REPLY_IMAGES__", _REPLY_IMAGES)
-            preview = page.evaluate_handle(f"({img_js})(0)").as_element()
-            if preview is None:
-                return None
-            preview.scroll_into_view_if_needed(timeout=2000)
-            preview.click(timeout=3000)
-            selector = self._sel("download_button", DOWNLOAD_BUTTON)
-            button, deadline = None, time.monotonic() + 8
-            while button is None and time.monotonic() < deadline:
-                candidates = page.locator(selector)
-                for i in range(candidates.count()):
-                    b = candidates.nth(i)
-                    if b.is_visible() and b.is_enabled():
-                        button = b
-                        break
-                if button is None:
-                    page.wait_for_timeout(250)
-            if button is None:
-                return None
-            with page.expect_download(timeout=30000) as pending:
-                button.click(timeout=5000)
-            pending.value.save_as(str(temp))
-            return temp.read_bytes()
-        except Exception as exc:
-            log.warning("ChatGPT image download unavailable (%s); reading from page", exc)
-            return None
+                for row in list(active):
+                    checkpoint()
+                    driver, task = row["driver"], row["task"]
+                    done = False
+                    try:
+                        driver._dismiss_comparison()
+                        sources = list(driver.page.evaluate(REPLY_IMAGE_SOURCES, driver._baseline_assistant) or [])
+                        if sources and sources == row["previous"] and not driver._generating():
+                            row["stable"] += 1
+                        else:
+                            row["stable"] = 0
+                        row["previous"] = sources
+                        if row["stable"] >= 3:
+                            checkpoint()
+                            # Shared validation state is used only at capture time,
+                            # serially, so duplicate panels are still rejected.
+                            validator = self._prepare_validator(row["refs"])
+                            result = driver._capture_image(Path(task["dest"]), validator)
+                            if on_slot_success:
+                                on_slot_success(task["slot_id"], result)
+                            stats["ok"] += 1
+                            done = True
+                        elif time.monotonic() >= row["deadline"]:
+                            raise ChatGPTSubmissionUncertain("ChatGPT image completion timed out; automatic resend stopped")
+                    except PipelineCancelled:
+                        raise
+                    except Exception as exc:
+                        # This request was submitted; a lost page or invalid
+                        # capture must not cause a duplicate automatic request.
+                        if not getattr(exc, "stops_batch", False) and not getattr(exc, "unsafe_to_retry", False):
+                            exc = ChatGPTSubmissionUncertain(f"ChatGPT submitted image could not be captured safely: {exc}")
+                        failure(task, exc)
+                        done = True
+                    finally:
+                        if done:
+                            active.remove(row)
+                            self._close_parallel_driver(driver)
+                if active:
+                    time.sleep(1)
+            return stats
         finally:
-            if temp is not None:
-                try:
-                    temp.unlink(missing_ok=True)
-                except Exception:
-                    pass
-            try:
-                self._close_viewer_on_page(page)
-            except Exception:
-                pass
-
-    def _close_viewer_on_page(self, page):
-        try:
-            close = page.locator('button[aria-label="Close viewer"]').first
-            if close.is_visible(timeout=1000):
-                close.click(timeout=2000)
-        except Exception:
-            pass
-
-    def _collect_images_in_page(self, page):
-        try:
-            values = page.evaluate(COLLECT_IMAGES, 0) or []
-            return values
-        except Exception:
-            return []
+            for row in active:
+                self._close_parallel_driver(row["driver"])
 
     def health_check(self) -> dict[str, Any]:
         healthy = self._editor_visible()

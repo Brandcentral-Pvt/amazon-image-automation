@@ -65,6 +65,8 @@ export interface Job {
   completedAt?: string;
   error?: string | null;
   retryOf?: string;
+  parentJobId?: string | null;
+  childJobId?: string | null;
   progressUnit?: "asins" | "slots" | "images";
   unitsCompleted?: number;
   unitsTotal?: number;
@@ -137,6 +139,7 @@ export interface Settings {
     aspectRatio: string;
   };
   chatgpt: {
+    parallelTabs: number;
     maxReferenceImages: number;
     generationTimeoutSec: number;
     planningTimeoutSec: number;

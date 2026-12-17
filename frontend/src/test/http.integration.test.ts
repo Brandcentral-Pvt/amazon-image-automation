@@ -53,6 +53,8 @@ it("reads actual products, image metadata, output counts, and honest health", as
 it("round-trips the frontend's full settings payload and rejects invalid geometry", async () => {
   const settings = await api.get<Settings>("/api/settings");
   settings.gemini.generationTimeoutSec = 240;
+  settings.chatgpt.parallelTabs = 2;
+  settings.studio.autoGenerateAfterScrape = false;
   const saved = await api.post<Settings>("/api/settings", { settings });
   expect(saved.gemini.generationTimeoutSec).toBe(240);
   expect(
@@ -63,7 +65,10 @@ it("round-trips the frontend's full settings payload and rejects invalid geometr
     panelHeight: 2048,
     panelCount: 8,
     aiPlanning: true,
+    autoGenerateAfterScrape: false,
   });
+  expect(saved.chatgpt.parallelTabs).toBe(2);
+  expect((await api.get<Settings>("/api/settings")).studio.autoGenerateAfterScrape).toBe(false);
   await expect(
     api.post("/api/settings", {
       settings: { studio: { panelWidth: 1600, panelHeight: 1920 } },

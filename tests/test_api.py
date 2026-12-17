@@ -134,6 +134,38 @@ class APIContracts(unittest.TestCase):
         self.assertNotEqual(retry["id"], job_id)
         self.assertEqual(retry["retryOf"], job_id)
 
+    def test_scrape_queues_generation_only_for_successful_asins_when_enabled(self):
+        failed_asin = "B023456789"
+        manager = self.app.state.jobs
+        results = {
+            ASIN: ProductData(asin=ASIN, scrape_status="ok"),
+            failed_asin: ProductData(asin=failed_asin, scrape_status="failed"),
+        }
+        for enabled in (False, True):
+            self.raw["studio"]["auto_generate_after_scrape"] = enabled
+            self.save_raw()
+            response = self.client.post("/api/asins", json={"asins": [ASIN, failed_asin],
+                                        "out": "seller-a"}, headers=self.headers)
+            self.assertEqual(response.status_code, 202)
+            parent_id = response.json()["data"]["jobId"]
+            claimed = manager.store.claim()
+            self.assertEqual(claimed["id"], parent_id)
+            with patch("src.api_server.Pipeline.scrape", return_value=results), \
+                    patch("src.api_server.Pipeline.generate") as generate:
+                manager._run_one(claimed)
+                generate.assert_not_called()
+            parent = self.client.get(f"/api/jobs/{parent_id}", headers=self.headers).json()["data"]
+            self.assertEqual(parent["status"], "partial")
+            if enabled:
+                child = manager.store.get(parent["childJobId"])
+                self.assertEqual(child["kind"], "generate")
+                self.assertEqual(child["status"], "queued")
+                self.assertEqual(child["asins"], [ASIN])
+                self.assertEqual(child["parentJobId"], parent_id)
+                self.assertEqual(child["payload"]["out"], "seller-a")
+            else:
+                self.assertIsNone(parent["childJobId"])
+
     def test_settings_preserve_raw_secrets_and_reject_unsupported_values(self):
         before = self.client.get("/api/settings", headers=self.headers).json()["data"]
         self.assertNotIn("private_integration", before)

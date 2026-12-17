@@ -65,9 +65,11 @@ class JobStore:
         db.execute("UPDATE jobs SET status=?, record=? WHERE id=?",
                    (record["status"], json.dumps(record), record["id"]))
 
-    def create(self, kind: str, payload: dict[str, Any], *, retry_of: str | None = None) -> dict[str, Any]:
+    @staticmethod
+    def _new_record(kind: str, payload: dict[str, Any], *, retry_of: str | None = None,
+                    parent_id: str | None = None) -> dict[str, Any]:
         asins = list(payload.get("asins", []))
-        record = {
+        return {
             "id": f"job-{uuid.uuid4().hex}", "kind": kind, "asins": asins,
             "asin": ",".join(asins), "status": "queued", "progress": 0,
             "progressUnit": "asins" if kind == "scrape" else "images" if kind == "watermark" else "slots",
@@ -75,11 +77,41 @@ class JobStore:
             "slotsCompleted": 0, "slotsFailed": 0, "slotsTotal": 0,
             "currentAsin": None, "currentSlot": None, "createdAt": utc_now(),
             "startedAt": None, "completedAt": None, "error": None,
-            "retryOf": retry_of, "payload": payload, "results": {},
+            "retryOf": retry_of, "parentJobId": parent_id, "childJobId": None,
+            "payload": payload, "results": {},
         }
+
+    @staticmethod
+    def _insert(db, record):
+        db.execute("INSERT INTO jobs(id,status,created_at,record) VALUES(?,?,?,?)",
+                   (record["id"], record["status"], record["createdAt"], json.dumps(record)))
+
+    def create(self, kind: str, payload: dict[str, Any], *, retry_of: str | None = None) -> dict[str, Any]:
+        record = self._new_record(kind, payload, retry_of=retry_of)
         with self._lock, self._connect() as db:
-            db.execute("INSERT INTO jobs(id,status,created_at,record) VALUES(?,?,?,?)",
-                       (record["id"], record["status"], record["createdAt"], json.dumps(record)))
+            self._insert(db, record)
+        return record
+
+    def finish(self, job_id: str, change: Callable[[dict[str, Any]], None],
+               followup: dict[str, Any] | None = None) -> dict[str, Any]:
+        """Commit a completed scrape and its generation child atomically."""
+        with self._lock, self._connect() as db:
+            db.execute("BEGIN IMMEDIATE")
+            found = db.execute("SELECT record FROM jobs WHERE id=?", (job_id,)).fetchone()
+            if not found:
+                raise KeyError(job_id)
+            record = json.loads(found["record"])
+            change(record)
+            if (followup and record["kind"] == "scrape" and
+                    record["status"] in {"completed", "partial"} and not record.get("childJobId")):
+                asins = list(dict.fromkeys(followup["asins"]))
+                if not asins or not set(asins).issubset(record["asins"]):
+                    raise ValueError("Follow-up ASINs must be a nonempty subset of the scrape job.")
+                payload = {**record["payload"], "asins": asins, "force": False}
+                child = self._new_record("generate", payload, parent_id=job_id)
+                record["childJobId"] = child["id"]
+                self._insert(db, child)
+            self._write(db, record)
         return record
 
     def get(self, job_id: str) -> dict[str, Any] | None:
@@ -157,7 +189,6 @@ class JobManager:
         self._wake = threading.Event()
         self._stopping = threading.Event()
         self._thread: threading.Thread | None = None
-        self._current: str | None = None
 
     @property
     def running(self) -> bool:
@@ -211,9 +242,9 @@ class JobManager:
             if action == "pause" and state in {"queued", "running"}:
                 record["status"] = "paused" if state == "queued" else "pausing"
             elif action == "resume" and state in {"paused", "pausing"}:
-                record["status"] = "running" if self._current == job_id else "queued"
+                record["status"] = "running" if record.get("startedAt") is not None else "queued"
             elif action == "cancel" and state in {"queued", "running", "paused", "pausing"}:
-                if self._current == job_id:
+                if record.get("startedAt") is not None:
                     record["status"] = "cancelling"
                 else:
                     record.update(status="cancelled", completedAt=utc_now())
@@ -285,7 +316,6 @@ class JobManager:
         from .pipeline import PipelineCancelled
 
         job_id = record["id"]
-        self._current = job_id
         try:
             self._checkpoint(job_id)
             result = self.execute(record["kind"], record["payload"],
@@ -313,7 +343,8 @@ class JobManager:
                     row["unitsCompleted"] = row["slotsCompleted"] + row["slotsFailed"]
                     if row["unitsTotal"]:
                         row["progress"] = min(100, round(row["unitsCompleted"] * 100 / row["unitsTotal"], 1))
-            self.store.mutate(job_id, finish)
+            self.store.finish(job_id, finish, result.get("generation_followup"))
+            self._wake.set()
         except PipelineCancelled:
             interrupted = self._stopping.is_set()
             self.store.mutate(job_id, lambda row: row.update(
@@ -330,8 +361,6 @@ class JobManager:
                     row.update(status="failed", completedAt=utc_now(),
                                error="Job execution failed. Inspect local server logs and ASIN details before retrying.")
             self.store.mutate(job_id, failure)
-        finally:
-            self._current = None
 
     def _loop(self) -> None:
         try:

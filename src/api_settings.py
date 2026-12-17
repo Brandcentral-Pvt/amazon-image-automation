@@ -68,6 +68,7 @@ class GeminiSettings(StrictModel):
 
 
 class ChatGPTSettings(StrictModel):
+    parallelTabs: int | None = Field(default=None, ge=1, le=8)
     maxReferenceImages: int | None = Field(default=None, ge=1, le=20)
     generationTimeoutSec: int | None = Field(default=None, ge=30, le=900)
     planningTimeoutSec: int | None = Field(default=None, ge=30, le=900)
@@ -79,6 +80,7 @@ class StudioSettings(StrictModel):
     panelHeight: int | None = Field(default=None, ge=1000, le=8192)
     panelCount: Literal[8] | None = None
     aiPlanning: bool | None = None
+    autoGenerateAfterScrape: bool | None = None
 
 
 class ScraperSettings(StrictModel):
@@ -145,6 +147,7 @@ SETTINGS_MAP = {
         "aspectRatio": ("gemini.aspect_ratio", "3:4"),
     },
     "chatgpt": {
+        "parallelTabs": ("chatgpt.parallel_tabs", 7),
         "maxReferenceImages": ("chatgpt.max_reference_images", 6),
         "generationTimeoutSec": ("chatgpt.generation_timeout_sec", 300),
         "planningTimeoutSec": ("chatgpt.planning_timeout_sec", 240),

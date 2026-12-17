@@ -182,3 +182,31 @@ class DurableJobs(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_scrape_followup_is_linked_and_atomic(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    parent = store.create("scrape", {"asins": ["B012345678", "B023456789"], "out": "seller-a", "user_id": "default"})
+    assert store.claim()["id"] == parent["id"]
+    finished = store.finish(parent["id"], lambda row: row.update(status="partial"),
+                            {"asins": ["B012345678"]})
+    assert finished["childJobId"]
+    child = store.get(finished["childJobId"])
+    assert child["parentJobId"] == parent["id"]
+    assert child["kind"] == "generate"
+    assert child["payload"] == {"asins": ["B012345678"], "out": "seller-a", "user_id": "default", "force": False}
+    # Re-entering completion cannot enqueue a duplicate child.
+    store.finish(parent["id"], lambda row: row.update(status="partial"), {"asins": ["B012345678"]})
+    assert len(store.list()) == 2
+    reopened = JobStore(store.path)
+    assert reopened.claim()["id"] == child["id"]
+
+
+def test_cancelled_scrape_never_schedules_generation(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    parent = store.create("scrape", {"asins": ["B012345678"]})
+    store.claim()
+    result = store.finish(parent["id"], lambda row: row.update(status="cancelled"),
+                          {"asins": ["B012345678"]})
+    assert result["childJobId"] is None
+    assert len(store.list()) == 1

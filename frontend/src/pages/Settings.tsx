@@ -35,6 +35,7 @@ const fields: Record<Group, Field[]> = {
     },
   ],
   chatgpt: [
+    { key: "parallelTabs", label: "Parallel ChatGPT tabs", type: "number", min: 1, max: 8, help: "Maximum active requests after the hero image. Account limits still apply." },
     { key: "maxReferenceImages", label: "Maximum reference images", type: "number", min: 1, max: 20 },
     { key: "generationTimeoutSec", label: "Image generation timeout (seconds)", type: "number", min: 30, max: 900 },
     { key: "planningTimeoutSec", label: "Prompt planning timeout (seconds)", type: "number", min: 30, max: 900 },

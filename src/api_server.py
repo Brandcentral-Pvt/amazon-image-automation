@@ -360,8 +360,8 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
         if str((job.get("payload") or {}).get("out", "") or "") != cfg.out_folder:
             continue
         for asin in job["asins"]:
-            if asin not in rows:
-                continue  # Only include jobs for ASINs in this folder
+            if asin not in rows and job["status"] not in UNFINISHED:
+                continue  # Do not resurrect historical ASINs with removed files.
             rows.setdefault(asin, {})
             latest_jobs.setdefault(asin, job)
             if job["status"] in UNFINISHED and asin not in active:
@@ -528,20 +528,14 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 return pipe.generate(payload["asins"], only_slots=payload.get("onlySlots"),
                                      extra_notes=payload.get("notes", ""), user_id=user_id)
             products = pipe.scrape(payload["asins"])
-            good = sum(product.scrape_status == "ok" for product in products.values())
-            failed = len(payload["asins"]) - good
-            # Auto-generate images after successful scrape
-            if auto_generate and good > 0:
-                scrape_ok_asins = [asin for asin, p in products.items()
-                                   if p.scrape_status == "ok"]
-                if scrape_ok_asins:
-                    gen_result = pipe.generate(scrape_ok_asins,
-                                                extra_notes=payload.get("notes", ""),
-                                                user_id=user_id)
-                    return {"ok": gen_result["ok"], "failed": gen_result["failed"],
-                            "scraped": good, "scrape_failed": failed,
-                            "auto_generated": True}
-            return {"ok": good, "failed": failed, "auto_generated": False}
+            successful = [asin for asin, product in products.items() if product.scrape_status == "ok"]
+            good, failed = len(successful), len(payload["asins"]) - len(successful)
+            result = {"ok": good, "failed": failed}
+            if auto_generate and successful:
+                # JobManager commits the completed scrape and the queued generation
+                # child in one database transaction. Never mix their progress.
+                result["generation_followup"] = {"asins": successful}
+            return result
         if kind != "watermark":
             raise ValueError("Unsupported job type.")
         with pipeline_lock(settings):
@@ -895,7 +889,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                     (slot.get(key) or {}).get("status") == "removed" for key in ("watermark", "watermark_final"))
         durations = []
         for job in manager(request).store.records():
-            if job["kind"] == "generate" and job.get("startedAt") and job.get("completedAt"):
+            if (job["kind"] == "generate" and job.get("startedAt") and job.get("completedAt")
+                    and str((job.get("payload") or {}).get("out", "") or "") == settings.out_folder):
                 durations.append(max(0, (datetime.fromisoformat(job["completedAt"]) - datetime.fromisoformat(job["startedAt"])).total_seconds()))
         return api_ok({"totalASINs": len(rows), "completedToday": completed_today,
                        "inProgress": sum(row["status"] in {"queued", "generating", "scraping", "cleaning", "paused"} for row in rows),
