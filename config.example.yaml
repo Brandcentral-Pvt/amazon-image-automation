@@ -113,6 +113,10 @@ gemini:
 # uploads and image generations per day. A Free account does not.
 chatgpt:
   enabled: true
+  # Hero first, then at most seven supporting requests on the same Playwright thread.
+  parallel_tabs: 7
+  parallel_anchor_first: true
+  slot_retries: 2
   url: https://chatgpt.com/
   max_reference_images: 6
   generation_timeout_sec: 300

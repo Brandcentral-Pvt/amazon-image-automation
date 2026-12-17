@@ -164,6 +164,10 @@ class Config:
                 raise ValueError("gemini.slot_retries must be between 0 and 5")
             if not 1 <= int(self.get("gemini.parallel_tabs", 8)) <= 8:
                 raise ValueError("gemini.parallel_tabs must be between 1 and 8")
+            if not 1 <= int(self.get("chatgpt.parallel_tabs", 7)) <= 8:
+                raise ValueError("chatgpt.parallel_tabs must be between 1 and 8")
+            if not 0 <= int(self.get("chatgpt.slot_retries", 2)) <= 5:
+                raise ValueError("chatgpt.slot_retries must be between 0 and 5")
             stagger = self.get("gemini.parallel_stagger_sec", [1.2, 2.5])
             if not (isinstance(stagger, (list, tuple)) and len(stagger) == 2
                     and 0 <= float(stagger[0]) <= float(stagger[1]) <= 60):

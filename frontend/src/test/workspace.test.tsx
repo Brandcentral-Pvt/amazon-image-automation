@@ -46,6 +46,7 @@ function mount(element: ReactElement, path = "/", connected = true) {
 const settings: Settings = {
   generation: { provider: "gemini" },
   chatgpt: {
+    parallelTabs: 7,
     maxReferenceImages: 6,
     generationTimeoutSec: 300,
     planningTimeoutSec: 240,

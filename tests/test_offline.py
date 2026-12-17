@@ -44,7 +44,8 @@ def test_each_prompt_contains_rules_and_brief_without_separate_master(pipeline_c
         for instruction in ("SOURCE OF TRUTH", "AUDIENCE: Women", "newly cast", "VISUAL CHECK", "SELLER BRIEF"):
             assert instruction in item["prompt"]
         assert "Use the supplied navy color." in item["prompt"]
-    assert "placeholder measurement tables" in bundle[-1]["prompt"]
+    assert "NO measurement graphics" in bundle[-1]["prompt"]
+    assert "NO text overlays" in bundle[-1]["prompt"]
 
 
 def test_fresh_and_preserve_policies_are_explicit(pipeline_config):

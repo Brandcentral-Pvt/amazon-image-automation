@@ -97,8 +97,9 @@ def test_request_names_every_canonical_slot_and_keeps_source_photos_as_evidence(
                                           pipeline_config, "Use a calm interior")
     for slot in slots:
         assert slot.id in request
-    assert "never derive, copy, resemble, morph or reuse" in request
-    assert "exactly one JSON object" in request
+    assert "You MUST NEVER:" in request
+    assert "derive, copy, resemble, morph, or reuse ANY person" in request
+    assert "exactly one json object" in request.lower()
     assert "Use a calm interior" in request
 
 

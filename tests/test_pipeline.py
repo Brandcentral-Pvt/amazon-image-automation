@@ -356,9 +356,11 @@ def test_parallel_pipeline_runs_all_8_slots_and_updates_manifest(pipeline_config
     monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
     result = Pipeline(pipeline_config).generate([ASIN])
     assert result == {"ok": 1, "failed": 0, "slots_ok": 8, "slots_failed": 0}
-    assert len(driver.parallel_batches) == 1
-    assert driver.parallel_batches[0][0] == 8
-    assert driver.parallel_batches[0][1] == SLOT_IDS
+    assert len(driver.parallel_batches) == 2
+    assert driver.parallel_batches[0][:2] == (1, [SLOT_IDS[0]])
+    assert driver.parallel_batches[1][1] == SLOT_IDS[1:]
+    hero = pipeline_config.asin_dir(ASIN) / "generated" / f"{SLOT_IDS[0]}.png"
+    assert all(hero in refs for refs in driver.parallel_batches[1][2])
 
 
 def test_parallel_anchor_first_generates_hero_then_remaining_7_with_anchor(pipeline_config, monkeypatch):
@@ -522,3 +524,34 @@ def test_parallel_cancellation_reverts_generating_slots_to_pending(pipeline_conf
         Pipeline(pipeline_config).generate([ASIN])
     manifest = Pipeline(pipeline_config).load_manifest(ASIN)
     assert manifest["slots"][SLOT_IDS[0]]["status"] == "pending"
+
+
+def test_parallel_provider_limit_on_hero_prevents_supporting_requests(pipeline_config, monkeypatch):
+    from src.chatgpt_web import ChatGPTLimitReached
+    seed(pipeline_config)
+    driver = ParallelGenerator(pipeline_config)
+    driver.error = ChatGPTLimitReached("account allowance reached")
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    result = Pipeline(pipeline_config).generate([ASIN])
+    assert result["slots_failed"] == 8
+    assert len(driver.calls) == 1
+    assert len(driver.parallel_batches) == 1
+
+
+def test_real_gemini_constructor_contract(pipeline_config, monkeypatch):
+    """The real driver must be constructible without a browser or a fictitious user_id."""
+    from src.gemini_web import GeminiWeb
+    seed(pipeline_config)
+    calls = []
+    fake = Generator(pipeline_config)
+
+    def enter(driver):
+        calls.append(driver)
+        return fake
+
+    monkeypatch.setattr(GeminiWeb, "__enter__", enter)
+    monkeypatch.setattr(GeminiWeb, "__exit__", lambda *args: None)
+    pipeline_config.data["studio"]["ai_planning"] = False
+    assert Pipeline(pipeline_config, user_id="legacy-label").generate([ASIN])["slots_ok"] == 8
+    assert len(calls) == 1
+    assert isinstance(calls[0], GeminiWeb)

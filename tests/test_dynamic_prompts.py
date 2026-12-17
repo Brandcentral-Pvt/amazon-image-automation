@@ -97,13 +97,16 @@ def test_dynamic_prompt_uses_product_details_instead_of_static_bodies(pipeline_c
     assert "PRODUCT BRIEF (derived only from this listing" in hero
 
 
-def test_dynamic_guide_uses_only_sourced_care_and_measurements(pipeline_config):
+def test_macro_panel_keeps_sourced_care_and_measurements_as_data_only(pipeline_config):
     product = kurta()
     bundle, _ = build_bundle(product, pipeline_config.asin_dir(product.asin), pipeline_config)
-    guide = bundle[-1]["prompt"]
-    assert "care: machine wash" in guide
-    assert "Knee Length" in guide
-    assert "placeholder measurement tables" in guide
+    brief = product_brief(product, local_casting(product, pipeline_config), pipeline_config)
+    assert "machine wash" in brief["care"]
+    assert any(item["value"] == "Knee Length" for item in brief["measurements"])
+    macro = bundle[-1]["prompt"].split("SLOT REQUIREMENTS:")[1].split("BACKGROUND:")[0]
+    assert "Tight macro detail shot" in macro
+    assert "NO text overlays" in macro
+    assert "NO measurement graphics" in macro
 
 
 def shoes():
@@ -137,7 +140,9 @@ def test_package_dimensions_are_not_visual_or_guide_claims(pipeline_config):
     bundle, _ = build_bundle(product, pipeline_config.asin_dir(product.asin), pipeline_config)
     hero_body = bundle[0]["prompt"].split("SLOT REQUIREMENTS:")[1].split("BACKGROUND:")[0]
     assert "30.5 x 21.5" not in hero_body
-    assert "provides no size, fit, measurement or care data" in bundle[-1]["prompt"]
+    macro = bundle[-1]["prompt"].split("SLOT REQUIREMENTS:")[1].split("BACKGROUND:")[0]
+    assert "30.5 x 21.5" not in macro
+    assert "NO measurement graphics" in macro
 
 
 def test_hard_goods_slot_language_is_not_bottle_specific(pipeline_config):
@@ -192,7 +197,7 @@ def test_apparel_prompts_carry_model_identity_and_anchor_rule(pipeline_config):
     assert "MODEL REFERENCE RULE" not in hard_bundle[0]["prompt"]
 
 
-def test_empty_usp_and_guide_do_not_ask_for_unavailable_claims(pipeline_config):
+def test_empty_usp_and_macro_do_not_ask_for_unavailable_claims(pipeline_config):
     product = ProductData(
         asin="B0BARE0001",
         title="Walking Shoes",
@@ -204,11 +209,13 @@ def test_empty_usp_and_guide_do_not_ask_for_unavailable_claims(pipeline_config):
     )
     bundle, _ = build_bundle(product, pipeline_config.asin_dir(product.asin), pipeline_config)
     usp = bundle[-2]["prompt"]
-    guide = bundle[-1]["prompt"]
+    macro = bundle[-1]["prompt"].split("SLOT REQUIREMENTS:")[1].split("BACKGROUND:")[0]
     assert "no verified feature statements" in usp
     assert "feature labels taken only from these listing facts" not in usp
-    assert "provides no size, fit, measurement or care data" in guide
-    assert "one clear close-up of a visible product detail" in guide
+    assert "ONE focused close-up" in macro
+    assert "NO text overlays" in macro
+    assert "NO measurement graphics" in macro
+    assert "30.5 x 21.5" not in macro
 
 
 def test_dynamic_prompts_can_fall_back_to_template_bodies(pipeline_config):

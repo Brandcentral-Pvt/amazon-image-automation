@@ -328,3 +328,104 @@ def test_plan_text_is_not_captured_while_the_reply_is_still_streaming(pipeline_c
                            texts=['{"panels": [...]}'])
     assert driver._wait_text() == '{"panels": [...]}'
     assert driver.page.streaming == [False]
+
+
+class ParallelHarness:
+    """Independent fake tab drivers with deterministic clock and resource counts."""
+    def __init__(self, cfg, monkeypatch, *, fail_upload=False, no_images=False):
+        from src import chatgpt_web as web
+        self.web = web
+        self.driver = ChatGPTWeb(cfg)
+        self.driver._ctx = object()
+        self.driver._prepare_validator = Mock(return_value=object())
+        self.driver._parallel_driver = self.open
+        self.driver._close_parallel_driver = self.close
+        self.tabs, self.submitted, self.closed = [], [], []
+        self.peak = self.clock = 0
+        self.fail_upload, self.no_images = fail_upload, no_images
+        monkeypatch.setattr(web.time, "monotonic", lambda: self.clock)
+        monkeypatch.setattr(web.time, "sleep", lambda seconds: setattr(self, "clock", self.clock + seconds))
+
+    def open(self):
+        tab = Mock()
+        tab._baseline_assistant = len(self.tabs) + 2
+        tab._new_chat = Mock()
+        tab._upload_images = Mock(side_effect=self.web.ChatGPTLimitReached("Upload limit")
+                                  if self.fail_upload and self.tabs else None)
+        tab._submit = Mock(side_effect=lambda prompt: self.submitted.append(prompt))
+        tab._generating = Mock(return_value=False)
+        tab._capture_image = Mock(side_effect=lambda dest, validator: {"ok": True, "path": str(dest)})
+        tab.page.evaluate = Mock(return_value=[] if self.no_images else ["generated-image"])
+        self.tabs.append(tab)
+        self.peak = max(self.peak, len(self.tabs) - len(self.closed))
+        return tab
+
+    def close(self, tab):
+        assert tab not in self.closed
+        self.closed.append(tab)
+
+
+def parallel_tasks(tmp_path, count=5):
+    return [{"slot_id": f"0{i}_slot", "prompt": f"prompt {i}",
+             "reference_images": [tmp_path / "reference.png"], "dest": tmp_path / f"{i}.png"}
+            for i in range(2, 2 + count)]
+
+
+def test_parallel_tab_cap_baselines_and_completion(pipeline_config, monkeypatch, tmp_path):
+    harness = ParallelHarness(pipeline_config, monkeypatch)
+    tasks = parallel_tasks(tmp_path)
+    successes, errors = [], []
+    result = harness.driver.generate_parallel(
+        tasks, parallel_tabs=2, on_slot_success=lambda sid, r: successes.append(sid),
+        on_slot_error=lambda *args: errors.append(args))
+    assert result == {"ok": 5, "failed": 0}
+    assert harness.peak == 2
+    assert len(harness.closed) == len(harness.tabs) == 5
+    assert sorted(successes) == sorted(t["slot_id"] for t in tasks)
+    assert not errors
+    for tab, task in zip(harness.tabs, tasks):
+        tab._upload_images.assert_called_once_with(task["reference_images"])
+        tab._submit.assert_called_once_with(task["prompt"])
+        tab.page.evaluate.assert_called_with(harness.web.REPLY_IMAGE_SOURCES, tab._baseline_assistant)
+
+
+def test_parallel_upload_limit_stops_pending_but_drains_submitted(pipeline_config, monkeypatch, tmp_path):
+    harness = ParallelHarness(pipeline_config, monkeypatch, fail_upload=True)
+    errors, successes = [], []
+    result = harness.driver.generate_parallel(
+        parallel_tasks(tmp_path), parallel_tabs=2,
+        on_slot_success=lambda sid, result: successes.append(sid),
+        on_slot_error=lambda sid, exc, attempt: errors.append((sid, attempt)))
+    assert harness.submitted == ["prompt 2"]
+    assert result == {"ok": 1, "failed": 4}
+    assert successes == ["02_slot"]
+    assert errors == [("03_slot", 1), ("04_slot", 0), ("05_slot", 0), ("06_slot", 0)]
+    assert len(harness.closed) == 2
+
+
+def test_parallel_timeout_is_bounded_and_never_resends(pipeline_config, monkeypatch, tmp_path):
+    harness = ParallelHarness(pipeline_config, monkeypatch, no_images=True)
+    pipeline_config.data.setdefault("chatgpt", {})["generation_timeout_sec"] = 3
+    errors = []
+    result = harness.driver.generate_parallel(parallel_tasks(tmp_path, 3), parallel_tabs=1,
+                                              on_slot_error=lambda sid, exc, attempt: errors.append(exc))
+    assert result == {"ok": 0, "failed": 3}
+    assert harness.submitted == ["prompt 2"]
+    assert isinstance(errors[0], ChatGPTSubmissionUncertain)
+    assert harness.clock <= 5
+    assert len(harness.closed) == 1
+
+
+def test_parallel_cancel_closes_tabs_without_retry(pipeline_config, monkeypatch, tmp_path):
+    from src.pipeline import PipelineCancelled
+    harness = ParallelHarness(pipeline_config, monkeypatch)
+
+    def cancel_after_submit():
+        if harness.submitted:
+            raise PipelineCancelled("cancelled")
+
+    with pytest.raises(PipelineCancelled):
+        harness.driver.generate_parallel(parallel_tasks(tmp_path), parallel_tabs=2,
+                                         check_control=cancel_after_submit)
+    assert len(harness.closed) == len(harness.tabs) == 1
+    assert harness.submitted == ["prompt 2"]

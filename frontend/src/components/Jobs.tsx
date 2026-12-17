@@ -104,6 +104,8 @@ export function JobsPanel({
                     be recalled.
                   </p>
                 )}
+                {job.childJobId && <p className="small-text muted">Generation queued separately: <code>{job.childJobId}</code></p>}
+                {job.parentJobId && <p className="small-text muted">Created from scrape: <code>{job.parentJobId}</code></p>}
                 <div className="progress-row">
                   <progress
                     max={100}
