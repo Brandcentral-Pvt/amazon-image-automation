@@ -1572,7 +1572,7 @@ class GeminiWeb:
         return out
 
     def download_via_button(self, dest: Path) -> Path | None:
-        """Open the new generated image and use Gemini's native download."""
+        """Open the new image overflow menu and use Gemini's native download."""
         sources = set(self._new_generated_sources())
         if not sources:
             return None
@@ -1592,11 +1592,22 @@ class GeminiWeb:
         try:
             self.page.bring_to_front()
             img.scroll_into_view_if_needed(timeout=5000)
-            img.click(timeout=10000)
+            # Gemini renders the overflow trigger alongside the image and
+            # attaches the popup to the document body, outside the response.
+            owner = img.locator("xpath=ancestor::generated-image[1]")
+            menu = owner.locator("generated-image-overflow-menu gem-icon-button")
+            if menu.count():
+                trigger = menu.first
+                trigger.scroll_into_view_if_needed(timeout=5000)
+                trigger.click(timeout=10000)
+            else:
+                # Older Gemini layouts expose Download in the image preview.
+                img.click(timeout=10000)
             opened = True
-            # Preview controls can be outside model-response. Require a visible
-            # enabled control after opening the specific new image.
-            buttons = self.page.locator(selector)
+            # Match accessible text as well as aria/title/test-id attributes.
+            buttons = self.page.locator(selector).or_(
+                self.page.get_by_role("button", name=re.compile(r"\\bdownload\\b", re.I))
+            )
             deadline = time.monotonic() + 15
             button = None
             while time.monotonic() < deadline:
