@@ -555,3 +555,25 @@ def test_real_gemini_constructor_contract(pipeline_config, monkeypatch):
     assert Pipeline(pipeline_config, user_id="legacy-label").generate([ASIN])["slots_ok"] == 8
     assert len(calls) == 1
     assert isinstance(calls[0], GeminiWeb)
+
+
+def test_api_sourced_product_persists_references_and_manifest(pipeline_config, monkeypatch):
+    pipeline = Pipeline(pipeline_config)
+    product = ProductData(asin=ASIN, title="API product", scrape_status="ok",
+                          image_urls=["https://example.invalid/ref.jpg"])
+    monkeypatch.setattr("src.pipeline.fetch_products_via_api", lambda *args: {ASIN:product})
+    def download(_product, directory, _cfg):
+        ref = directory/"base_images"/"01.png"
+        ref.parent.mkdir(parents=True, exist_ok=True)
+        Image.new("RGB",(750,1000),"green").save(ref)
+        return [ref]
+    monkeypatch.setattr("src.pipeline.download_base_images",download)
+    def unexpected(*args):
+        pytest.fail("Valid API product should not require browser scraping")
+    monkeypatch.setattr("src.scraper.scrape_many",unexpected)
+    result = pipeline.scrape([ASIN])
+    assert result[ASIN].scrape_status == "ok"
+    assert read_json(pipeline.asin_dir(ASIN)/"product.json")["title"] == "API product"
+    manifest = read_json(pipeline.asin_dir(ASIN)/"manifest.json")
+    assert manifest["stages"]["base_images"]["count"] == 1
+    assert manifest["source_digest"]

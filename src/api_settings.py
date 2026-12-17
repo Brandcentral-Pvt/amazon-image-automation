@@ -209,9 +209,18 @@ SETTINGS_MAP = {
 }
 
 
+# API credentials are write-only. A blank form value preserves the existing
+# credential; deliberate removal is performed in local config.yaml.
+PRIVATE_FIELDS = {"paapi": {"accessKey", "secretKey"},
+                  "spapi": {"clientId", "clientSecret", "refreshToken"}}
+
+
 def public_settings(cfg: Config) -> dict:
     result = {group: {name: cfg.get(key, default) for name, (key, default) in fields.items()}
               for group, fields in SETTINGS_MAP.items()}
+    for group, fields in PRIVATE_FIELDS.items():
+        for field in fields:
+            result[group][field] = ""
     result["generation"]["provider"] = str(cfg.get("generation.provider", "gemini"))
     result["studio"]["panelCount"] = 8
     result["output"]["keepBaseImages"] = True
@@ -233,11 +242,17 @@ def persist_settings(cfg: Config, update: SettingsUpdate, project_root: Path) ->
     incoming = update.model_dump(exclude_unset=True, exclude_none=True, mode="json")
     for group, values in incoming.items():
         for name, value in values.items():
+            if name in PRIVATE_FIELDS.get(group, set()) and not str(value).strip():
+                continue
             if group == "studio" and name == "panelCount":
                 continue
             dotted, _default = SETTINGS_MAP[group][name]
             section, key = dotted.split(".", 1)
-            raw.setdefault(section, {})[key] = value
+            if raw.get(section) is None:
+                raw[section] = {}
+            if not isinstance(raw[section], dict):
+                raise ValueError(f"{section} must contain a configuration mapping.")
+            raw[section][key] = value
     raw.setdefault("generation", {}).setdefault("provider", "gemini")
     candidate = Config(raw, target)
     width = int(candidate.get("studio.panel_width", 1536))

@@ -15,7 +15,8 @@ import yaml
 from fastapi.testclient import TestClient
 from PIL import Image
 
-from src.api_server import _lan_dashboard_origins, create_app
+from src.auth import AuthStore, auth_path
+from src.api_server import create_app
 from src.config import Config
 from src.models import ProductData
 from src.pipeline import compute_input_digest, compute_source_digest
@@ -24,7 +25,7 @@ from src.prompts import build_bundle
 from src.utils import PROJECT_ROOT, image_fingerprint, operation_lock, read_json, write_json
 
 ASIN = "B012345678"
-TOKEN = "test-token-for-offline-api-contracts-only"
+PASSWORD = "offline admin password only"
 
 
 class APIContracts(unittest.TestCase):
@@ -46,10 +47,14 @@ class APIContracts(unittest.TestCase):
             "private_integration": {"token": "${PRIVATE_TEST_SECRET}"},
         }
         self.save_raw()
-        self.app = create_app(config_loader=self.load, project_root=self.root, token=TOKEN, start_worker=False)
-        self.client = TestClient(self.app)
+        self.auth = AuthStore(auth_path(self.load(), self.root))
+        self.admin = self.auth.create_user("admin", "Test Admin", PASSWORD, "admin", bootstrap=True)
+        self.app = create_app(config_loader=self.load, project_root=self.root, start_worker=False)
+        self.client = TestClient(self.app, base_url="https://testserver")
         self.client.__enter__()
-        self.headers = {"Authorization": f"Bearer {TOKEN}"}
+        login = self.client.post("/api/auth/login", json={"username": "admin", "password": PASSWORD})
+        self.assertEqual(login.status_code, 200, login.text)
+        self.headers = {"Authorization": f"Bearer {login.json()['data']['token']}"}
 
     def tearDown(self):
         self.client.__exit__(None, None, None)
@@ -467,8 +472,8 @@ class APIContracts(unittest.TestCase):
             return {"status": "removed", "original_sha256": before, "input_sha256": before,
                     "input_image_fingerprint": before_pixels,
                     "output_sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
-        app = create_app(config_loader=self.load, project_root=self.root, token=TOKEN)
-        with patch("src.api_server.clean_generated_image", side_effect=cleaner), TestClient(app) as client:
+        app = create_app(config_loader=self.load, project_root=self.root)
+        with patch("src.api_server.clean_generated_image", side_effect=cleaner), TestClient(app, base_url="https://testserver") as client:
             response = client.post("/api/watermark/clean", json={"asins": [ASIN]}, headers=self.headers)
             self.assertEqual(response.status_code, 202)
             job_id = response.json()["data"]["jobId"]
@@ -488,8 +493,8 @@ class APIContracts(unittest.TestCase):
         self.assertEqual(saved["file_sha256"], hashlib.sha256((directory / saved["file"]).read_bytes()).hexdigest())
 
     def test_generation_preflight_failure_stays_failed_without_browser_use(self):
-        app = create_app(config_loader=self.load, project_root=self.root, token=TOKEN)
-        with TestClient(app) as client:
+        app = create_app(config_loader=self.load, project_root=self.root)
+        with TestClient(app, base_url="https://testserver") as client:
             response = client.post("/api/generate", json={"asins": [ASIN]}, headers=self.headers)
             job_id = response.json()["data"]["jobId"]
             deadline = time.monotonic() + 3
@@ -503,35 +508,26 @@ class APIContracts(unittest.TestCase):
             self.assertEqual(job["slotsCompleted"], 0)
             self.assertTrue((self.output / ASIN / "manifest.json").is_file())
 
-    def test_generated_local_token_is_private_and_persists(self):
-        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"API_TOKEN": ""}):
-            root = Path(temp)
-            app = create_app(config_loader=self.load, project_root=root, start_worker=False)
-            with TestClient(app) as client:
-                token_file = root / ".api-token"
-                token = token_file.read_text().strip()
-                self.assertGreaterEqual(len(token), 32)
-                if os.name != "nt":
-                    self.assertEqual(stat.S_IMODE(token_file.stat().st_mode), 0o600)
-                self.assertEqual(client.get("/api/jobs", headers={"Authorization": f"Bearer {token}"}).status_code, 200)
-            with TestClient(create_app(config_loader=self.load, project_root=root, start_worker=False)):
-                self.assertEqual(token_file.read_text().strip(), token)
+    def test_old_shared_token_does_not_authorize_and_database_is_private(self):
+        (self.root / ".api-token").write_text("old-shared-token-for-test-only")
+        with patch.dict(os.environ, {"API_TOKEN": "old-shared-token-for-test-only"}):
+            response = self.client.get("/api/jobs", headers={"Authorization": "Bearer old-shared-token-for-test-only"})
+            self.assertEqual(response.status_code, 401)
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.auth.path.stat().st_mode), 0o600)
+        with TestClient(create_app(config_loader=self.load, project_root=self.root, start_worker=False),
+                        base_url="https://testserver") as client:
+            self.assertEqual(client.get("/api/jobs", headers=self.headers).status_code, 200)
 
-
-
-    def test_lan_bind_trusts_detected_dashboard_origins(self):
-        cfg = Config({"api": {"host": "0.0.0.0"}, "dashboard": {"port": 5173}})
-        probe = Mock()
-        probe.getsockname.return_value = ("192.168.1.20", 12345)
-        socket_mock = Mock()
-        socket_mock.__enter__ = Mock(return_value=probe)
-        socket_mock.__exit__ = Mock(return_value=False)
-        with patch("src.api_server.socket.getaddrinfo",
-                   return_value=[(None, None, None, None, ("10.0.0.5", 0))]), \
-             patch("src.api_server.socket.socket", return_value=socket_mock):
-            self.assertEqual(_lan_dashboard_origins(cfg),
-                             ["http://10.0.0.5:5173", "http://192.168.1.20:5173"])
-        self.assertEqual(_lan_dashboard_origins(Config({"api": {"host": "127.0.0.1"}})), [])
+    def test_lan_bind_does_not_automatically_trust_http_origins(self):
+        self.raw["api"] = {"host":"0.0.0.0", "allowed_origins":["https://images.example.internal"]}
+        self.save_raw()
+        app = create_app(config_loader=self.load, project_root=self.root, start_worker=False)
+        with TestClient(app, base_url="https://testserver") as client:
+            for origin, status in (("http://192.168.1.20:5173",400), ("https://images.example.internal",200)):
+                response = client.options("/api/auth/login", headers={"Origin":origin,
+                    "Access-Control-Request-Method":"POST","Access-Control-Request-Headers":"content-type"})
+                self.assertEqual(response.status_code,status)
 
     def test_remote_browser_controls_require_explicit_configuration(self):
         profile = self.root / "remote-gemini-profile"
@@ -539,18 +535,18 @@ class APIContracts(unittest.TestCase):
         self.raw["gemini"]["user_data_dir"] = str(profile)
         self.raw["api"] = {"allow_remote_browser_controls": False}
         self.save_raw()
-        app = create_app(config_loader=self.load, project_root=self.root, token=TOKEN, start_worker=False)
-        with TestClient(app, client=("192.168.1.50", 50000)) as client:
+        app = create_app(config_loader=self.load, project_root=self.root, start_worker=False)
+        with TestClient(app, base_url="https://testserver", client=("192.168.1.50", 50000)) as client:
             response = client.post("/api/gemini/start", json={}, headers=self.headers)
         self.assertEqual(response.status_code, 403)
         self.assertIn("only on the computer", response.json()["error"])
 
         self.raw["api"]["allow_remote_browser_controls"] = True
         self.save_raw()
-        app = create_app(config_loader=self.load, project_root=self.root, token=TOKEN, start_worker=False)
+        app = create_app(config_loader=self.load, project_root=self.root, start_worker=False)
         with patch("src.api_server.open_automation_chrome",
                    side_effect=RuntimeError("remote action allowed")), \
-             TestClient(app, client=("192.168.1.50", 50000)) as client:
+             TestClient(app, base_url="https://testserver", client=("192.168.1.50", 50000)) as client:
             response = client.post("/api/gemini/start", json={}, headers=self.headers)
         self.assertEqual(response.status_code, 409)
         self.assertIn("remote action allowed", response.json()["error"])

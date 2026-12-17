@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { useQuery } from "@tanstack/react-query";
 import {
   Link,
   NavLink,
@@ -18,6 +19,8 @@ import {
   Play,
   Settings,
   Sparkles,
+  Users,
+  UserRound,
   X,
 } from "lucide-react";
 import { useSession } from "./context";
@@ -30,6 +33,9 @@ import { ImagesPage } from "./pages/Images";
 import { WatermarkPage } from "./pages/Watermark";
 import { SettingsPage } from "./pages/Settings";
 import { HelpPage } from "./pages/Help";
+import { AccountPage, UsersPage } from "./pages/Users";
+import { ErrorNotice, Loading } from "./components/Common";
+import type { User } from "./types";
 
 const navigation = [
   { path: "/dashboard", label: "Overview", icon: LayoutDashboard },
@@ -38,11 +44,35 @@ const navigation = [
   { path: "/images", label: "Image library", icon: Images },
   { path: "/watermark", label: "Watermark checks", icon: Sparkles },
   { path: "/settings", label: "Settings", icon: Settings },
+  { path: "/users", label: "User management", icon: Users },
+  { path: "/account", label: "My account", icon: UserRound },
   { path: "/help", label: "Operator guide", icon: CircleHelp },
 ];
 
 export default function App() {
-  const { connection, connect } = useSession();
+  const { connection, connect, api } = useSession();
+  const [logoutError, setLogoutError] = useState<unknown>();
+  const [signingOut, setSigningOut] = useState(false);
+  const account = useQuery({
+    queryKey: [api?.key, "auth-me"],
+    queryFn: ({ signal }) => api!.get<User>("/api/auth/me", signal),
+    enabled: Boolean(api),
+    retry: false,
+    staleTime: 0,
+    refetchInterval: 60000,
+  });
+  async function logout() {
+    if (!api || signingOut) return;
+    setSigningOut(true); setLogoutError(null);
+    try {
+      await api.post("/api/auth/logout", {});
+      connect(null);
+    } catch (e) {
+      setLogoutError(e);
+    } finally {
+      setSigningOut(false);
+    }
+  }
   const [open, setOpen] = useState(false);
   const [mobile, setMobile] = useState(
     () => window.matchMedia("(max-width: 760px)").matches,
@@ -97,6 +127,17 @@ export default function App() {
     };
   }, [open, mobile]);
   if (!connection) return <ConnectionScreen />;
+  if (account.isPending) return <main className="connection-page"><Loading label="Checking your session" /></main>;
+  if (!account.data || account.error) return <main className="connection-page"><section className="connection-card">
+    <h2>Unable to verify your session</h2>
+    <ErrorNotice error={account.error} onRetry={() => void account.refetch()} />
+    <button className="button secondary" onClick={() => connect(null)}>Return to sign in</button>
+  </section></main>;
+  const user = account.data;
+  if (user.role !== "admin" || user.mustChangePassword) return <div className="workspace">
+    <header className="topbar"><strong>Amazon image workspace</strong><button className="button secondary" disabled={signingOut} onClick={() => void logout()}>Sign out</button></header>
+    <main className="main-content"><ErrorNotice error={logoutError} /><AccountPage user={user} /></main>
+  </div>;
   return (
     <div className="app-shell">
       <a className="skip-link" href="#main-content">
@@ -180,20 +221,23 @@ export default function App() {
           </div>
           <div className="row">
             <OutputSwitcher />
+            <span className="endpoint" title={user.username}>{user.name}</span>
             <span className="endpoint" title={connection.url}>
               {connection.url.replace(/^https?:\/\//, "")}
             </span>
             <button
               className="icon-button"
-              onClick={() => connect(null)}
-              aria-label="Disconnect server"
-              title="Disconnect server"
+              onClick={() => void logout()}
+              disabled={signingOut}
+              aria-label="Sign out"
+              title="Sign out"
             >
               <LogOut size={17} />
             </button>
           </div>
         </header>
         <main id="main-content" className="main-content">
+          <ErrorNotice error={logoutError} />
           <Routes>
             <Route path="/" element={<Navigate to="/dashboard" replace />} />
             <Route path="/dashboard" element={<Dashboard />} />
@@ -203,6 +247,8 @@ export default function App() {
             <Route path="/images" element={<ImagesPage />} />
             <Route path="/watermark" element={<WatermarkPage />} />
             <Route path="/settings" element={<SettingsPage />} />
+            <Route path="/users" element={<UsersPage current={user} />} />
+            <Route path="/account" element={<AccountPage user={user} />} />
             <Route path="/help" element={<HelpPage />} />
             <Route
               path="*"

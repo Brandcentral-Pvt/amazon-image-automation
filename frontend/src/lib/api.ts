@@ -108,10 +108,11 @@ function errorMessage(data: unknown, fallback: string): string {
   return fallback;
 }
 
+let clientSequence = 0;
 export class ApiClient {
   readonly key: string;
-  constructor(readonly connection: Connection) {
-    this.key = connection.url;
+  constructor(readonly connection: Connection, private readonly onUnauthorized?: () => void) {
+    this.key = connection.url + ":" + (++clientSequence);
   }
 
   private async fetch(
@@ -139,7 +140,7 @@ export class ApiClient {
         headers: {
           ...(init.body ? { "Content-Type": "application/json" } : {}),
           ...init.headers,
-          Authorization: `Bearer ${this.connection.token}`,
+          ...(this.connection.token ? { Authorization: `Bearer ${this.connection.token}` } : {}),
         },
       });
       if (!response.ok) {
@@ -149,9 +150,10 @@ export class ApiClient {
         } catch {
           body = null;
         }
+        if (response.status === 401 && this.connection.token) this.onUnauthorized?.();
         const fallback =
           response.status === 401
-            ? "API token rejected. Reconnect with the current token."
+            ? "Your session has expired. Sign in again."
             : `Request failed (${response.status}).`;
         throw new ApiError(errorMessage(body, fallback), response.status);
       }

@@ -1,7 +1,7 @@
 """Authenticated local API and durable jobs for the Gemini image pipeline.
 
 Run with ``python -m src.api_server``. The default listener is loopback only.
-The dashboard uses a bearer token from API_TOKEN or the local .api-token file.
+The dashboard uses individual accounts and revocable server-side sessions.
 """
 from __future__ import annotations
 
@@ -9,18 +9,17 @@ import copy
 import csv
 import json
 import logging
+import ipaddress
 import mimetypes
-import os
 import re
-import secrets
 import shutil
-import socket
 import tempfile
 import threading
 import time
 import zipfile
 import urllib.error
 import urllib.request
+from urllib.parse import urlsplit
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
@@ -36,6 +35,7 @@ from filelock import Timeout
 from pydantic import Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
+from .auth import AuthError, AuthStore, auth_path
 from .api_settings import SettingsUpdate, StrictModel, persist_settings, public_settings, validate_cdp_url
 from .config import Config, ConfigError, load_config, validate_out_folder
 from .browser import _gemini_cdp_endpoint
@@ -79,7 +79,6 @@ def normalize_slot(value: str) -> str:
 class ASINRequest(StrictModel):
     asins: list[str] = Field(min_length=1, max_length=1000)
     out: str = Field(default="", max_length=64)
-    user_id: str = Field(default="default", max_length=64)
 
     @field_validator("asins")
     @classmethod
@@ -91,13 +90,30 @@ class ASINRequest(StrictModel):
     def valid_out(cls, value):
         return validate_out_folder(value)
 
-    @field_validator("user_id")
-    @classmethod
-    def valid_user_id(cls, value):
-        import re as _re
-        if not _re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", value or ""):
-            raise ValueError("User ID must be letters, digits, dot, underscore or hyphen (max 64 chars).")
-        return value or "default"
+
+
+class LoginRequest(StrictModel):
+    username: str = Field(min_length=1, max_length=64)
+    password: str = Field(min_length=1, max_length=128)
+
+
+class CreateUserRequest(LoginRequest):
+    name: str = Field(min_length=1, max_length=100)
+    role: Literal["admin", "employee"] = "employee"
+
+
+class UpdateUserRequest(StrictModel):
+    name: str = Field(min_length=1, max_length=100)
+    role: Literal["admin", "employee"]
+    active: bool
+
+
+class PasswordRequest(StrictModel):
+    password: str = Field(min_length=15, max_length=128)
+
+
+class ChangePasswordRequest(PasswordRequest):
+    currentPassword: str = Field(min_length=1, max_length=128)
 
 
 class GenerateRequest(ASINRequest):
@@ -164,27 +180,6 @@ def _safe_detail(value: Any) -> str:
     text = re.sub(r"(?i)(authorization|api[_-]?key|token|password)\s*[:=]\s*[^\s,;]+", r"\1=[redacted]", text)
     text = re.sub(r"(https?://)[^/@\s]+:[^/@\s]+@", r"\1[redacted]@", text)
     return text
-
-
-def _lan_dashboard_origins(cfg: Config) -> list[str]:
-    """Concrete dashboard origins for this PC when the API is bound to the LAN."""
-    if str(cfg.get("api.host", "127.0.0.1")) in {"127.0.0.1", "::1", "localhost"}:
-        return []
-    port = int(cfg.get("dashboard.port", 5173))
-    addresses: list[str] = []
-    try:
-        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
-            addresses.append(info[4][0])
-    except OSError:
-        pass
-    try:
-        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
-            probe.connect(("8.8.8.8", 80))
-            addresses.append(probe.getsockname()[0])
-    except OSError:
-        pass
-    return [f"http://{ip}:{port}" for ip in dict.fromkeys(addresses)
-            if ip and not ip.startswith("127.")]
 
 
 def _scoped_config(base: Config, folder: str | None) -> Config:
@@ -410,27 +405,6 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
     return sorted(result, key=lambda row: (row["updatedAt"], row["asin"]), reverse=True)
 
 
-def _get_token(cfg: Config, project_root: Path, override: str | None) -> str:
-    token = override or os.environ.get("API_TOKEN") or cfg.get("api.auth_token")
-    if not token:
-        path = project_root / ".api-token"
-        if path.is_symlink():
-            raise RuntimeError("Refusing to read a symlink for .api-token.")
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        except FileExistsError:
-            token = path.read_text(encoding="utf-8").strip()
-            os.chmod(path, 0o600)
-        else:
-            token = secrets.token_urlsafe(32)
-            with os.fdopen(fd, "w", encoding="utf-8") as handle:
-                handle.write(token + "\n")
-            log.info("Dashboard access token created at %s. Keep this file private.", path)
-    if not isinstance(token, str) or not token.isascii() or len(token) < 24 or any(char.isspace() for char in token):
-        raise RuntimeError("API token must be at least 24 characters without whitespace.")
-    return token
-
-
 def _probe_cdp(url: str) -> bool:
     class NoRedirect(urllib.request.HTTPRedirectHandler):
         def redirect_request(self, req, fp, code, msg, headers, newurl):
@@ -500,7 +474,7 @@ def _clean_batch(settings: Config, payload: dict, event: Callable, control: Call
 
 
 def create_app(*, config_loader: Callable[[], Config] | None = None,
-               project_root: Path | None = None, token: str | None = None,
+               project_root: Path | None = None,
                job_executor: Callable | None = None, start_worker: bool = True) -> FastAPI:
     root = (project_root or PROJECT_ROOT).resolve()
     config = config_loader or load_config
@@ -547,7 +521,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         initial.validate()
         initial.out_root().mkdir(parents=True, exist_ok=True)
         root.mkdir(parents=True, exist_ok=True)
-        application.state.auth_token = _get_token(initial, root, token)
+        application.state.auth = AuthStore(auth_path(initial, root))
         database = initial.resolve(initial.get("api.jobs_db", str(root / "data" / "jobs.sqlite3")))
         manager = JobManager(database, job_executor or execute)
         application.state.jobs = manager
@@ -564,9 +538,16 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     origins = initial_config.get("api.allowed_origins", ["http://127.0.0.1:5173", "http://localhost:5173"])
     if not isinstance(origins, list) or not all(isinstance(origin, str) and origin.startswith(("http://", "https://")) and "*" not in origin for origin in origins):
         raise ValueError("api.allowed_origins must contain explicit HTTP(S) origins, never wildcards.")
-    origins = list(dict.fromkeys([*origins, *_lan_dashboard_origins(initial_config)]))
+    origins = list(dict.fromkeys(origins))
     application.add_middleware(CORSMiddleware, allow_origins=origins, allow_credentials=False,
                                allow_methods=["GET", "POST"], allow_headers=["Authorization", "Content-Type"])
+
+    @application.middleware("http")
+    async def prevent_shared_cache(request: Request, call_next):
+        response = await call_next(request)
+        if request.url.path.startswith("/api/"):
+            response.headers["Cache-Control"] = "private, no-store"
+        return response
 
     @application.exception_handler(StarletteHTTPException)
     async def http_error(_request, exc):
@@ -592,17 +573,94 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         log.exception("API request failed", exc_info=exc)
         return api_error("Request failed. Check local server logs for details.", 500)
 
-    def authorize(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> None:
-        expected = getattr(request.app.state, "auth_token", None)
-        if not expected:
-            raise HTTPException(503, "API has not completed startup.")
-        if not credentials or credentials.scheme.lower() != "bearer" or not secrets.compare_digest(credentials.credentials.encode(), expected.encode()):
-            raise HTTPException(401, "A valid dashboard API token is required.")
+    @application.exception_handler(AuthError)
+    async def auth_error(_request, exc):
+        response = api_error(str(exc), exc.status)
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    def require_secure_transport(request: Request) -> None:
+        host = request.client.host if request.client else ""
+        try:
+            local = ipaddress.ip_address(host).is_loopback
+        except ValueError:
+            local = False
+        if request.url.scheme != "https" and not local:
+            raise HTTPException(403, "HTTPS is required for non-local authentication and workspace access.")
+        origin = request.headers.get("origin")
+        if origin:
+            source = urlsplit(origin)
+            if source.scheme != "https" and not (
+                source.scheme == "http" and source.hostname in {"localhost", "127.0.0.1", "::1"}
+            ):
+                raise HTTPException(403, "Open the dashboard over HTTPS before signing in remotely.")
+
+    def authorize(request: Request, credentials: HTTPAuthorizationCredentials | None = Depends(bearer)) -> dict:
+        require_secure_transport(request)
+        if not credentials or credentials.scheme.lower() != "bearer":
+            raise HTTPException(401, "Sign in to continue.")
+        user = request.app.state.auth.session(credentials.credentials)
+        request.state.user = user
+        request.state.session_token = credentials.credentials
+        return user
+
+    def require_admin(user: dict = Depends(authorize)) -> dict:
+        if user["mustChangePassword"]:
+            raise HTTPException(403, "Change your temporary password before opening the workspace.")
+        if user["role"] != "admin":
+            raise HTTPException(403, "Workspace access requires an administrator until seller assignments are configured.")
+        return user
 
     def manager(request: Request) -> JobManager:
         return request.app.state.jobs
 
-    protected = [Depends(authorize)]
+    # Fail closed: all existing output, job, binary, settings and browser routes
+    # remain admin-only until the seller authorization layer is implemented.
+    protected = [Depends(require_admin)]
+
+    @application.post("/api/auth/login", dependencies=[Depends(require_secure_transport)])
+    def login(req: LoginRequest, request: Request):
+        result = request.app.state.auth.login(req.username, req.password, request.client.host if request.client else "")
+        return JSONResponse(api_ok(result), headers={"Cache-Control": "no-store"})
+
+    @application.get("/api/auth/me")
+    def current_user(user: dict = Depends(authorize)):
+        return JSONResponse(api_ok(user), headers={"Cache-Control": "no-store"})
+
+    @application.post("/api/auth/logout", dependencies=[Depends(authorize)])
+    def logout(request: Request):
+        request.app.state.auth.logout(request.state.session_token, request.state.user["id"])
+        return api_ok(None, "Signed out.")
+
+    @application.post("/api/auth/password", dependencies=[Depends(authorize)])
+    def change_password(req: ChangePasswordRequest, request: Request):
+        request.app.state.auth.change_password(request.state.user["id"], req.currentPassword, req.password)
+        return api_ok(None, "Password changed. Sign in again.")
+
+    @application.get("/api/users", dependencies=protected)
+    def list_users(request: Request):
+        return JSONResponse(api_ok(request.app.state.auth.list_users(request.state.user["id"])),
+                            headers={"Cache-Control": "no-store"})
+
+    @application.post("/api/users", dependencies=protected, status_code=201)
+    def create_user(req: CreateUserRequest, request: Request):
+        return api_ok(request.app.state.auth.create_user(req.username, req.name, req.password, req.role,
+                                                         actor=request.state.user["id"]))
+
+    @application.post("/api/users/{user_id}/update", dependencies=protected)
+    def update_user(user_id: str, req: UpdateUserRequest, request: Request):
+        return api_ok(request.app.state.auth.update_user(request.state.user["id"], user_id,
+                                                        req.name, req.role, req.active))
+
+    @application.post("/api/users/{user_id}/reset-password", dependencies=protected)
+    def reset_password(user_id: str, req: PasswordRequest, request: Request):
+        request.app.state.auth.reset_password(request.state.user["id"], user_id, req.password)
+        return api_ok(None, "Temporary password saved. Existing sessions were revoked.")
+
+    @application.get("/api/users/audit", dependencies=protected)
+    def user_audit(request: Request):
+        return JSONResponse(api_ok(request.app.state.auth.audit(request.state.user["id"])),
+                            headers={"Cache-Control": "no-store"})
 
     def output_folders() -> dict[str, Any]:
         """Existing batch/seller folders under output.root (never nested paths)."""
@@ -744,7 +802,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
 
     def enqueue(request: Request, kind: str, payload: dict) -> dict:
         with operation_lock:
-            job = manager(request).enqueue(kind, payload)
+            job = manager(request).enqueue(kind, {**payload, "user_id": request.state.user["id"]})
         return api_ok({"jobId": job["id"]}, "Job queued.")
 
     @application.post("/api/asins", dependencies=protected, status_code=202)

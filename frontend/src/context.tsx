@@ -2,6 +2,7 @@ import {
   createContext,
   useContext,
   useMemo,
+  useRef,
   useState,
   type ReactNode,
 } from "react";
@@ -31,16 +32,24 @@ export function SessionProvider({ children }: { children: ReactNode }) {
   );
   const [output, setOutputState] = useState(readOutputFolder);
   const queries = useQueryClient();
-  const api = useMemo(
-    () => (connection ? new ApiClient(connection) : null),
-    [connection],
-  );
+  const current = useRef(connection);
+  current.current = connection;
   function connect(value: Connection | null) {
+    current.current = value;
     void queries.cancelQueries();
     queries.clear();
     storeConnection(value);
+    storeOutputFolder("");
+    setOutputState("");
     setConnection(value);
   }
+  const api = useMemo(
+    () => connection ? new ApiClient(connection, () => {
+      // A late response from a previous session must not sign out a new user.
+      if (current.current === connection) connect(null);
+    }) : null,
+    [connection, queries],
+  );
   function setOutput(value: string) {
     const next = storeOutputFolder(value);
     if (next !== output) {

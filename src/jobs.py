@@ -79,6 +79,7 @@ class JobStore:
             "startedAt": None, "completedAt": None, "error": None,
             "retryOf": retry_of, "parentJobId": parent_id, "childJobId": None,
             "payload": payload, "results": {},
+            "ownerId": payload.get("user_id"),
         }
 
     @staticmethod

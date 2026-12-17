@@ -22,10 +22,10 @@ npm run dev
 ```
 
 Open the printed Vite URL, normally http://127.0.0.1:5173. Connect to
-http://127.0.0.1:8000 with the token from the repository's local `.api-token` file,
-or the value configured in `API_TOKEN`. Never commit or share the token. The
-frontend retains it only in this tab's sessionStorage, sends it in an
-Authorization header, and clears cached server data on disconnect.
+http://127.0.0.1:8000 with your individual dashboard username and password.
+First create an administrator on the backend host using
+`python -m src.auth create-admin`. The previous shared token no longer works.
+Remote sign-in requires a trusted HTTPS deployment; see the root README.
 
 `VITE_API_URL` can set the initial API address. Users can also enter the address
 on the connection screen. The backend must allow the dashboard origin. Vite has
@@ -44,6 +44,8 @@ blobs and object URLs are revoked when previews unmount.
   rejection with notes, and individual-slot regeneration.
 - Watermark checks: queued cleanup and actual per-image engine results.
 - Settings: current server configuration with validated persisted changes.
+- User management: create, edit, disable and reset accounts; inspect account activity.
+- My account: change passwords and sign out. Employees remain blocked from operational routes until seller assignments are implemented.
 - Operator guide: current Gemini session, job and review behavior.
 
 All mutations display API errors. Empty or failed data is never replaced with

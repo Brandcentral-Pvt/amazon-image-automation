@@ -5,16 +5,13 @@ and SP-API (Selling Partner API) depending on credentials provided.
 """
 from __future__ import annotations
 
-import base64
 import hashlib
 import hmac
 import json
-import logging
 import os
 import time
 from dataclasses import dataclass
 from typing import Any, Optional
-from urllib.parse import urlencode
 
 import httpx
 
@@ -215,7 +212,7 @@ class PAAPIClient:
             raise APIRateLimitError("PA-API rate limit exceeded")
 
         if response.status_code != 200:
-            raise APIResponseError(f"PA-API error {response.status_code}: {response.text}")
+            raise APIResponseError(f"PA-API error {response.status_code}")
 
         data = response.json()
         return data.get("ItemsResult", {}).get("Items", [])
@@ -256,7 +253,7 @@ class SPAPIClient:
         )
 
         if response.status_code != 200:
-            raise APICredentialsError(f"Failed to get access token: {response.text}")
+            raise APICredentialsError(f"Failed to get access token (HTTP {response.status_code})")
 
         data = response.json()
         self._access_token = data["access_token"]
@@ -284,7 +281,7 @@ class SPAPIClient:
                     "includedData": "attributes,summaries,images,classifications,dimensions,identifiers,productTypes",
                 },
                 headers={
-                    "Authorization": f"Bearer {self._access_token}",
+                    "Authorization": f"Bearer {access_token}",
                     "Content-Type": "application/json",
                 },
             )
@@ -293,7 +290,7 @@ class SPAPIClient:
                 raise APIRateLimitError("SP-API rate limit exceeded")
 
             if response.status_code != 200:
-                raise APIResponseError(f"SP-API error {response.status_code}: {response.text}")
+                raise APIResponseError(f"SP-API error {response.status_code}")
 
             data = response.json()
             results.extend(data.get("items", []))
