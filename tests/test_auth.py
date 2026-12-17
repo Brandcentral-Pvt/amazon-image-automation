@@ -43,25 +43,37 @@ def login(client, password=TEMP, username="operator"):
     return header(response.json()["data"]["token"])
 
 
-def test_employee_is_denied_every_existing_data_route_and_job_owner_is_server_derived(auth_app):
+def test_unassigned_employee_is_denied_operational_data_and_job_owner_is_server_derived(auth_app):
     client, _, admin_user, admin = auth_app
     employee = create_employee(client, admin)
     assert employee["mustChangePassword"]
     session = login(client)
     assert client.get("/api/auth/me", headers=session).json()["data"]["id"] == employee["id"]
     assert client.get("/api/jobs", headers=session).status_code == 403
+    assert client.get("/api/outputs", headers=session).status_code == 403
     assert client.post("/api/auth/password", headers=session,
                        json={"currentPassword": TEMP, "password": NEW}).status_code == 200
     assert client.get("/api/auth/me", headers=session).status_code == 401
     session = login(client, NEW)
-    get_routes = ["/api/outputs", "/api/asins", "/api/asins/B012345678", "/api/asins/B012345678/plan",
+    assert client.get("/api/outputs", headers=session).json()["data"]["details"] == []
+    assert client.get("/api/sellers", headers=session).json()["data"] == []
+    get_routes = ["/api/asins", "/api/asins/B012345678", "/api/asins/B012345678/plan",
                   "/api/asins/B012345678/slots", "/api/asins/B012345678/slots/01_hero_white/image",
-                  "/api/jobs", "/api/jobs/job-abcd", "/api/settings", "/api/stats",
-                  "/api/watermark/jobs", "/api/gemini/connection", "/api/health", "/api/users", "/api/users/audit"]
+                  "/api/jobs", "/api/settings", "/api/stats", "/api/workspace/options",
+                  "/api/watermark/jobs", "/api/gemini/connection", "/api/health", "/api/users", "/api/users/audit",
+                  "/api/sellers/audit"]
     for route in get_routes:
         assert client.get(route, headers=session).status_code == 403, route
-    post_routes = ["/api/outputs", "/api/asins", "/api/asins/B012345678/review", "/api/generate",
-                   "/api/jobs/control", "/api/watermark/clean", "/api/settings", "/api/download",
+    assert client.get("/api/jobs/job-abcd", headers=session).status_code == 404
+    for route, body in [
+        ("/api/asins", {"asins": ["B012345678"]}),
+        ("/api/generate", {"asins": ["B012345678"]}),
+        ("/api/download", {"asins": ["B012345678"]}),
+        ("/api/watermark/clean", {"asins": ["B012345678"]}),
+        ("/api/asins/B012345678/review", {"approved": True}),
+    ]:
+        assert client.post(route, headers=session, json=body).status_code == 403, route
+    post_routes = ["/api/outputs", "/api/settings", "/api/sellers", "/api/sellers/abc/update",
                    "/api/gemini/connect", "/api/gemini/start", "/api/gemini/verify", "/api/users",
                    f"/api/users/{admin_user['id']}/update", f"/api/users/{admin_user['id']}/reset-password"]
     for route in post_routes:

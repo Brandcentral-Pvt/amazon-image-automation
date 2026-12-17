@@ -72,6 +72,9 @@ export interface Slot {
 export type JobAction = "pause" | "resume" | "cancel" | "retry";
 export interface Job {
   ownerId?: string | null;
+  sellerId?: string | null;
+  outputFolder?: string;
+  canControl?: boolean;
   id: string;
   kind: "scrape" | "generate" | "watermark";
   asins: string[];
@@ -196,8 +199,28 @@ export interface OutputFolders {
   default: string;
   defaultProducts: number;
   folders: string[];
-  details: { name: string; products: number }[];
+  details: { name: string; products: number; label?: string; sellerId?: string; active?: boolean; available?: boolean }[];
   created?: string;
+}
+
+export interface Seller {
+  id: string;
+  name: string;
+  folder: string;
+  active: boolean;
+  createdAt: number;
+  employeeIds?: string[];
+}
+export interface WorkspaceOptions {
+  provider: "gemini" | "chatgpt";
+  watermarkEnabled: boolean;
+}
+export interface SellerAudit {
+  id: number;
+  at: number;
+  actor_id: string;
+  seller_id: string;
+  action: string;
 }
 
 export interface CreativePlan {

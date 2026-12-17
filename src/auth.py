@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import hmac
+import json
 import os
 import re
 import secrets
@@ -106,6 +107,22 @@ class AuthStore:
                 CREATE TABLE IF NOT EXISTS login_attempts (
                     key TEXT PRIMARY KEY, count INTEGER NOT NULL, reset_at INTEGER NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS sellers (
+                    id TEXT PRIMARY KEY, name TEXT NOT NULL, folder TEXT NOT NULL,
+                    folder_key TEXT NOT NULL UNIQUE, active INTEGER NOT NULL CHECK(active IN (0,1)),
+                    created_at INTEGER NOT NULL, created_by TEXT NOT NULL REFERENCES users(id),
+                    storage_root TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS seller_members (
+                    seller_id TEXT NOT NULL REFERENCES sellers(id),
+                    user_id TEXT NOT NULL REFERENCES users(id), PRIMARY KEY(seller_id,user_id)
+                );
+                CREATE INDEX IF NOT EXISTS seller_members_user ON seller_members(user_id);
+                CREATE TABLE IF NOT EXISTS seller_audit (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
+                    actor_id TEXT NOT NULL REFERENCES users(id), seller_id TEXT NOT NULL REFERENCES sellers(id),
+                    action TEXT NOT NULL, detail TEXT NOT NULL
+                );
                 CREATE TABLE IF NOT EXISTS auth_audit (
                     id INTEGER PRIMARY KEY AUTOINCREMENT, at INTEGER NOT NULL,
                     actor_id TEXT, target_id TEXT, action TEXT NOT NULL
@@ -193,6 +210,13 @@ class AuthStore:
                        (name, role, int(active), int(changed), user_id))
             if changed:
                 db.execute("DELETE FROM sessions WHERE user_id=?", (user_id,))
+                # Re-enabling or re-demoting a user must not silently restore past seller access.
+                memberships = db.execute("SELECT seller_id FROM seller_members WHERE user_id=?", (user_id,)).fetchall()
+                for membership in memberships:
+                    db.execute("INSERT INTO seller_audit(at,actor_id,seller_id,action,detail) VALUES(?,?,?,?,?)",
+                               (int(time.time()), actor, membership["seller_id"], "employee_access_revoked",
+                                json.dumps({"employeeId": user_id, "reason": "account role or active status changed"})))
+                db.execute("DELETE FROM seller_members WHERE user_id=?", (user_id,))
             self._audit(db, "user_updated", actor, user_id)
             return _public(self._user(db, user_id))
 

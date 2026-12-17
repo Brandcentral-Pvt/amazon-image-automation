@@ -23,6 +23,7 @@ from urllib.parse import urlsplit
 from contextlib import asynccontextmanager, contextmanager
 from datetime import datetime, timezone
 from functools import lru_cache
+from itertools import islice
 from pathlib import Path
 from typing import Any, Callable, Literal
 
@@ -36,6 +37,8 @@ from pydantic import Field, field_validator
 from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from .auth import AuthError, AuthStore, auth_path
+from .sellers import SellerStore, seller_folder
+from .tracker import tracking_csv_path
 from .api_settings import SettingsUpdate, StrictModel, persist_settings, public_settings, validate_cdp_url
 from .config import Config, ConfigError, load_config, validate_out_folder
 from .browser import _gemini_cdp_endpoint
@@ -45,7 +48,7 @@ from .jobs import JobConflict, JobManager, UNFINISHED, public_job, utc_now
 from .pipeline import Pipeline, write_bundle_index
 from .provenance import current_proof as _current_proof
 from .prompt_gallery import SLOT_IDS
-from .utils import PROJECT_ROOT, image_fingerprint, operation_lock as pipeline_lock, read_json, sha256_file, verify_generated_image, write_json
+from .utils import PROJECT_ROOT, direct_child, image_fingerprint, operation_lock as pipeline_lock, read_json, sha256_file, verify_generated_image, write_json
 from .wm_clean import _engine_dir, _resolve_model, clean_generated_image
 
 log = logging.getLogger("amz.api")
@@ -154,6 +157,24 @@ class OutputFolderRequest(StrictModel):
         return name
 
 
+class CreateSellerRequest(StrictModel):
+    name: str = Field(min_length=1, max_length=100)
+    folder: str = Field(min_length=1, max_length=64)
+    employeeIds: list[str] = Field(default_factory=list, max_length=1000)
+    adoptExisting: bool = False
+
+    @field_validator("folder")
+    @classmethod
+    def valid_folder(cls, value):
+        return seller_folder(value)
+
+
+class UpdateSellerRequest(StrictModel):
+    name: str = Field(min_length=1, max_length=100)
+    active: bool = True
+    employeeIds: list[str] = Field(max_length=1000)
+
+
 class JobControlRequest(StrictModel):
     jobId: str = Field(min_length=1, max_length=80, pattern=r"^job-[a-f0-9]+$")
     action: Literal["pause", "resume", "cancel", "retry"]
@@ -194,10 +215,7 @@ def _scoped_config(base: Config, folder: str | None) -> Config:
 def _asin_dir(cfg: Config, asin: str) -> Path:
     asin = normalize_asin(asin)
     root = cfg.out_root().resolve()
-    path = (root / asin).resolve()
-    if not path.is_relative_to(root) or path == root:
-        raise ValueError("ASIN directory is outside the configured output directory.")
-    return path
+    return direct_child(root, asin)
 
 
 def _manifest(cfg: Config, asin: str) -> dict:
@@ -291,8 +309,8 @@ def _watermark(slot: dict) -> dict:
 
 
 def _tracking_rows(cfg: Config) -> list[dict]:
-    path = cfg.resolve(cfg.get("sheet.csv_path", "data/tracking.csv"))
-    if not path.is_file():
+    path = tracking_csv_path(cfg)
+    if not path.is_file() or path.is_symlink():
         return []
     with path.open(encoding="utf-8-sig", newline="") as handle:
         return list(csv.DictReader(handle))
@@ -333,13 +351,20 @@ def _slots(cfg: Config, asin: str) -> list[dict]:
     return sorted(result, key=lambda item: item["order"])
 
 
+def _job_in_scope(job: dict, settings: Config) -> bool:
+    payload = job.get("payload") or {}
+    return (str(payload.get("out") or "") == settings.out_folder and
+            (not settings.seller_id or payload.get("seller_id") == settings.seller_id))
+
+
 def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
     rows = {}
     # Only discover ASINs that actually exist in the scoped output folder
     root = cfg.out_root().resolve()
     if root.exists():
         for directory in root.iterdir():
-            if directory.is_dir() and ASIN_PATTERN.fullmatch(directory.name) and not directory.is_symlink():
+            if (directory.is_dir() and ASIN_PATTERN.fullmatch(directory.name) and not directory.is_symlink()
+                    and not getattr(directory, "is_junction", lambda: False)()):
                 rows[directory.name] = {}
     # Supplement with tracking CSV metadata (only for ASINs that exist in this folder)
     for row in _tracking_rows(cfg):
@@ -352,7 +377,7 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
     active = {}
     latest_jobs = {}
     for job in manager.store.records():
-        if str((job.get("payload") or {}).get("out", "") or "") != cfg.out_folder:
+        if not _job_in_scope(job, cfg):
             continue
         for asin in job["asins"]:
             if asin not in rows and job["status"] not in UNFINISHED:
@@ -485,14 +510,28 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     def cfg() -> Config:
         return current_config[0] or config()
 
-    def scoped_settings(out: str = "") -> Config:
+    def scoped_settings(request: Request, out: str = "", *, write: bool = False) -> Config:
         try:
-            return _scoped_config(cfg(), out)
+            if write:
+                request.state.user = request.app.state.auth.session(request.state.session_token)
+            sellers = request.app.state.sellers
+            base = cfg()
+            sellers.assert_storage(base.out_root())
+            seller = sellers.scope(request.state.user["id"], out, write=write)
+            settings = _scoped_config(base, seller["folder"] if seller else out)
+            if seller:
+                settings.seller_id = seller["id"]
+                if not settings.out_root().is_dir():
+                    raise HTTPException(409, "The registered seller folder is unavailable. Contact your administrator.")
+            return settings
         except ValueError as exc:
             raise HTTPException(422, str(exc)) from None
 
     def execute(kind: str, payload: dict, event: Callable, control: Callable) -> dict:
         settings = _scoped_config(cfg(), payload.get("out", ""))
+        if payload.get("seller_id"):
+            application.state.sellers.bound_folder(payload["seller_id"], settings.out_folder, cfg().out_root())
+            settings.seller_id = payload["seller_id"]
         user_id = str(payload.get("user_id", "default"))
         auto_generate = bool(settings.get("studio.auto_generate_after_scrape", True))
         if kind in {"generate", "scrape"}:
@@ -522,6 +561,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         initial.out_root().mkdir(parents=True, exist_ok=True)
         root.mkdir(parents=True, exist_ok=True)
         application.state.auth = AuthStore(auth_path(initial, root))
+        application.state.sellers = SellerStore(application.state.auth)
+        application.state.sellers.assert_storage(initial.out_root())
         database = initial.resolve(initial.get("api.jobs_db", str(root / "data" / "jobs.sqlite3")))
         manager = JobManager(database, job_executor or execute)
         application.state.jobs = manager
@@ -604,19 +645,23 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         request.state.session_token = credentials.credentials
         return user
 
-    def require_admin(user: dict = Depends(authorize)) -> dict:
+    def require_workspace(user: dict = Depends(authorize)) -> dict:
         if user["mustChangePassword"]:
             raise HTTPException(403, "Change your temporary password before opening the workspace.")
+        return user
+
+    def require_admin(user: dict = Depends(require_workspace)) -> dict:
         if user["role"] != "admin":
-            raise HTTPException(403, "Workspace access requires an administrator until seller assignments are configured.")
+            raise HTTPException(403, "Administrator access required.")
         return user
 
     def manager(request: Request) -> JobManager:
         return request.app.state.jobs
 
-    # Fail closed: all existing output, job, binary, settings and browser routes
-    # remain admin-only until the seller authorization layer is implemented.
+    # Operational routes require both authenticated workspace access and a
+    # server-checked seller scope. Global settings/provider/user controls stay admin-only.
     protected = [Depends(require_admin)]
+    workspace = [Depends(require_workspace)]
 
     @application.post("/api/auth/login", dependencies=[Depends(require_secure_transport)])
     def login(req: LoginRequest, request: Request):
@@ -649,12 +694,14 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
 
     @application.post("/api/users/{user_id}/update", dependencies=protected)
     def update_user(user_id: str, req: UpdateUserRequest, request: Request):
-        return api_ok(request.app.state.auth.update_user(request.state.user["id"], user_id,
-                                                        req.name, req.role, req.active))
+        with operation_lock:
+            return api_ok(request.app.state.auth.update_user(request.state.user["id"], user_id,
+                                                            req.name, req.role, req.active))
 
     @application.post("/api/users/{user_id}/reset-password", dependencies=protected)
     def reset_password(user_id: str, req: PasswordRequest, request: Request):
-        request.app.state.auth.reset_password(request.state.user["id"], user_id, req.password)
+        with operation_lock:
+            request.app.state.auth.reset_password(request.state.user["id"], user_id, req.password)
         return api_ok(None, "Temporary password saved. Existing sessions were revoked.")
 
     @application.get("/api/users/audit", dependencies=protected)
@@ -662,54 +709,119 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         return JSONResponse(api_ok(request.app.state.auth.audit(request.state.user["id"])),
                             headers={"Cache-Control": "no-store"})
 
-    def output_folders() -> dict[str, Any]:
-        """Existing batch/seller folders under output.root (never nested paths)."""
+    @application.get("/api/sellers", dependencies=workspace)
+    def list_sellers(request: Request):
+        return api_ok(request.app.state.sellers.list(request.state.user["id"]))
+
+    @application.get("/api/sellers/audit", dependencies=protected)
+    def seller_audit(request: Request):
+        return api_ok(request.app.state.sellers.audit(request.state.user["id"]))
+
+    def unfinished_folder(request: Request, folder: str) -> bool:
+        return any(str((job.get("payload") or {}).get("out") or "").casefold() == folder.casefold()
+                   for job in manager(request).store.records(unfinished=True))
+
+    @application.post("/api/sellers", dependencies=protected, status_code=201)
+    def create_seller(req: CreateSellerRequest, request: Request):
+        with operation_lock:
+            request.state.user = request.app.state.auth.session(request.state.session_token)
+            require_admin(request.state.user)
+            if unfinished_folder(request, req.folder):
+                raise HTTPException(409, "Finish or cancel jobs in this folder before registering it.")
+            result = request.app.state.sellers.create(request.state.user["id"], req.name, req.folder, req.employeeIds,
+                                                     cfg().out_root(), adopt_existing=req.adoptExisting)
+        return api_ok(result, "Seller created and access assigned.")
+
+    @application.post("/api/sellers/{seller_id}/update", dependencies=protected)
+    def update_seller(seller_id: str, req: UpdateSellerRequest, request: Request):
+        with operation_lock:
+            request.state.user = request.app.state.auth.session(request.state.session_token)
+            require_admin(request.state.user)
+            sellers = request.app.state.sellers
+            sellers.assert_storage(cfg().out_root())
+            seller = next((s for s in sellers.list(request.state.user["id"]) if s["id"] == seller_id), None)
+            if not seller:
+                raise HTTPException(404, "Seller not found.")
+            if not req.active and unfinished_folder(request, seller["folder"]):
+                raise HTTPException(409, "Finish or cancel this seller's jobs before archiving it.")
+            result = sellers.update(request.state.user["id"], seller_id, req.name, req.active, req.employeeIds)
+        return api_ok(result, "Seller and assignments updated.")
+
+    def output_folders(request: Request) -> dict[str, Any]:
         base = cfg().out_root()
+        sellers = request.app.state.sellers
+        sellers.assert_storage(base)
+        allowed = sellers.list(request.state.user["id"])
+        admin = request.state.user["role"] == "admin"
 
         def products(directory: Path) -> int:
             try:
-                return sum(entry.is_dir() and bool(ASIN_PATTERN.fullmatch(entry.name))
-                           for entry in directory.iterdir())
+                return sum(entry.is_dir() and not entry.is_symlink()
+                           and not getattr(entry, "is_junction", lambda: False)()
+                           and bool(ASIN_PATTERN.fullmatch(entry.name)) for entry in directory.iterdir())
             except OSError:
                 return 0
 
         folders = []
-        if base.is_dir() and not base.is_symlink():
+        registered = {s["folder"].casefold(): s for s in allowed}
+        for seller in allowed:
+            try:
+                path = direct_child(base, seller["folder"])
+                available = path.is_dir()
+            except ValueError:
+                available = False
+                path = base
+            folders.append({"name": seller["folder"], "label": seller["name"], "sellerId": seller["id"],
+                            "active": seller["active"], "available": available,
+                            "products": products(path) if available else 0})
+        if admin and base.is_dir():
             for entry in base.iterdir():
-                # Names starting with "_" or "." are working directories, not batches.
                 if (entry.is_dir() and not entry.is_symlink()
-                        and not ASIN_PATTERN.fullmatch(entry.name)):
+                        and not getattr(entry, "is_junction", lambda: False)()
+                        and not ASIN_PATTERN.fullmatch(entry.name.upper())
+                        and entry.name.casefold() not in registered):
                     try:
                         name = validate_out_folder(entry.name)
+                        direct_child(base, name)
                     except ValueError:
                         continue
                     if name:
                         folders.append({"name": name, "products": products(entry)})
-        folders.sort(key=lambda item: item["name"].casefold())
-        return {"default": "", "defaultProducts": products(base) if base.is_dir() else 0,
+        folders.sort(key=lambda item: (item.get("label") or item["name"]).casefold())
+        return {"default": "", "defaultProducts": products(base) if admin and base.is_dir() else 0,
                 "folders": [item["name"] for item in folders], "details": folders}
 
-    @application.get("/api/outputs", dependencies=protected)
-    def list_outputs():
-        return api_ok(output_folders())
+    @application.get("/api/outputs", dependencies=workspace)
+    def list_outputs(request: Request):
+        return api_ok(output_folders(request))
 
     @application.post("/api/outputs", dependencies=protected, status_code=201)
-    def create_output(req: OutputFolderRequest):
-        """Create output/<name> so a batch or seller can be selected before its first job."""
-        base = cfg().out_root().resolve()
-        target = (base / req.name).resolve()
-        if target.parent != base:
-            raise HTTPException(422, "Output folder must be directly inside the output directory.")
-        existed = target.is_dir()
+    def create_output(req: OutputFolderRequest, request: Request):
+        """Legacy admin-only batch folders; employees require registered sellers."""
         with operation_lock:
-            target.mkdir(parents=True, exist_ok=True)
-        return api_ok({**output_folders(), "created": req.name},
+            base = cfg().out_root()
+            request.state.user = request.app.state.auth.session(request.state.session_token)
+            require_admin(request.state.user)
+            if request.app.state.sellers.scope(request.state.user["id"], req.name):
+                raise HTTPException(409, "That folder belongs to a registered seller. Manage it in Seller management.")
+            if any(entry.name.casefold() == req.name.casefold() and entry.name != req.name for entry in base.iterdir()):
+                raise HTTPException(409, "Use the exact existing folder name.")
+            target = direct_child(base, req.name)
+            existed = target.is_dir()
+            target.mkdir(exist_ok=True)
+        return api_ok({**output_folders(request), "created": req.name},
                       f"Folder {req.name} already exists." if existed else f"Folder {req.name} created.")
 
-    @application.post("/api/download", dependencies=protected)
-    def download_images(req: DownloadRequest):
+    @application.get("/api/workspace/options", dependencies=workspace)
+    def workspace_options(request: Request, out: str = ""):
+        settings = scoped_settings(request, out)
+        return api_ok({"provider": str(settings.get("generation.provider", "gemini")).lower(),
+                       "watermarkEnabled": bool(settings.get("watermark.enabled", False))})
+
+    @application.post("/api/download", dependencies=workspace)
+    def download_images(req: DownloadRequest, request: Request):
         """Stream the current, verified generated images of the requested products as a ZIP."""
-        settings = scoped_settings(req.out)
+        settings = scoped_settings(request, req.out)
         wanted = set(req.slotIds or [])
         files: list[tuple[Path, str]] = []
         for asin in req.asins:
@@ -750,11 +862,11 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
             "X-Image-Count": str(len(files))})
 
-    @application.get("/api/asins/{asin}/plan", dependencies=protected)
-    def get_plan(asin: str, out: str = ""):
+    @application.get("/api/asins/{asin}/plan", dependencies=workspace)
+    def get_plan(asin: str, request: Request, out: str = ""):
         """The saved creative plan: who planned it, the invented model, and each panel prompt."""
         asin = normalize_asin(asin)
-        settings = scoped_settings(out)
+        settings = scoped_settings(request, out)
         directory = _asin_dir(settings, asin)
         path = directory / "prompts" / "prompts.json"
         if path.is_symlink() or not path.resolve().is_relative_to(directory):
@@ -777,11 +889,11 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                        for item in document["slots"] if isinstance(item, dict)],
         })
 
-    @application.get("/api/asins", dependencies=protected)
+    @application.get("/api/asins", dependencies=workspace)
     def list_asins(request: Request, search: str = "", status: list[str] = Query(default=[]),
                    brand: list[str] = Query(default=[]), date_from: str | None = None,
                    date_to: str | None = None, out: str = ""):
-        records = _asin_records(scoped_settings(out), manager(request))
+        records = _asin_records(scoped_settings(request, out), manager(request))
         text = search.casefold()
         states = {value.casefold() for value in status}
         brands = {value.casefold() for value in brand}
@@ -792,33 +904,35 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                        and (not date_from or row["createdAt"][:10] >= date_from[:10])
                        and (not date_to or row["createdAt"][:10] <= date_to[:10])])
 
-    @application.get("/api/asins/{asin}", dependencies=protected)
+    @application.get("/api/asins/{asin}", dependencies=workspace)
     def get_asin(asin: str, request: Request, out: str = ""):
         asin = normalize_asin(asin)
-        for row in _asin_records(scoped_settings(out), manager(request)):
+        for row in _asin_records(scoped_settings(request, out), manager(request)):
             if row["asin"] == asin:
                 return api_ok(row)
         raise HTTPException(404, "ASIN not found.")
 
     def enqueue(request: Request, kind: str, payload: dict) -> dict:
         with operation_lock:
-            job = manager(request).enqueue(kind, {**payload, "user_id": request.state.user["id"]})
+            settings = scoped_settings(request, payload.get("out", ""), write=True)
+            job = manager(request).enqueue(kind, {**payload, "out": settings.out_folder,
+                                                 "seller_id": settings.seller_id, "user_id": request.state.user["id"]})
         return api_ok({"jobId": job["id"]}, "Job queued.")
 
-    @application.post("/api/asins", dependencies=protected, status_code=202)
+    @application.post("/api/asins", dependencies=workspace, status_code=202)
     def add_asins(req: ASINRequest, request: Request):
         return enqueue(request, "scrape", req.model_dump())
 
-    @application.get("/api/asins/{asin}/slots", dependencies=protected)
-    def get_slots(asin: str, out: str = ""):
-        return api_ok(_slots(scoped_settings(out), normalize_asin(asin)))
+    @application.get("/api/asins/{asin}/slots", dependencies=workspace)
+    def get_slots(asin: str, request: Request, out: str = ""):
+        return api_ok(_slots(scoped_settings(request, out), normalize_asin(asin)))
 
-    @application.get("/api/asins/{asin}/slots/{slot_id}/image", dependencies=protected)
-    def get_slot_image(asin: str, slot_id: str, out: str = ""):
+    @application.get("/api/asins/{asin}/slots/{slot_id}/image", dependencies=workspace)
+    def get_slot_image(asin: str, slot_id: str, request: Request, out: str = ""):
         asin, slot_id = normalize_asin(asin), normalize_slot(slot_id)
+        settings = scoped_settings(request, out)
         if slot_id not in SLOT_IDS:
             raise HTTPException(404, "Slot not found.")
-        settings = scoped_settings(out)
         slot = _manifest(settings, asin).get("slots", {}).get(slot_id, {})
         path = _image_path(settings, asin, slot)
         if not path:
@@ -826,13 +940,17 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         return FileResponse(path, media_type=mimetypes.guess_type(path.name)[0] or "application/octet-stream",
                             headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
-    @application.post("/api/asins/{asin}/review", dependencies=protected)
+    @application.post("/api/asins/{asin}/review", dependencies=workspace)
     def review_asin(asin: str, req: ReviewRequest, request: Request, out: str = ""):
         asin = normalize_asin(asin)
-        settings = scoped_settings(out)
-        with operation_lock, _write_lock(settings):
+        with operation_lock:
+            settings = scoped_settings(request, out, write=True)
+            return save_review(asin, req, request, settings)
+
+    def save_review(asin: str, req: ReviewRequest, request: Request, settings: Config):
+        with _write_lock(settings):
             if any(asin in job["asins"] for job in manager(request).store.records(unfinished=True)
-                   if str((job.get("payload") or {}).get("out", "") or "") == settings.out_folder):
+                   if _job_in_scope(job, settings)):
                 raise HTTPException(409, "Wait until this ASIN's queued or active job finishes before reviewing it.")
             manifest = _manifest(settings, asin)
             if not manifest:
@@ -854,7 +972,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 prepared.append((slot, path))
             for slot, path in prepared:
                 state = "approved" if req.approved else "rejected"
-                slot["review"] = {"status": state, "notes": req.notes, "at": utc_now(), "file_sha256": _digest(path)}
+                slot["review"] = {"status": state, "notes": req.notes, "at": utc_now(), "file_sha256": _digest(path),
+                                  "reviewer_id": request.state.user["id"]}
                 slot["review_status"] = state
                 slot["file_sha256"] = _digest(path)
                 slot["image_fingerprint"] = image_fingerprint(path)
@@ -863,39 +982,79 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             write_bundle_index(settings, asin, manifest)
         return api_ok(_slots(settings, asin), "Review saved for the selected generated images.")
 
-    @application.post("/api/generate", dependencies=protected, status_code=202)
+    @application.post("/api/generate", dependencies=workspace, status_code=202)
     def start_generation(req: GenerateRequest, request: Request):
+        scoped_settings(request, req.out, write=True)
         if req.onlySlots:
             allowed = {item["id"] for item in _catalog(cfg())}
             if not set(req.onlySlots).issubset(allowed):
                 raise HTTPException(422, "Requested slot IDs are not in the configured template pack.")
         return enqueue(request, "generate", req.model_dump())
 
-    @application.get("/api/jobs", dependencies=protected)
-    def list_jobs(request: Request, limit: int = Query(default=200, ge=1, le=1000)):
-        return api_ok([public_job(job) for job in manager(request).store.list(limit)])
+    def job_view(request: Request, job: dict) -> dict:
+        payload = job.get("payload") or {}
+        viewer = request.state.user
+        return {**public_job(job), "sellerId": payload.get("seller_id"), "outputFolder": payload.get("out", ""),
+                "canControl": viewer["role"] == "admin" or job.get("ownerId") == viewer["id"]}
 
-    @application.get("/api/jobs/{job_id}", dependencies=protected)
-    def get_job(job_id: str, request: Request):
+    def visible_job(request: Request, job_id: str) -> dict:
         job = manager(request).store.get(job_id)
+        if job and request.state.user["role"] != "admin":
+            payload = job.get("payload") or {}
+            try:
+                seller = request.app.state.sellers.scope(request.state.user["id"], payload.get("out", ""))
+                if not seller or payload.get("seller_id") != seller["id"]:
+                    job = None
+            except (AuthError, ValueError):
+                job = None
         if not job:
             raise HTTPException(404, "Job not found.")
-        return api_ok(public_job(job))
+        return job
 
-    @application.post("/api/jobs/control", dependencies=protected)
+    @application.get("/api/jobs", dependencies=workspace)
+    def list_jobs(request: Request, limit: int = Query(default=200, ge=1, le=1000), out: str | None = None):
+        admin = request.state.user["role"] == "admin"
+        if out is not None or not admin:
+            settings = scoped_settings(request, out or "")
+            records = (job for job in manager(request).store.records() if _job_in_scope(job, settings))
+        else:
+            records = manager(request).store.records()
+        # Filter before limiting; unrelated sellers cannot hide or reveal records.
+        return api_ok([job_view(request, job) for job in islice(records, limit)])
+
+    @application.get("/api/jobs/{job_id}", dependencies=workspace)
+    def get_job(job_id: str, request: Request):
+        return api_ok(job_view(request, visible_job(request, job_id)))
+
+    @application.post("/api/jobs/control", dependencies=workspace)
     def control_job(req: JobControlRequest, request: Request):
         try:
             with operation_lock:
-                result = manager(request).control(req.jobId, req.action)
+                request.state.user = request.app.state.auth.session(request.state.session_token)
+                job = visible_job(request, req.jobId)
+                if not job_view(request, job)["canControl"]:
+                    raise HTTPException(403, "Only the job owner or an administrator can control this job.")
+                # Cancellation never opens the filesystem. An administrator must
+                # be able to stop a job even when storage is missing or damaged.
+                retry_scope = None
+                if req.action != "cancel":
+                    payload = job.get("payload") or {}
+                    settings = scoped_settings(request, payload.get("out", ""), write=True)
+                    if payload.get("seller_id") and settings.seller_id != payload["seller_id"]:
+                        raise HTTPException(409, "Job seller scope no longer matches its registered folder.")
+                    retry_scope = {"out": settings.out_folder, "seller_id": settings.seller_id,
+                                   "user_id": request.state.user["id"]}
+                result = manager(request).control(req.jobId, req.action, retry_scope=retry_scope)
+                result = job_view(request, manager(request).store.get(result["id"]))
         except KeyError:
             raise HTTPException(404, "Job not found.") from None
         except JobConflict as exc:
             raise HTTPException(409, str(exc)) from None
         return api_ok(result, "Job control applied. Running operations stop or pause at their next safe checkpoint.")
 
-    @application.get("/api/watermark/jobs", dependencies=protected)
+    @application.get("/api/watermark/jobs", dependencies=workspace)
     def watermark_jobs(request: Request, out: str = ""):
-        settings = scoped_settings(out)
+        settings = scoped_settings(request, out)
         records = []
         for row in _asin_records(settings, manager(request)):
             asin = row["asin"]
@@ -910,15 +1069,16 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                                 "generatedAt": slot.get("at")})
         return api_ok(records)
 
-    @application.post("/api/watermark/clean", dependencies=protected, status_code=202)
+    @application.post("/api/watermark/clean", dependencies=workspace, status_code=202)
     def run_watermark_clean(req: ASINRequest, request: Request):
+        scoped_settings(request, req.out, write=True)
         if not cfg().get("watermark.enabled", False):
             raise HTTPException(409, "Enable and configure the watermark engine before starting cleanup.")
         return enqueue(request, "watermark", req.model_dump())
 
-    @application.get("/api/stats", dependencies=protected)
+    @application.get("/api/stats", dependencies=workspace)
     def get_stats(request: Request, out: str = ""):
-        settings = scoped_settings(out)
+        settings = scoped_settings(request, out)
         rows = _asin_records(settings, manager(request))
         total_images = failures = removed = issues = approved = rejected = pending = completed_today = 0
         today = datetime.now(timezone.utc).date().isoformat()
@@ -948,7 +1108,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         durations = []
         for job in manager(request).store.records():
             if (job["kind"] == "generate" and job.get("startedAt") and job.get("completedAt")
-                    and str((job.get("payload") or {}).get("out", "") or "") == settings.out_folder):
+                    and _job_in_scope(job, settings)):
                 durations.append(max(0, (datetime.fromisoformat(job["completedAt"]) - datetime.fromisoformat(job["startedAt"])).total_seconds()))
         return api_ok({"totalASINs": len(rows), "completedToday": completed_today,
                        "inProgress": sum(row["status"] in {"queued", "generating", "scraping", "cleaning", "paused"} for row in rows),
@@ -1139,8 +1299,12 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     @application.post("/api/settings", dependencies=protected)
     def save_settings(req: SettingsRequest, request: Request):
         with operation_lock:
+            require_admin(request.app.state.auth.session(request.state.session_token))
             if manager(request).store.active_count():
                 raise HTTPException(409, "Finish or cancel queued and active jobs before changing settings.")
+            if req.settings.output and req.settings.output.root is not None:
+                candidate = Config({"output": {"root": req.settings.output.root}}).out_root()
+                request.app.state.sellers.assert_storage(candidate)
             with _write_lock(cfg()):
                 saved = persist_settings(cfg(), req.settings, root)
                 saved.out_root().mkdir(parents=True, exist_ok=True)

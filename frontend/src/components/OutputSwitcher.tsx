@@ -8,7 +8,7 @@ import type { OutputFolders } from "../types";
 const NEW_FOLDER = "__new__";
 
 /** Choose the batch or seller folder every page reads from and writes to, or create one. */
-export function OutputSwitcher() {
+export function OutputSwitcher({ admin = true }: { admin?: boolean }) {
   const api = useApi();
   const queries = useQueryClient();
   const { output, setOutput } = useSession();
@@ -66,7 +66,7 @@ export function OutputSwitcher() {
       <select
         id="output-folder"
         value={creating ? NEW_FOLDER : output}
-        title="Batch or seller folder. Products and images are kept in output/<folder>/<ASIN>."
+        title="Select the seller or output folder for this workspace."
         onChange={(event) => {
           if (event.target.value === NEW_FOLDER) {
             setCreating(true);
@@ -76,19 +76,19 @@ export function OutputSwitcher() {
           setOutput(event.target.value);
         }}
       >
-        <option value="">
-          Default folder
+        {admin ? <option value="">
+          Default folder (admin only)
           {folders.data ? ` (${folders.data.defaultProducts})` : ""}
-        </option>
+        </option> : <option value="" disabled>Select a seller</option>}
         {details.map((folder) => (
-          <option key={folder.name} value={folder.name}>
-            {folder.name} ({folder.products})
+          <option key={folder.name} value={folder.name} disabled={folder.available === false}>
+            {folder.label || folder.name} ({folder.products}){folder.active === false ? " (archived)" : ""}{folder.available === false ? " (unavailable)" : ""}
           </option>
         ))}
-        {output && !known && <option value={output}>{output}</option>}
-        <option value={NEW_FOLDER}>New folder…</option>
+        {admin && output && !known && <option value={output}>{output}</option>}
+        {admin && <option value={NEW_FOLDER}>New folder…</option>}
       </select>
-      {creating && (
+      {admin && creating && (
         <form className="output-create" onSubmit={create}>
           <label htmlFor="output-folder-name">New folder name</label>
           <div className="row">

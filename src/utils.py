@@ -79,6 +79,19 @@ def safe_child(root: Path | str, *parts: str) -> Path:
     return child
 
 
+def direct_child(root: Path | str, name: str) -> Path:
+    """Require a literal direct child, not a symlink, junction or filesystem alias."""
+    root = Path(root).resolve()
+    path = root / name
+    if Path(name).name != name or name in {"", ".", ".."}:
+        raise ValueError("Expected a direct child directory or file.")
+    resolved = path.resolve()
+    if (path.is_symlink() or getattr(path, "is_junction", lambda: False)()
+            or resolved.parent != root or resolved.name.casefold() != name.casefold()):
+        raise ValueError("Linked or aliased workspace paths are not allowed.")
+    return path
+
+
 def atomic_write_bytes(path: Path | str, data: bytes) -> Path:
     path = Path(path)
     ensure_dir(path.parent)

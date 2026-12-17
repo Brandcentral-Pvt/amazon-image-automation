@@ -88,7 +88,7 @@ export function JobsPanel({
                   {job.asins?.join(", ") || job.asin || "No ASIN recorded"}
                 </h3>
                 <p className="muted small-text">
-                  {formatDate(job.createdAt)}
+                  {formatDate(job.createdAt)}{job.outputFolder && ` · ${job.outputFolder}`}
                   {job.currentSlot &&
                     ` · ${job.currentSlot.replaceAll("_", " ")}`}
                 </p>
@@ -124,7 +124,7 @@ export function JobsPanel({
                 </p>
               </div>
               <div className="job-actions">
-                {jobActions(job.status).map((action) => {
+                {job.canControl !== false && jobActions(job.status).map((action) => {
                   const Icon = icons[action];
                   return (
                     <button

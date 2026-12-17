@@ -3,19 +3,20 @@ import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Play } from "lucide-react";
 import { useApi, useResource, useSession } from "../context";
-import type { GeminiConnection, Settings } from "../types";
+import type { GeminiConnection, Settings, WorkspaceOptions } from "../types";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
 import { AsinInput } from "../components/AsinInput";
 import { parseAsins, SLOT_LABELS } from "../lib/api";
 import { ErrorNotice, Heading, Notice, Panel } from "../components/Common";
 import { JobsPanel } from "../components/Jobs";
 
-export function GenerationPage() {
+export function GenerationPage({ admin = true }: { admin?: boolean }) {
   const api = useApi(),
     { output } = useSession(),
     queries = useQueryClient(),
-    settings = useResource<Settings>("/api/settings"),
-    gemini = useResource<GeminiConnection>("/api/gemini/connection", 12000),
+    settings = useResource<Settings>("/api/settings", false, admin),
+    options = useResource<WorkspaceOptions>("/api/workspace/options", 15000, !admin),
+    gemini = useResource<GeminiConnection>("/api/gemini/connection", 12000, admin),
     [params] = useSearchParams();
   const [asins, setAsins] = useState(params.get("asins") || ""),
     [notes, setNotes] = useState("");
@@ -24,16 +25,20 @@ export function GenerationPage() {
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
   const [error, setError] = useState<unknown>();
-  const provider = settings.data?.generation?.provider || "gemini";
+  const provider = (admin ? settings.data?.generation?.provider : options.data?.provider) || "gemini";
   const providerLabel = provider === "chatgpt" ? "ChatGPT" : "Gemini";
   // Either provider needs its signed-in editor verified in the saved Chrome.
   const providerUnavailable = Boolean(
-    gemini.data && typeof gemini.data.state === "string" && gemini.data.state !== "ready",
+    admin && gemini.data && typeof gemini.data.state === "string" && gemini.data.state !== "ready",
   );
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError(null);
     setMessage("");
+    if (!admin && (!options.data || options.error)) {
+      setError(new Error("Unable to verify the assigned seller workspace."));
+      return;
+    }
     if (providerUnavailable) {
       setError(new Error(`Connect ${providerLabel} and verify its prompt editor before starting generation.`));
       return;
@@ -77,8 +82,9 @@ export function GenerationPage() {
         title="Build the product image set"
         description="Use scraped references. Completed images are reused unless you choose to replace them."
       />
-      <GeminiConnectionPanel compact provider={provider} />
-      {provider === "chatgpt" && (
+      {admin ? <GeminiConnectionPanel compact provider={provider} /> : <Notice>Generation uses the server's shared provider session. Jobs are processed one at a time; contact your administrator if the provider is disconnected.</Notice>}
+      {!admin && <ErrorNotice error={options.error} />}
+      {admin && provider === "chatgpt" && (
         <Notice>
           ChatGPT website mode requires chatgpt.com to be signed in within the
           Chrome profile attached to the local CDP session. Browser reachability
@@ -153,13 +159,13 @@ export function GenerationPage() {
           {message && <Notice success>{message}</Notice>}
           <div className="form-footer">
             <p className="muted small-text">
-              {providerUnavailable
+              {!admin ? "The central server processes seller jobs in its queue." : providerUnavailable
                 ? `Connect ${providerLabel} above before queueing images. Your ${provider === "chatgpt" ? "ChatGPT" : "Google"} session stays in the saved Chrome profile.`
                 : provider === "chatgpt"
                   ? "Generation uses the signed-in ChatGPT website in the saved Chrome profile. Keep Chrome open while jobs run."
                   : "Generation uses your saved Gemini Chrome profile. Keep Chrome open while jobs run."}
             </p>
-            <button className="button primary" type="submit" disabled={busy || providerUnavailable}>
+            <button className="button primary" type="submit" disabled={busy || providerUnavailable || (!admin && (!options.data || Boolean(options.error)))}>
               <Play size={16} />
               {busy ? "Queueing..." : "Queue image generation"}
             </button>

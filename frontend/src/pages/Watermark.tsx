@@ -3,7 +3,7 @@ import { Link } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { useApi, useResource, useSession } from "../context";
 import { formatDate, parseAsins } from "../lib/api";
-import type { WatermarkRow, Health } from "../types";
+import type { WatermarkRow, Health, WorkspaceOptions } from "../types";
 import {
   Badge,
   Empty,
@@ -17,12 +17,13 @@ import {
 import { JobsPanel } from "../components/Jobs";
 import { AsinInput } from "../components/AsinInput";
 
-export function WatermarkPage() {
+export function WatermarkPage({ admin = true }: { admin?: boolean }) {
   const api = useApi(),
     { output } = useSession(),
     queries = useQueryClient();
   const results = useResource<WatermarkRow[]>("/api/watermark/jobs", 10000),
-    health = useResource<Health>("/api/health");
+    health = useResource<Health>("/api/health", false, admin),
+    options = useResource<WorkspaceOptions>("/api/workspace/options", 15000, !admin);
   const [asins, setAsins] = useState(""),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
@@ -70,11 +71,11 @@ export function WatermarkPage() {
         action={health.data && <Badge status={health.data.watermark.status} />}
       >
         <p className="muted">
-          {health.data?.watermark.detail ||
-            "Engine availability has not been checked."}{" "}
-          <Link to="/settings">Configure engine</Link>
+          {admin ? (health.data?.watermark.detail || "Engine availability has not been checked.") :
+            options.data?.watermarkEnabled ? "Cleanup is enabled by your administrator." : "Cleanup is not available for this workspace."}{" "}
+          {admin && <Link to="/settings">Configure engine</Link>}
         </p>
-        <ErrorNotice error={health.error} />
+        <ErrorNotice error={admin ? health.error : options.error} />
         <form onSubmit={submit} className="asin-add">
           <AsinInput
             label="ASINs"
@@ -86,7 +87,7 @@ export function WatermarkPage() {
           <button
             className="button primary"
             disabled={
-              busy ||
+              busy || (!admin && (!options.data?.watermarkEnabled || Boolean(options.error))) ||
               health.data?.watermark.status === "disabled" ||
               health.data?.watermark.status === "unavailable"
             }

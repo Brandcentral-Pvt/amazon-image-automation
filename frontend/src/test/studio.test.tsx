@@ -124,11 +124,11 @@ it("lists output folders, switches between them and creates a new one", async ()
   );
   const select = screen.getByLabelText("Output folder");
   expect(await screen.findByRole("option", { name: "seller-a (2)" })).toBeInTheDocument();
-  expect(screen.getByRole("option", { name: "Default folder (4)" })).toBeInTheDocument();
+  expect(screen.getByRole("option", { name: "Default folder (admin only) (4)" })).toBeInTheDocument();
 
   await user.selectOptions(select, "seller-a");
   expect(screen.getByTestId("current-output")).toHaveTextContent("seller-a");
-  expect(localStorage.getItem(OUTPUT_KEY)).toBe("seller-a");
+  expect(sessionStorage.getItem(OUTPUT_KEY)).toBe("seller-a");
 
   await user.selectOptions(select, "New folder…");
   const name = screen.getByLabelText("New folder name");
@@ -155,7 +155,7 @@ it("lists output folders, switches between them and creates a new one", async ()
 });
 
 it("downloads the selected products' images as one ZIP from the current folder", async () => {
-  localStorage.setItem(OUTPUT_KEY, "seller-a");
+  sessionStorage.setItem(OUTPUT_KEY, "seller-a");
   const requests: { path: string; body: unknown }[] = [];
   vi.stubGlobal("fetch", vi.fn((path: string, init: RequestInit = {}) => {
     requests.push({ path, body: init.body ? JSON.parse(String(init.body)) : null });
