@@ -5,9 +5,16 @@ export const OUTPUT_KEY = "image-studio.output.v1";
 const OUTPUT_FOLDER = /^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/;
 const dashboardLocation =
   typeof window !== "undefined" ? window.location : undefined;
-export const DEFAULT_API_URL =
-  import.meta.env.VITE_API_URL ||
-  `${dashboardLocation?.protocol || "http:"}//${dashboardLocation?.hostname || "127.0.0.1"}:8000`;
+export function defaultApiUrl(
+  location: Pick<Location, "origin" | "protocol" | "hostname"> | undefined,
+  configured?: string,
+): string {
+  if (configured && configured !== "same-origin") return configured;
+  if (location && (configured === "same-origin" || location.protocol === "https:"))
+    return location.origin;
+  return `${location?.protocol || "http:"}//${location?.hostname || "127.0.0.1"}:8000`;
+}
+export const DEFAULT_API_URL = defaultApiUrl(dashboardLocation, import.meta.env.VITE_API_URL);
 
 export class ApiError extends Error {
   constructor(

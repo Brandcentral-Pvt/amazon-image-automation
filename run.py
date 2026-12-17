@@ -7,6 +7,7 @@
   python run.py clean   --asins asins.txt   # watermark-clean already-generated images
   python run.py all     --asins asins.txt   # full pipeline
   python run.py one     --asin B0XXXXXXXX   # single ASIN, full pipeline
+  python run.py serve --lan-ip 192.168.0.226  # secure LAN dashboard and API
   python run.py probe [--interactive]       # dump Gemini page diagnostics (fix selectors from data)
 
 Handy flags: --dry-run (prompts only, no Gemini calls) --headed (watch the browser)
@@ -411,6 +412,21 @@ def cmd_api(args) -> int:
     return 0
 
 
+def cmd_serve(args) -> int:
+    """Serve the production workspace through a private, verified HTTPS gateway."""
+    from src.lan import LanSettings, serve_lan
+
+    if args.out or args.headed or args.dry_run or args.force or args.limit or args.notes or args.asins or args.asin:
+        raise ValueError("The serve command uses saved server configuration, not generation flags.")
+    cfg = _config(args)
+    settings = LanSettings(
+        args.lan_ip,
+        args.https_port,
+        args.api_port if args.api_port is not None else int(cfg.get("api.port", 8000)),
+    )
+    return serve_lan(cfg, settings, caddy_executable=args.caddy)
+
+
 def cmd_dashboard(args) -> int:
     """Start the frontend dashboard development server.
 
@@ -574,6 +590,13 @@ def build_parser() -> argparse.ArgumentParser:
     api_sp.add_argument("--host", default=None, help="bind address (default: api.host or 127.0.0.1; use 0.0.0.0 for LAN)")
     api_sp.add_argument("--port", type=int, default=None, help="API server port (default: api.port or 8000)")
 
+    serve_sp = sub.add_parser("serve", help="build and serve the workspace over trusted private-LAN HTTPS")
+    serve_sp.add_argument("--config", default=argparse.SUPPRESS, help="path to configuration YAML")
+    serve_sp.add_argument("--lan-ip", required=True, help="confirmed private IPv4 address of this computer")
+    serve_sp.add_argument("--https-port", type=int, default=8443, help="HTTPS gateway port (default: 8443)")
+    serve_sp.add_argument("--api-port", type=int, default=None, help="loopback API port (default: api.port or 8000)")
+    serve_sp.add_argument("--caddy", default=None, help="path to Caddy 2 executable (default: locate caddy on PATH)")
+
     dashboard_sp = sub.add_parser("dashboard", help="start the frontend dashboard dev server")
     _common(dashboard_sp)
     dashboard_sp.add_argument("--host", default=None, help="bind address (default: dashboard.host or 127.0.0.1; use 0.0.0.0 for LAN)")
@@ -619,6 +642,8 @@ def main(argv: list[str] | None = None) -> int:
             return cmd_auto(args)
         if args.cmd == "api":
             return cmd_api(args)
+        if args.cmd == "serve":
+            return cmd_serve(args)
         if args.cmd == "dashboard":
             return cmd_dashboard(args)
     except KeyboardInterrupt:

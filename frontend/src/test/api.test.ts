@@ -1,4 +1,5 @@
 import {
+  defaultApiUrl,
   ApiClient,
   ApiError,
   CONNECTION_KEY,
@@ -126,5 +127,20 @@ describe("connection and input validation", () => {
         "b012345678, https://www.amazon.in/dp/B012345678?x=1\nhttps://www.amazon.com/gp/product/B087654321 bad-value",
       ),
     ).toEqual({ asins: ["B012345678", "B087654321"], invalid: ["bad-value"] });
+  });
+});
+
+describe("secure same-origin deployment", () => {
+  it("uses the current HTTPS origin for LAN and localhost without adding port 8000", () => {
+    expect(defaultApiUrl(new URL("https://192.168.0.226:8443/"), "same-origin"))
+      .toBe("https://192.168.0.226:8443");
+    expect(defaultApiUrl(new URL("https://127.0.0.1:8443/"), "same-origin"))
+      .toBe("https://127.0.0.1:8443");
+    expect(defaultApiUrl(new URL("https://192.168.0.226:8443/")))
+      .toBe("https://192.168.0.226:8443");
+    expect(defaultApiUrl(new URL("http://127.0.0.1:5173/")))
+      .toBe("http://127.0.0.1:8000");
+    expect(defaultApiUrl(new URL("http://127.0.0.1:5173/"), "http://127.0.0.1:9000"))
+      .toBe("http://127.0.0.1:9000");
   });
 });

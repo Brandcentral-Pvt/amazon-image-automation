@@ -25,9 +25,13 @@ Open the printed Vite URL, normally http://127.0.0.1:5173. Connect to
 http://127.0.0.1:8000 with your individual dashboard username and password.
 First create an administrator on the backend host using
 `python -m src.auth create-admin`. The previous shared token no longer works.
-Remote sign-in requires a trusted HTTPS deployment; see the root README.
+Remote sign-in requires a trusted HTTPS deployment. Use the repository's
+`python run.py serve --lan-ip <host-private-ip>` command from the root directory
+for the production HTTPS dashboard and loopback API; see the root README
+for the prerequisite Caddy installation and certificate trust procedure.
 
-`VITE_API_URL` can set the initial API address. Users can also enter the address
+`VITE_API_URL` can set the initial API address. Set it to `same-origin` for a
+custom same-origin production build; HTTPS dashboards default to same-origin. Users can also enter the address
 on the connection screen. The backend must allow the dashboard origin. Vite has
 an `/api` development proxy for same-origin deployments; the default connection
 uses the explicit local API address. API image routes are fetched as authenticated

@@ -28,8 +28,16 @@ jobs:
         run: python -m compileall -q src run.py bot.py
       - name: Check imports and undefined names
         run: python -m pyflakes src run.py bot.py
+      - name: Install Caddy for HTTPS integration (Linux)
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends caddy
+          caddy version
       - name: Run offline regression suite
         run: python -m pytest -q
+        env:
+          AMZ_REQUIRE_CADDY: ${{ runner.os == 'Linux' && '1' || '0' }}
   frontend:
     runs-on: ubuntu-latest
     defaults:

@@ -217,7 +217,8 @@ spapi:
 
 # Local administrator bootstrap: python -m src.auth create-admin
 # Individual sessions replace the former shared API token.
-# Remote access requires a trusted HTTPS reverse proxy; keep the backend loopback-only.
+# Remote access requires trusted HTTPS. Use python run.py serve --lan-ip <host-ip>.
+# Keep the backend loopback-only; see README for Caddy and certificate setup.
 api:
   host: 127.0.0.1
   port: 8000
