@@ -51,7 +51,7 @@ if (!blocks.length) return [];
 const out = [];
 for (const img of blocks[blocks.length - 1].querySelectorAll('img')) {
   const src = img.currentSrc || img.src || '';
-  if (!img.complete || img.naturalWidth < 200 || img.naturalHeight < 200 || !src || src.startsWith('blob:')) continue;
+  if (!img.complete || img.naturalWidth < 200 || img.naturalHeight < 200 || !src) continue;
   let b64 = '';
   try {
     const response = await fetch(src, {credentials: 'include'});
@@ -1572,7 +1572,7 @@ class GeminiWeb:
         return out
 
     def download_via_button(self, dest: Path) -> Path | None:
-        """Open the new generated image and use Gemini's native download."""
+        """Open the new image overflow menu and use Gemini's native download."""
         sources = set(self._new_generated_sources())
         if not sources:
             return None
@@ -1586,22 +1586,49 @@ class GeminiWeb:
         if img is None:
             return None
         selector = self._sel("download_button", 'button[aria-label*="Download" i]')
-        selector += ', button[title*="Download" i]'
+        selector += ', button[title*="Download" i], a[download]'
         candidate = dest.parent / f".tmp_download_{uuid.uuid4().hex}"
         opened = False
+        opened_menu = False
         try:
             self.page.bring_to_front()
             img.scroll_into_view_if_needed(timeout=5000)
-            img.click(timeout=10000)
+            # Current Gemini puts Download in this image's overflow menu. The
+            # popup is attached to document.body, outside the response element.
+            owner = img.locator("xpath=ancestor::generated-image[1]")
+            menu = owner.locator("generated-image-overflow-menu gem-icon-button")
+            if menu.count():
+                trigger = menu.first
+                trigger.scroll_into_view_if_needed(timeout=5000)
+                trigger.click(timeout=10000)
+                opened_menu = True
+            else:
+                # Older Gemini layouts expose Download in the image preview.
+                img.click(timeout=10000)
             opened = True
-            # Preview controls can be outside model-response. Require a visible
-            # enabled control after opening the specific new image.
-            buttons = self.page.locator(selector)
+            # Download may be a menuitem with visible text but no aria-label.
+            buttons = self.page.locator(selector).or_(
+                self.page.get_by_role("button", name=re.compile(r"\bdownload\b", re.I))
+            ).or_(
+                self.page.get_by_role("menuitem", name=re.compile(r"\bdownload\b", re.I))
+            )
             deadline = time.monotonic() + 15
             button = None
             while time.monotonic() < deadline:
                 visible = [buttons.nth(i) for i in range(buttons.count())
                            if buttons.nth(i).is_visible() and buttons.nth(i).is_enabled()]
+                # Prefer controls in the popup/dialog just opened for this image.
+                # Never pick arbitrarily between unrelated page-level downloads.
+                scoped = []
+                for control in visible:
+                    try:
+                        if control.evaluate("el => !!el.closest('[role=\"menu\"], [role=\"dialog\"], .mat-mdc-menu-panel')"):
+                            scoped.append(control)
+                    except Exception:  # noqa: BLE001
+                        continue
+                if scoped:
+                    button = scoped[0]
+                    break
                 if len(visible) == 1:
                     button = visible[0]
                     break
@@ -1622,7 +1649,12 @@ class GeminiWeb:
         finally:
             self._expecting_download = False
             candidate.unlink(missing_ok=True)
-            if opened:
+            if opened_menu:
+                try:
+                    self.page.keyboard.press("Escape")
+                except Exception:  # noqa: BLE001
+                    pass
+            elif opened:
                 self._dismiss_lightbox()
 
     def dump_diagnostics(self, tag: str = "probe") -> dict[str, Any]:
