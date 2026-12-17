@@ -626,3 +626,23 @@ def test_plan_continuation_preserves_model_and_approved_outputs(pipeline_config,
     assert Pipeline(pipeline_config, force=True).generate([ASIN], extra_notes="new set")["slots_ok"] == 8
     assert driver.plans == 2
     assert pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]["review_status"] == "pending"
+
+
+def test_cancelled_explicit_replacement_does_not_adopt_old_file_as_new(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    driver = ParallelGenerator(pipeline_config)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    pipe = Pipeline(pipeline_config)
+    assert pipe.generate([ASIN], only_slots=SLOT_IDS[:2])["slots_ok"] == 2
+    original = pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]["file_sha256"]
+    driver.cancel_after_start = True
+    with pytest.raises(PipelineCancelled):
+        Pipeline(pipeline_config, force=True).generate([ASIN], only_slots=[SLOT_IDS[0]],
+                                                       extra_notes="correct lighting")
+    slot = pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]
+    assert slot["status"] == "pending" and slot["needs_regeneration"]
+    driver.cancel_after_start = False
+    assert pipe.generate([ASIN], only_slots=[SLOT_IDS[0]])["slots_ok"] == 1
+    slot = pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]
+    assert slot["file_sha256"] != original
+    assert "needs_regeneration" not in slot

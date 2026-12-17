@@ -355,8 +355,10 @@ class Pipeline:
             # Phase 2 bundles predate source/contract metadata. Prove the
             # migration against at least one previously generated slot digest.
             valid = manifest.get("source_digest") == source and any(
-                manifest["slots"].get(item["slot_id"], {}).get("generation_digest")
-                == compute_input_digest(self.cfg, item, hashes, include_watermark=False)
+                (manifest["slots"].get(item["slot_id"], {}).get("generation_digest")
+                 == compute_input_digest(self.cfg, item, hashes, include_watermark=False)
+                 or manifest["slots"].get(item["slot_id"], {}).get("input_digest")
+                 == compute_input_digest(self.cfg, item, hashes))
                 for item in items)
         elif valid:
             valid = doc.get("source_digest") == source and doc.get("contract_digest") == contract
@@ -468,7 +470,7 @@ class Pipeline:
             force_this = self.force and sid in selected
             check = None
             valid = False
-            if destination.is_file() and not force_this:
+            if destination.is_file() and not force_this and not previous.get("needs_regeneration"):
                 check = self._gate(destination, reference_hashes, seen)
                 if check["ok"]:
                     recorded_sha = previous.get("file_sha256")
@@ -498,6 +500,11 @@ class Pipeline:
                                      "review_status": "pending", "input_digest": item["input_digest"],
                                      "generation_digest": item["generation_digest"],
                                      "file": f"generated/{item['target_file']}"}
+            # Keep a durable marker for an invalidated on-disk output. If
+            # replacement is cancelled before download, a retry must not
+            # accidentally accept the old pixels under the new prompt digest.
+            if force_this or previous.get("needs_regeneration") or destination.is_file():
+                manifest["slots"][sid]["needs_regeneration"] = True
             if sid in selected:
                 pending.append(item)
         state = {"anchor": self._identity_anchor(manifest, asin, product),
@@ -559,6 +566,7 @@ class Pipeline:
                       watermark=watermark, attempts=attempt, at=utc_now(), review_status="pending")
         record.pop("error", None)
         record.pop("review", None)
+        record.pop("needs_regeneration", None)
         seen.add(check["fingerprint"])
         accepted.append(saved)
         if (state is not None and state.get("model_required") and state.get("anchor") is None
