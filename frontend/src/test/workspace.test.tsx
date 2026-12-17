@@ -535,6 +535,7 @@ it("creates a named employee using the admin users API and refreshes the list", 
   const sent: unknown[] = [];
   vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
     if (url.endsWith("/api/users/audit")) return reply([]);
+    if (url.endsWith("/api/workers")) return reply({mode:"shared",maxWorkers:1,tabBudget:8,profiles:[]});
     if (url.endsWith("/api/users") && init.method === "POST") {
       const payload = JSON.parse(String(init.body));
       sent.push(payload);
@@ -619,4 +620,24 @@ it("registers a seller and assigns an active employee from seller management", a
   await user.click(screen.getByRole("button",{name:"Create seller"}));
   await waitFor(() => expect(posts).toEqual([{name:"Brand One",folder:"seller-brand-one",employeeIds:["employee1"],adoptExisting:false}]));
   expect(await screen.findByText("Brand One")).toBeInTheDocument();
+});
+
+
+it("shows assigned dedicated browsers in user management and sends the selected user action", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (url: string, init: RequestInit) => {
+    const path = new URL(url).pathname;
+    if (path === "/api/workers") return reply({mode:"dedicated",maxWorkers:3,tabBudget:8,
+      profiles:[{userId:"employee1",username:"operator",name:"Operator One",active:true,assigned:true,
+        state:"disconnected",detail:"Start the saved browser",port:9301,profileSaved:true}]});
+    if (path === "/api/workers/employee1/start" && init.method === "POST") {
+      calls.push(path); return reply({state:"browser_ready"});
+    }
+    if (path === "/api/users/audit") return reply([]);
+    return reply([admin]);
+  }));
+  mount(<UsersPage current={admin as User}/>);
+  await screen.findByText("Port 9301: disconnected");
+  await userEvent.click(screen.getByRole("button",{name:"Start saved session"}));
+  await waitFor(() => expect(calls).toEqual(["/api/workers/employee1/start"]));
 });

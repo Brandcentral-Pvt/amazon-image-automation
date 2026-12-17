@@ -352,6 +352,8 @@ def launch_gemini_context(pw, cfg: Config, headless: bool = True):
     mode = str(cfg.get("gemini.browser_mode", "existing")).strip().lower()
     if mode == "existing":
         endpoint = _gemini_cdp_endpoint(cfg)
+        from .worker_profiles import assert_worker_browser
+        assert_worker_browser(cfg)
         try:
             browser = pw.chromium.connect_over_cdp(endpoint, timeout=10000)
         except Exception as exc:

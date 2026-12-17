@@ -13,7 +13,7 @@ from .downloader import download_base_images
 from .models import ProductData
 from .product_brief import BRIEF_VERSION, product_brief
 from .prompt_gallery import GALLERY_VERSION, SLOT_IDS
-from .prompts import PROMPT_VERSION, build_bundle
+from .prompts import PROMPT_VERSION, build_bundle, save_prompt_bundle
 from .tracker import build_tracker
 from .utils import (aspect_targets, atomic_write_bytes, ensure_dir, human_delay,
                     image_fingerprint, iter_real_files, log, operation_lock,
@@ -274,13 +274,14 @@ class Pipeline:
                 path = safe_child(self.asin_dir(asin), slot.get("file", ""))
             except (TypeError, ValueError):
                 continue
-            if path.is_file():
+            if (path.is_file() and slot.get("file_sha256")
+                    and sha256_file(path) == slot["file_sha256"]):
                 return {"slot_id": sid, "path": path, "file": slot.get("file", ""),
                         "sha256": slot.get("file_sha256")}
         return None
 
     def _ensure_plan(self, asin: str, product: ProductData, refs: list[Path],
-                     extra_notes: str) -> dict[str, Any] | None:
+                     extra_notes: str, *, refresh: bool = False) -> dict[str, Any] | None:
         """Return a current selected-provider plan, creating one only when inputs changed."""
         planning_enabled = self.cfg.get("studio.ai_planning",
                                         self.cfg.get("studio.gemini_planning", True))
@@ -293,7 +294,7 @@ class Pipeline:
                                             extra_notes, provider=provider)
         path = planning.plan_path(self.asin_dir(asin), provider=provider)
         cached = planning.load_plan(path, asin, digest, provider=provider)
-        if cached:
+        if cached and not refresh:
             log.info("%s: reusing %s prompt plan", asin, provider.capitalize())
             return cached
         driver_class = get_driver(self.cfg)
@@ -329,6 +330,57 @@ class Pipeline:
         self._event("planning_complete", asin=asin, provider=provider)
         return plan
 
+    def _planned_bundle(self, asin: str, product: ProductData, refs: list[Path],
+                        selected: list[str], extra_notes: str) -> list[dict]:
+        """Keep exact saved prompts for a continuation, even if notes differ.
+
+        Changed source facts, references or generation settings are not a
+        continuation. Replacing the full set explicitly starts a fresh plan.
+        """
+        adir = self.asin_dir(asin)
+        manifest = self.load_manifest(asin)
+        hashes = [image_fingerprint(p) for p in refs]
+        source = compute_source_digest(product, hashes)
+        contract = compute_input_digest(self.cfg, {"prompt": ""}, hashes, include_watermark=False)
+        doc = read_json(safe_child(adir, "prompts", "prompts.json"), {}) or {}
+        items = doc.get("slots", []) if isinstance(doc, dict) else []
+        valid = (isinstance(items, list) and len(items) == len(SLOT_IDS)
+                 and all(isinstance(item, dict) and item.get("slot_id") == sid
+                         and item.get("order") == i and item.get("target_file") == f"{sid}.png"
+                         and isinstance(item.get("prompt"), str) and item["prompt"].strip()
+                         for i, (sid, item) in enumerate(zip(SLOT_IDS, items), 1))
+                 and doc.get("asin") == asin and doc.get("provider") == provider_name(self.cfg)
+                 and doc.get("version") == PROMPT_VERSION)
+        if valid and doc.get("source_digest") is None:
+            # Phase 2 bundles predate source/contract metadata. Prove the
+            # migration against at least one previously generated slot digest.
+            valid = manifest.get("source_digest") == source and any(
+                manifest["slots"].get(item["slot_id"], {}).get("generation_digest")
+                == compute_input_digest(self.cfg, item, hashes, include_watermark=False)
+                for item in items)
+        elif valid:
+            valid = doc.get("source_digest") == source and doc.get("contract_digest") == contract
+        refresh = self.force and set(selected) == set(SLOT_IDS) and not self.dry_run
+        if valid and not refresh:
+            # Corrections are explicit only for selected replacements. Preserve
+            # the base casting, background and every unselected prompt digest.
+            if self.force and not self.dry_run and extra_notes.strip():
+                marker = "\n\nSELECTED PANEL CORRECTION: "
+                for item in items:
+                    if item["slot_id"] in selected:
+                        base = item.get("base_prompt", item["prompt"])
+                        item.update(base_prompt=base, prompt=base + marker + extra_notes.strip()
+                                    + "\nPreserve the established model identity and product fidelity.")
+                doc.update(source_digest=source, contract_digest=contract, slots=items)
+                save_prompt_bundle(safe_child(adir, "prompts"), doc)
+            log.info("%s: reusing saved creative plan and prompts", asin)
+            self._event("planning_reused", asin=asin, provider=provider_name(self.cfg))
+            return items
+        plan = self._ensure_plan(asin, product, refs, extra_notes, refresh=refresh)
+        bundle, _ = build_bundle(product, adir, self.cfg, extra_notes=extra_notes, plan=plan,
+                                 source_digest=source, contract_digest=contract)
+        return bundle
+
     def generate(self, asins: list[str], only_slots: list[str] | None = None,
                  extra_notes: str = "", user_id: str | None = None) -> dict[str, Any]:
         asins = self._asins(asins)
@@ -356,9 +408,7 @@ class Pipeline:
                     if product.scrape_status != "ok":
                         raise ValueError(product.scrape_error or "The current product scrape was unsuccessful")
                     refs = self._reference_files(asin)
-                    plan = self._ensure_plan(asin, product, refs, extra_notes)
-                    bundle, _ = build_bundle(product, self.asin_dir(asin), self.cfg,
-                                             extra_notes=extra_notes, plan=plan)
+                    bundle = self._planned_bundle(asin, product, refs, selected, extra_notes)
                     prepared = True
                     if self.dry_run:
                         manifest = self.load_manifest(asin)
@@ -581,7 +631,7 @@ class Pipeline:
             provider = provider_name(self.cfg)
             anchor_first = bool(self.cfg.get(f"{provider}.parallel_anchor_first", True))
             anchor_index = None
-            if anchor_first and len(pending) > 1:
+            if anchor_first and len(pending) > 1 and state["anchor"] is None:
                 anchor_index = next((i for i, item in enumerate(pending)
                                      if item["slot_id"] == SLOT_IDS[0]), None)
                 if anchor_index is None and state["model_required"] and state["anchor"] is None:

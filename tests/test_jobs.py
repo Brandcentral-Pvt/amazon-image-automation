@@ -210,3 +210,54 @@ def test_cancelled_scrape_never_schedules_generation(tmp_path):
                           {"asins": ["B012345678"]})
     assert result["childJobId"] is None
     assert len(store.list()) == 1
+
+
+def test_parallel_workers_isolate_owner_seller_and_cancel(tmp_path):
+    entered = set()
+    guard = threading.Lock()
+    release = threading.Event()
+
+    def execute(kind, payload, event, checkpoint):
+        with guard:
+            entered.add(payload["asins"][0])
+        while not release.wait(.01):
+            checkpoint()
+        checkpoint()
+        return {"ok": 1}
+
+    manager = JobManager(tmp_path / "jobs.sqlite3", execute, max_workers=3)
+    a = manager.enqueue("generate", {"asins": ["A"], "out": "seller-a", "user_id": "u1"})
+    same_user = manager.enqueue("generate", {"asins": ["B"], "out": "seller-b", "user_id": "u1"})
+    same_seller = manager.enqueue("generate", {"asins": ["C"], "out": "SELLER-A", "user_id": "u2"})
+    independent = manager.enqueue("generate", {"asins": ["D"], "out": "seller-d", "user_id": "u3"})
+    manager.start()
+    try:
+        wait_until(lambda: entered == {"A", "D"})
+        assert manager.store.get(same_user["id"])["status"] == "queued"
+        assert manager.store.get(same_seller["id"])["status"] == "queued"
+        manager.control(a["id"], "pause")
+        wait_until(lambda: manager.store.get(a["id"])["status"] == "paused")
+        assert manager.store.get(same_user["id"])["status"] == "queued"
+        manager.control(a["id"], "cancel")
+        wait_until(lambda: manager.store.get(a["id"])["status"] == "cancelled")
+        wait_until(lambda: {"B", "C"}.issubset(entered))
+        assert manager.store.get(independent["id"])["status"] == "running"
+        release.set()
+        wait_until(lambda: manager.store.get(independent["id"])["status"] == "completed")
+    finally:
+        release.set()
+        manager.stop()
+
+
+def test_scrapers_and_default_workspace_are_exclusive(tmp_path):
+    store = JobStore(tmp_path / "jobs.sqlite3")
+    scrape = store.create("scrape", {"out": "seller-a", "user_id": "u1"})
+    waiting = store.create("scrape", {"out": "seller-b", "user_id": "u2"})
+    legacy = store.create("generate", {"out": "", "user_id": "u3"})
+    other = store.create("generate", {"out": "seller-c", "user_id": "u4"})
+    assert store.claim()["id"] == scrape["id"]
+    assert store.claim()["id"] == other["id"]
+    assert store.claim() is None
+    store.mutate(scrape["id"], lambda row: row.update(status="completed"))
+    assert store.claim()["id"] == waiting["id"]
+    assert store.get(legacy["id"])["status"] == "queued"

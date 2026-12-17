@@ -15,7 +15,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
     { output } = useSession(),
     queries = useQueryClient(),
     settings = useResource<Settings>("/api/settings", false, admin),
-    options = useResource<WorkspaceOptions>("/api/workspace/options", 15000, !admin),
+    options = useResource<WorkspaceOptions>("/api/workspace/options", 15000),
     gemini = useResource<GeminiConnection>("/api/gemini/connection", 12000, admin),
     [params] = useSearchParams();
   const [asins, setAsins] = useState(params.get("asins") || ""),
@@ -28,9 +28,10 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
   const provider = (admin ? settings.data?.generation?.provider : options.data?.provider) || "gemini";
   const providerLabel = provider === "chatgpt" ? "ChatGPT" : "Gemini";
   // Either provider needs its signed-in editor verified in the saved Chrome.
-  const providerUnavailable = Boolean(
-    admin && gemini.data && typeof gemini.data.state === "string" && gemini.data.state !== "ready",
-  );
+  const dedicated = options.data?.workerMode === "dedicated" || gemini.data?.browserMode === "dedicated";
+  const providerUnavailable = dedicated
+    ? options.data?.workerAssigned !== true
+    : Boolean(admin && gemini.data && typeof gemini.data.state === "string" && gemini.data.state !== "ready");
   async function submit(event: FormEvent) {
     event.preventDefault();
     setError(null);
@@ -40,7 +41,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
       return;
     }
     if (providerUnavailable) {
-      setError(new Error(`Connect ${providerLabel} and verify its prompt editor before starting generation.`));
+      setError(new Error(dedicated ? "Ask an administrator to assign your dedicated generation browser." : `Connect ${providerLabel} and verify its prompt editor before starting generation.`));
       return;
     }
     const parsed = parseAsins(asins);
@@ -82,7 +83,10 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
         title="Build the product image set"
         description="Use scraped references. Completed images are reused unless you choose to replace them."
       />
-      {admin ? <GeminiConnectionPanel compact provider={provider} /> : <Notice>Generation uses the server's shared provider session. Jobs are processed one at a time; contact your administrator if the provider is disconnected.</Notice>}
+      {dedicated ? <Notice>{options.data?.workerAssigned
+        ? `Your dedicated provider browser is assigned. Up to ${options.data.maxWorkers ?? 1} users can work concurrently on different sellers. Contact an administrator if your browser needs sign-in.`
+        : "No dedicated generation browser is assigned to your account. Contact your administrator."}</Notice>
+        : admin ? <GeminiConnectionPanel compact provider={provider} /> : <Notice>Generation uses the server's shared provider session. Jobs are processed one at a time; contact your administrator if the provider is disconnected.</Notice>}
       {!admin && <ErrorNotice error={options.error} />}
       {admin && provider === "chatgpt" && (
         <Notice>
@@ -111,7 +115,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
                 placeholder="Describe styling, backgrounds, or corrections without changing product details"
               />
               <span className="field-help">
-                These notes are appended to the image prompts.
+                Notes apply to fresh plans and selected replacements. Continuing an existing set uses its saved plan and identity.
               </span>
             </label>
           </div>
@@ -152,14 +156,14 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
           {force && (
             <p className="small-text error-text">
               Selected existing outputs will be replaced by newly generated
-              results. Review the new images again.
+              results. Review the new images again. Replacing all eight creates a fresh plan; replacing selected images keeps the plan and identity where available, and applies notes only to those images.
             </p>
           )}
           <ErrorNotice error={error} />
           {message && <Notice success>{message}</Notice>}
           <div className="form-footer">
             <p className="muted small-text">
-              {!admin ? "The central server processes seller jobs in its queue." : providerUnavailable
+              {dedicated ? "Your assigned Chrome profile processes your jobs. Keep its server window open." : !admin ? "The central server processes seller jobs in its queue." : providerUnavailable
                 ? `Connect ${providerLabel} above before queueing images. Your ${provider === "chatgpt" ? "ChatGPT" : "Google"} session stays in the saved Chrome profile.`
                 : provider === "chatgpt"
                   ? "Generation uses the signed-in ChatGPT website in the saved Chrome profile. Keep Chrome open while jobs run."

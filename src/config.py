@@ -101,6 +101,8 @@ class Config:
                 f"config.yaml is missing required fields: {joined}. "
                 f"Copy config.example.yaml -> config.yaml and fill them in."
             )
+        from .worker_profiles import validate_worker_settings
+        validate_worker_settings(self)
         provider = str(self.get("generation.provider", "gemini")).strip().lower()
         if provider not in {"gemini", "chatgpt"}:
             raise ConfigError("generation.provider must be gemini or chatgpt.")

@@ -68,6 +68,12 @@ export function GeminiConnectionPanel({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [connected, status?.state]);
 
+  if (status?.browserMode === "dedicated") return (
+    <Panel title="Dedicated generation browsers">
+      <p>Manage separate provider profiles from User management.</p>
+      <Link className="button secondary" to="/users">Open User management</Link>
+    </Panel>
+  );
   return (
     <Panel className={compact ? "gemini-connection compact" : "gemini-connection"} title={`${label} connection`}>
       {result.isPending ? (
