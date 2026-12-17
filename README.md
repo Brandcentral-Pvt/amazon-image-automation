@@ -339,7 +339,46 @@ The user database defaults to `data/auth.sqlite3` (override with `api.auth_db`).
 
 Remote clients require HTTPS. The API rejects password and session traffic over non-loopback HTTP, even on a trusted LAN. Do not expose the Vite development server, Python listener or Chrome CDP endpoint to employees or to the public internet.
 
-For the central Windows host, use a trusted TLS reverse proxy serving the built frontend and forwarding `/api/*` to the loopback API at `http://127.0.0.1:8000`. Set `VITE_API_URL` to the HTTPS dashboard origin before building with `npm run build`. Configure the proxy to replace untrusted forwarded headers, forward the real client address and HTTPS scheme, and serve `index.html` for SPA routes. Keep Uvicorn's trusted forwarded-proxy list restricted to the local proxy; never trust arbitrary client IPs. If frontend and API origins differ, add the exact HTTPS frontend origin to `api.allowed_origins`. Use a trusted CA certificate on every employee computer. Browser connection controls remain host-local unless `api.allow_remote_browser_controls: true` is explicitly configured; only authenticated administrators can use those controls.
+#### Recommended: one-command secure LAN launcher
+
+Install Node.js 22.12+ and [Caddy 2](https://caddyserver.com/download) on the central Windows computer. Download the standard Windows build for your architecture from Caddy's official site and extract the executable as, for example, `C:\Tools\Caddy\caddy.exe`. Check its version with `& "C:\Tools\Caddy\caddy.exe" version`. Create an administrator only if one does not already exist.
+
+Stop the standalone API and Vite dashboard first. From the repository root with the Python environment active, run the following (replace the example address with the actual private IPv4 address of the host, confirmed with `ipconfig`):
+
+```powershell
+python -m pip install -r requirements.txt
+python run.py serve --lan-ip 192.168.0.226 --caddy "C:\Tools\Caddy\caddy.exe"
+```
+
+If Caddy is on PATH, omit `--caddy`. The launcher installs locked frontend dependencies when necessary, builds the dashboard for same-origin API access, and starts one API process on `127.0.0.1:8000` and one HTTPS gateway bound only to the supplied LAN IP and loopback. It checks certificate-validated dashboard and API availability before reporting readiness. No Vite development server or publicly listening API is required. Press Ctrl+C to stop both processes. The existing configuration, accounts and output are preserved. Optional flags: `--https-port` (default 8443), `--api-port` (default configured API port), and `--config`.
+
+The example employee URL is `https://192.168.0.226:8443`. The host-only administrator URL is `https://127.0.0.1:8443`; keep provider-browser controls restricted to that local address. Employee workspace permissions are still restricted in Phase 1.
+
+**One-time certificate trust on every participating Windows PC (including the host):**
+
+1. The launcher prints the exact public CA certificate path and its SHA-256 fingerprint. Securely distribute **only** the printed `amazon-image-workspace-root.cer` file. Do not distribute the CA signing keys or entire Caddy storage folder.
+2. In the receiving user's PowerShell, compare the file's SHA-256 against the fingerprint obtained directly from the host administrator via a trusted channel. Only if they are identical, import it into that user's Windows root store:
+
+   ```powershell
+   (Get-FileHash -Algorithm SHA256 -LiteralPath "C:\path\amazon-image-workspace-root.cer").Hash
+   Import-Certificate -FilePath "C:\path\amazon-image-workspace-root.cer" -CertStoreLocation Cert:\CurrentUser\Root
+   ```
+
+3. Restart the browser if necessary. Open the HTTPS URL and confirm there is no certificate warning before providing credentials. Never bypass a certificate warning. On managed computers, ask IT to distribute and trust the verified CA instead. Remove the trust root when this deployment is retired.
+
+The dedicated CA is stored outside the repository under the host operator's local application data (on Windows, `%LOCALAPPDATA%\AmazonImageAutomation\lan\...`). Keep this directory private using restrictive OS permissions; anyone who obtains its signing key could issue certificates trusted by participating PCs. Run the same installation from the same OS account to retain the existing CA. A corporate-managed CA is preferable where available.
+
+If a client cannot connect, verify the Windows network/firewall configuration. An administrator may allow only the HTTPS port for the trusted local subnet, for example on an authorized Private-profile network:
+
+```powershell
+New-NetFirewallRule -DisplayName "Amazon Image Workspace HTTPS" -Direction Inbound -Action Allow -Protocol TCP -LocalAddress 192.168.0.226 -LocalPort 8443 -RemoteAddress LocalSubnet -Profile Private
+```
+
+Use the actual address and port. Do not change an untrusted network to Private just to make this work; ask IT if the network is managed. From a client, check `Test-NetConnection 192.168.0.226 -Port 8443`. Never open port 8000, 5173, Chrome CDP ports, or router port forwarding for this deployment. Reserve the host's LAN address in DHCP if possible. If it changes, restart with the new address and update the firewall rule; the same host installation retains its CA.
+
+#### Alternative: organization-managed HTTPS proxy
+
+A trusted existing TLS reverse proxy can serve the built frontend and forward `/api/*` to the loopback API. Set `VITE_API_URL=same-origin` in the build environment (or set the HTTPS dashboard origin), replace untrusted forwarded headers, forward the real client address and HTTPS scheme, and serve `index.html` for SPA routes. Keep Uvicorn's trusted forwarded-proxy list restricted to the local proxy; never trust arbitrary client IPs. If frontend and API origins differ, add the exact HTTPS frontend origin to `api.allowed_origins`. Browser connection controls remain host-local unless `api.allow_remote_browser_controls: true` is explicitly configured; only authenticated administrators can use those controls.
 
 The dashboard provides scraping, slot selection, generation jobs, image review, optional cleanup, settings, and real job controls. When `studio.auto_generate_after_scrape` is enabled, a completed scrape queues a linked generation job for successfully scraped ASINs only. Scraping and generation have independent progress and results. SQLite stores jobs in `data/jobs.sqlite3` by default, configurable with `api.jobs_db`. Use one API worker process; a process lock prevents conflicting workers from sharing its job database. CLI/API file mutations also share an output-directory operation lock.
 
