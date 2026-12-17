@@ -128,7 +128,8 @@ def build_studio_prompt(slot: SlotSpec, product: ProductData, casting: dict[str,
 
 
 def build_bundle(product: ProductData, asin_dir: Path, cfg: Config,
-                 extra_notes: str = "", plan: dict[str, Any] | None = None
+                 extra_notes: str = "", plan: dict[str, Any] | None = None,
+                 source_digest: str | None = None, contract_digest: str | None = None
                  ) -> tuple[list[dict[str, Any]], str]:
     cfg.validate()
     slots, _ = load_studio(cfg)
@@ -156,13 +157,20 @@ def build_bundle(product: ProductData, asin_dir: Path, cfg: Config,
                        "prompt_version": PROMPT_VERSION})
     prompts_dir = asin_dir / "prompts"
     provider = str(cfg.get("generation.provider", "gemini"))
-    write_json(prompts_dir / "prompts.json", {"asin": product.asin, "provider": provider,
+    save_prompt_bundle(prompts_dir, {"asin": product.asin, "provider": provider,
                "pack": "studio", "version": PROMPT_VERSION, "casting": casting,
+               "source_digest": source_digest, "contract_digest": contract_digest,
                "dynamic_prompts": dynamic,
                "planned_by": str(plan.get("provider")) if planned else "local",
                "product_brief": brief, "slots": bundle})
-    text = [f"# {product.asin}: {provider.capitalize()} image prompts", "", "Each prompt is self-contained. No separate session master is sent."]
-    for item in bundle:
+    return bundle, ""
+
+
+def save_prompt_bundle(prompts_dir: Path, document: dict[str, Any]) -> None:
+    """Persist canonical executable prompts and their operator-readable mirror."""
+    write_json(prompts_dir / "prompts.json", document)
+    text = [f"# {document['asin']}: {document['provider'].capitalize()} image prompts", "",
+            "Each prompt is self-contained. No separate session master is sent."]
+    for item in document["slots"]:
         text += ["", f"## {item['title']}", "", item["prompt"]]
     atomic_write_bytes(prompts_dir / "prompts.md", ("\n".join(text) + "\n").encode())
-    return bundle, ""

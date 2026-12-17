@@ -214,6 +214,9 @@ export interface Seller {
 export interface WorkspaceOptions {
   provider: "gemini" | "chatgpt";
   watermarkEnabled: boolean;
+  workerMode?: "shared" | "dedicated";
+  workerAssigned?: boolean;
+  maxWorkers?: number;
 }
 export interface SellerAudit {
   id: number;
@@ -244,7 +247,7 @@ export interface GeminiConnection {
   providerLabel?: string;
   state: "disconnected" | "sign_in_open" | "browser_ready" | "ready" | "needs_login" | "unsupported";
   detail: string;
-  browserMode: "existing" | "isolated";
+  browserMode: "existing" | "isolated" | "dedicated";
   browserConnected: boolean;
   profileSaved: boolean;
   profilePath: string;

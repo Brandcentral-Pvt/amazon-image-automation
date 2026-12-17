@@ -105,6 +105,9 @@ def _start_url(cfg: Config) -> str:
 
 def open_normal_login(cfg: Config) -> Path:
     """Open real Chrome for human sign-in with no automation/debugging switches."""
+    from .worker_profiles import worker_mode
+    if worker_mode(cfg) == "dedicated" and not getattr(cfg, "_worker_bound", False):
+        raise ValueError("Open the assigned profile from User management in dedicated mode.")
     if cfg.get("gemini.browser_mode", "existing") != "existing":
         raise ValueError("Set gemini.browser_mode: existing before running login.")
     endpoint = _gemini_cdp_endpoint(cfg)
@@ -120,6 +123,9 @@ def open_normal_login(cfg: Config) -> Path:
 
 def open_automation_chrome(cfg: Config) -> tuple[Path, bool]:
     """Explicitly launch an attachable Chrome reusing the normal login profile."""
+    from .worker_profiles import worker_mode
+    if worker_mode(cfg) == "dedicated" and not getattr(cfg, "_worker_bound", False):
+        raise ValueError("Start the assigned profile from User management in dedicated mode.")
     if cfg.get("gemini.browser_mode", "existing") != "existing":
         raise ValueError("Set gemini.browser_mode: existing before browser-start.")
     endpoint = _gemini_cdp_endpoint(cfg)
@@ -127,7 +133,9 @@ def open_automation_chrome(cfg: Config) -> tuple[Path, bool]:
     if parsed.hostname not in ("127.0.0.1", "localhost"):
         raise ValueError("The built-in launcher requires an IPv4 loopback debugging address.")
     profile = dedicated_profile_dir(cfg)
+    from .worker_profiles import assert_worker_browser
     if cdp_reachable(endpoint):
+        assert_worker_browser(cfg)
         return profile, False
     executable = installed_chrome(cfg)
     profile.mkdir(parents=True, exist_ok=True)
@@ -138,6 +146,7 @@ def open_automation_chrome(cfg: Config) -> tuple[Path, bool]:
     deadline = time.monotonic() + 8
     while time.monotonic() < deadline:
         if cdp_reachable(endpoint):
+            assert_worker_browser(cfg)
             return profile, True
         time.sleep(0.25)
     raise RuntimeError(
@@ -238,6 +247,8 @@ def _verify_tab(cfg: Config, *, label: str, host: str, login_host: str,
     if not cdp_reachable(endpoint):
         return {"state": "disconnected", "detail": "Chrome is not connected. Start the saved browser session."}
     from playwright.sync_api import sync_playwright
+    from .worker_profiles import assert_worker_browser
+    assert_worker_browser(cfg)
 
     try:
         with sync_playwright() as pw:

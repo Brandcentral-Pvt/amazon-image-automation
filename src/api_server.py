@@ -45,10 +45,11 @@ from .browser import _gemini_cdp_endpoint
 from .gemini_session import (cdp_reachable, dedicated_profile_dir, open_automation_chrome,
                              open_normal_login, verify_chatgpt_ui, verify_gemini_ui)
 from .jobs import JobConflict, JobManager, UNFINISHED, public_job, utc_now
-from .pipeline import Pipeline, write_bundle_index
+from .pipeline import Pipeline, PipelineCancelled, write_bundle_index
 from .provenance import current_proof as _current_proof
 from .prompt_gallery import SLOT_IDS
 from .utils import PROJECT_ROOT, direct_child, image_fingerprint, operation_lock as pipeline_lock, read_json, sha256_file, verify_generated_image, write_json
+from .worker_profiles import worker_mode, worker_config, assert_worker_browser, topology
 from .wm_clean import _engine_dir, _resolve_model, clean_generated_image
 
 log = logging.getLogger("amz.api")
@@ -506,9 +507,14 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     operation_lock = threading.RLock()
     current_config: list[Config | None] = [None]
     gemini_check: dict[str, Any] = {}
+    worker_checks: dict[str, dict] = {}
+    initial_topology: list[tuple | None] = [None]
 
     def cfg() -> Config:
-        return current_config[0] or config()
+        settings = current_config[0] or config()
+        if initial_topology[0] is not None and topology(settings) != initial_topology[0]:
+            raise ConfigError("Worker topology changed. Restart the API before submitting or controlling work.")
+        return settings
 
     def scoped_settings(request: Request, out: str = "", *, write: bool = False) -> Config:
         try:
@@ -533,6 +539,22 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             application.state.sellers.bound_folder(payload["seller_id"], settings.out_folder, cfg().out_root())
             settings.seller_id = payload["seller_id"]
         user_id = str(payload.get("user_id", "default"))
+        if worker_mode(settings) == "dedicated":
+            # Revalidate durable ownership at execution and at every safe
+            # checkpoint, so revoked seller assignments cannot continue.
+            original_control = control
+            def authorized_control():
+                original_control()
+                try:
+                    seller = application.state.sellers.scope(user_id, settings.out_folder, write=True)
+                    if (seller["id"] if seller else None) != payload.get("seller_id"):
+                        raise AuthError("The job's seller assignment changed.", 403)
+                except AuthError as exc:
+                    raise PipelineCancelled("User or seller authorization was revoked.") from exc
+            authorized_control()
+            control = authorized_control
+            if kind == "generate":
+                settings = worker_config(settings, user_id)
         auto_generate = bool(settings.get("studio.auto_generate_after_scrape", True))
         if kind in {"generate", "scrape"}:
             pipe = Pipeline(settings, force=payload.get("force", False), on_event=event, check_control=control,
@@ -564,7 +586,11 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         application.state.sellers = SellerStore(application.state.auth)
         application.state.sellers.assert_storage(initial.out_root())
         database = initial.resolve(initial.get("api.jobs_db", str(root / "data" / "jobs.sqlite3")))
-        manager = JobManager(database, job_executor or execute)
+        initial_topology[0] = topology(initial)
+        if worker_mode(initial) == "dedicated":
+            # Worker topology is host-owned and changes require an API restart.
+            current_config[0] = initial
+        manager = JobManager(database, job_executor or execute, initial.get("api.max_workers", 1))
         application.state.jobs = manager
         if start_worker:
             manager.start()
@@ -816,7 +842,11 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     def workspace_options(request: Request, out: str = ""):
         settings = scoped_settings(request, out)
         return api_ok({"provider": str(settings.get("generation.provider", "gemini")).lower(),
-                       "watermarkEnabled": bool(settings.get("watermark.enabled", False))})
+                       "watermarkEnabled": bool(settings.get("watermark.enabled", False)),
+                       "workerMode": worker_mode(settings),
+                       "workerAssigned": (worker_mode(settings) == "shared" or
+                                          request.state.user["id"] in settings.get("api.worker_profiles", {})),
+                       "maxWorkers": manager(request).max_workers})
 
     @application.post("/api/download", dependencies=workspace)
     def download_images(req: DownloadRequest, request: Request):
@@ -915,6 +945,11 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     def enqueue(request: Request, kind: str, payload: dict) -> dict:
         with operation_lock:
             settings = scoped_settings(request, payload.get("out", ""), write=True)
+            if kind == "generate" and worker_mode(settings) == "dedicated":
+                try:
+                    worker_config(settings, request.state.user["id"])
+                except (ValueError, ConfigError) as exc:
+                    raise HTTPException(409, str(exc)) from exc
             job = manager(request).enqueue(kind, {**payload, "out": settings.out_folder,
                                                  "seller_id": settings.seller_id, "user_id": request.state.user["id"]})
         return api_ok({"jobId": job["id"]}, "Job queued.")
@@ -1042,6 +1077,11 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                     settings = scoped_settings(request, payload.get("out", ""), write=True)
                     if payload.get("seller_id") and settings.seller_id != payload["seller_id"]:
                         raise HTTPException(409, "Job seller scope no longer matches its registered folder.")
+                    if req.action == "retry" and job["kind"] == "generate" and worker_mode(settings) == "dedicated":
+                        try:
+                            worker_config(settings, request.state.user["id"])
+                        except (ValueError, ConfigError) as exc:
+                            raise HTTPException(409, str(exc)) from exc
                     retry_scope = {"out": settings.out_folder, "seller_id": settings.seller_id,
                                    "user_id": request.state.user["id"]}
                 result = manager(request).control(req.jobId, req.action, retry_scope=retry_scope)
@@ -1119,8 +1159,11 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                        "avgGenerationTime": round(sum(durations) / len(durations), 1) if durations else 0,
                        "reviewPending": pending, "reviewApproved": approved, "reviewRejected": rejected})
 
-    def require_local_gemini_action(request: Request) -> None:
+    def require_local_gemini_action(request: Request, *, dedicated: bool = False) -> None:
         """Allow Chrome process controls only when explicitly configured."""
+        if (worker_mode(cfg()) == "dedicated") != dedicated:
+            raise HTTPException(409, "Use dedicated browser controls in User management." if not dedicated
+                                else "Enable dedicated worker mode in the server configuration first.")
         client_host = request.client.host if request.client else ""
         allow_remote = bool(cfg().get("api.allow_remote_browser_controls", False))
         if not allow_remote and client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
@@ -1140,6 +1183,11 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         settings = cfg()
         provider, label, account = provider_labels()
         mode = str(settings.get("gemini.browser_mode", "existing"))
+        if worker_mode(settings) == "dedicated":
+            return {"provider": provider, "providerLabel": label, "state": "unsupported",
+                    "detail": "Dedicated browsers are managed separately in User management.",
+                    "browserMode": "dedicated", "browserConnected": False, "profileSaved": False,
+                    "profilePath": "", "checkedAt": None, "editorReady": False}
         profile = dedicated_profile_dir(settings)
         connected = False
         if mode == "existing":
@@ -1185,8 +1233,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
 
     @application.post("/api/gemini/connect", dependencies=protected)
     def connect_gemini(request: Request):
-        require_local_gemini_action(request)
         with operation_lock:
+            require_local_gemini_action(request)
             with _write_lock(cfg()):
                 try:
                     open_normal_login(cfg())
@@ -1199,8 +1247,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
 
     @application.post("/api/gemini/start", dependencies=protected)
     def start_gemini_browser(request: Request):
-        require_local_gemini_action(request)
         with operation_lock:
+            require_local_gemini_action(request)
             with _write_lock(cfg()):
                 label = provider_labels()[1]
                 if not dedicated_profile_dir(cfg()).is_dir():
@@ -1214,8 +1262,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
 
     @application.post("/api/gemini/verify", dependencies=protected)
     def verify_gemini_connection(request: Request):
-        require_local_gemini_action(request)
         with operation_lock:
+            require_local_gemini_action(request)
             provider, label, _account = provider_labels()
             with _write_lock(cfg()):
                 result = (verify_chatgpt_ui if provider == "chatgpt" else verify_gemini_ui)(cfg())
@@ -1230,6 +1278,63 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 })
         return api_ok(gemini_connection(), f"{label} browser check completed.")
 
+    def worker_status(user: dict) -> dict:
+        settings = cfg()
+        uid = user["id"]
+        info = {"userId": uid, "username": user["username"], "name": user["name"],
+                "active": user["active"], "assigned": False, "state": "unassigned",
+                "detail": "Assign this user a dedicated port in config.yaml."}
+        if worker_mode(settings) != "dedicated" or uid not in settings.get("api.worker_profiles", {}):
+            return info
+        info["assigned"] = True
+        try:
+            bound = worker_config(settings, uid)
+            profile = dedicated_profile_dir(bound)
+            info.update(profileSaved=profile.is_dir(), port=settings.get("api.worker_profiles")[uid],
+                        state="disconnected", detail="Sign in or start the saved Chrome profile on the API computer.")
+            assert_worker_browser(bound)
+            if cdp_reachable(_gemini_cdp_endpoint(bound)):
+                check = worker_checks.get(uid, {})
+                recent = (check.get("provider") == provider_labels()[0]
+                          and time.monotonic() - check.get("at", 0) <= 120)
+                info.update(state=check.get("state", "browser_ready") if recent else "browser_ready",
+                            detail=check.get("detail") if recent else "Chrome is open. Check the signed-in editor.")
+        except (ValueError, RuntimeError, OSError) as exc:
+            info["detail"] = _safe_detail(exc)
+            worker_checks.pop(uid, None)
+        return info
+
+    @application.get("/api/workers", dependencies=protected)
+    def list_workers(request: Request):
+        users = request.app.state.auth.list_users(request.state.user["id"])
+        return api_ok({"mode": worker_mode(cfg()), "maxWorkers": manager(request).max_workers,
+                       "tabBudget": cfg().get("api.max_parallel_tabs", 8),
+                       "profiles": [worker_status(user) for user in users]})
+
+    @application.post("/api/workers/{user_id}/{action}", dependencies=protected)
+    def worker_action(user_id: str, action: Literal["connect", "start", "verify"], request: Request):
+        with operation_lock:
+            require_local_gemini_action(request, dedicated=True)
+            users = request.app.state.auth.list_users(request.state.user["id"])
+            user = next((u for u in users if u["id"] == user_id and u["active"]), None)
+            if not user:
+                raise HTTPException(404, "Active user not found.")
+            try:
+                bound = worker_config(cfg(), user_id)
+                worker_checks.pop(user_id, None)
+                if action == "connect":
+                    open_normal_login(bound)
+                elif action == "start":
+                    if not dedicated_profile_dir(bound).is_dir():
+                        raise ValueError("Sign in using Connect before starting this profile.")
+                    open_automation_chrome(bound)
+                else:
+                    result = (verify_chatgpt_ui if provider_labels()[0] == "chatgpt" else verify_gemini_ui)(bound)
+                    worker_checks[user_id] = {**result, "provider": provider_labels()[0], "at": time.monotonic()}
+            except (RuntimeError, ValueError, OSError) as exc:
+                raise HTTPException(409, _safe_detail(exc)) from exc
+        return api_ok(worker_status(user), "Browser action completed on the API computer.")
+
     @application.get("/health", include_in_schema=False)
     def liveness():
         """Minimal unauthenticated liveness for local health monitors."""
@@ -1239,6 +1344,9 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     def get_health(request: Request):
         settings = cfg()
         mode = settings.get("gemini.browser_mode", "existing")
+        dedicated = worker_mode(settings) == "dedicated"
+        if dedicated:
+            mode = "dedicated"
         reachable = _probe_cdp(settings.get("gemini.cdp_url", "http://127.0.0.1:9222")) if mode == "existing" else None
         provider = str(settings.get("generation.provider", "gemini")).lower()
         checked = bool(reachable and gemini_check.get("state") == "ready"
@@ -1270,6 +1378,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             "Gemini Chrome is disconnected. Open Settings to connect."
             if mode == "existing" else
             "Isolated browser mode is configured. Browser authentication has not been tested.")
+        if dedicated:
+            provider_detail = gemini_detail = "Dedicated user browser sessions are managed in User management."
         engine = Path(_engine_dir(settings))
         model = _resolve_model(settings, str(engine))
         engine_ok = (engine / "wm_core.py").is_file() and model.is_file()
@@ -1290,7 +1400,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                                      "detail": "Watermark cleanup disabled." if not enabled else "Engine and model files found; execution has not been tested." if engine_ok else "Watermark engine or model file is missing."},
                        "storage": {"status": "healthy" if usage.free > 1024 ** 3 else "warning", "freeBytes": usage.free, "totalBytes": usage.total},
                        "jobs": {"active": sum(job["status"] in {"running", "pausing", "paused", "cancelling"} for job in jobs),
-                                "queued": sum(job["status"] == "queued" for job in jobs), "workerRunning": manager(request).running}})
+                                "queued": sum(job["status"] == "queued" for job in jobs), "workerRunning": manager(request).running,
+                                "workerCapacity": manager(request).max_workers}})
 
     @application.get("/api/settings", dependencies=protected)
     def get_settings():
@@ -1308,7 +1419,10 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             with _write_lock(cfg()):
                 saved = persist_settings(cfg(), req.settings, root)
                 saved.out_root().mkdir(parents=True, exist_ok=True)
+                if topology(saved) != initial_topology[0]:
+                    raise HTTPException(409, "Worker topology changed on disk. Restart the API to apply it.")
                 current_config[0] = saved
+                worker_checks.clear()
         return api_ok(public_settings(saved), "Settings validated and saved.")
 
     return application

@@ -145,14 +145,12 @@ def test_modified_valid_cached_output_regenerates_it(generation):
     assert len(driver.calls) == 9
 
 
-@pytest.mark.parametrize("change", ["brief", "reference", "title"])
+@pytest.mark.parametrize("change", ["reference", "title"])
 def test_input_change_invalidates_all_stale_slots(generation, change):
     pipeline, driver = generation
     pipeline.generate([ASIN])
     kwargs = {}
-    if change == "brief":
-        kwargs["extra_notes"] = "Use restrained natural lighting."
-    elif change == "reference":
+    if change == "reference":
         Image.new("RGB", (600, 800), "orange").save(pipeline.asin_dir(ASIN) / "base_images/01.jpg")
     else:
         path = pipeline.asin_dir(ASIN) / "product.json"
@@ -577,3 +575,74 @@ def test_api_sourced_product_persists_references_and_manifest(pipeline_config, m
     manifest = read_json(pipeline.asin_dir(ASIN)/"manifest.json")
     assert manifest["stages"]["base_images"]["count"] == 1
     assert manifest["source_digest"]
+
+
+def test_plan_continuation_preserves_model_and_approved_outputs(pipeline_config, monkeypatch):
+    import json
+    from test_planning import sample_plan, sample_panels
+    seed(pipeline_config)
+    product_path = pipeline_config.asin_dir(ASIN) / "product.json"
+    product = read_json(product_path)
+    product.update(title="Women's cotton kurta", category="Clothing")
+    write_json(product_path, product)
+
+    class PlannedGenerator(ParallelGenerator):
+        supports_planning = True
+        plans = 0
+
+        def plan_prompts(self, request, reference_images):
+            self.plans += 1
+            return json.dumps(sample_plan(panels=sample_panels(f"Plan {self.plans}")))
+
+    driver = PlannedGenerator(pipeline_config)
+    # The real provider class advertises supports_planning, not an instance factory.
+    monkeypatch.setattr("src.pipeline.get_driver", lambda cfg: driver_factory)
+    def driver_factory(*args, **kwargs):
+        return driver
+    driver_factory.supports_planning = True
+    pipe = Pipeline(pipeline_config)
+    assert pipe.generate([ASIN], only_slots=[SLOT_IDS[0]], extra_notes="original")["slots_ok"] == 1
+    prompts = pipeline_config.asin_dir(ASIN) / "prompts/prompts.json"
+    original = prompts.read_bytes()
+    manifest = pipe.load_manifest(ASIN)
+    hero = manifest["slots"][SLOT_IDS[0]]
+    hero.update(review_status="approved", review={"status": "approved", "file_sha256": hero["file_sha256"]})
+    pipe.save_manifest(ASIN, manifest)
+    assert Pipeline(pipeline_config).generate([ASIN], only_slots=SLOT_IDS[:3], extra_notes="ignore on resume")["slots_ok"] == 3
+    assert driver.plans == 1 and len(driver.calls) == 3
+    assert prompts.read_bytes() == original
+    assert pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]["review_status"] == "approved"
+    anchor = pipeline_config.asin_dir(ASIN) / "generated" / f"{SLOT_IDS[0]}.png"
+    assert all(anchor in refs for refs in driver.parallel_batches[-1][2])
+    # Explicit selective replacement allows a correction, without planning
+    # again or invalidating the hero's approval.
+    assert Pipeline(pipeline_config, force=True).generate([ASIN], only_slots=[SLOT_IDS[1]],
+                                                         extra_notes="correct sleeve")["slots_ok"] == 1
+    assert driver.plans == 1
+    saved = read_json(prompts)
+    assert "correct sleeve" in saved["slots"][1]["prompt"]
+    assert "correct sleeve" not in saved["slots"][0]["prompt"]
+    assert pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]["review_status"] == "approved"
+    assert Pipeline(pipeline_config, force=True).generate([ASIN], extra_notes="new set")["slots_ok"] == 8
+    assert driver.plans == 2
+    assert pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]["review_status"] == "pending"
+
+
+def test_cancelled_explicit_replacement_does_not_adopt_old_file_as_new(pipeline_config, monkeypatch):
+    seed(pipeline_config)
+    driver = ParallelGenerator(pipeline_config)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *args, **kwargs: driver)
+    pipe = Pipeline(pipeline_config)
+    assert pipe.generate([ASIN], only_slots=SLOT_IDS[:2])["slots_ok"] == 2
+    original = pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]["file_sha256"]
+    driver.cancel_after_start = True
+    with pytest.raises(PipelineCancelled):
+        Pipeline(pipeline_config, force=True).generate([ASIN], only_slots=[SLOT_IDS[0]],
+                                                       extra_notes="correct lighting")
+    slot = pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]
+    assert slot["status"] == "pending" and slot["needs_regeneration"]
+    driver.cancel_after_start = False
+    assert pipe.generate([ASIN], only_slots=[SLOT_IDS[0]])["slots_ok"] == 1
+    slot = pipe.load_manifest(ASIN)["slots"][SLOT_IDS[0]]
+    assert slot["file_sha256"] != original
+    assert "needs_regeneration" not in slot

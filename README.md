@@ -471,3 +471,62 @@ AMZ_LIVE_E2E=1 python -m pytest -q tests/test_e2e_workflow.py
 ```
 
 Before using the pipeline for a production batch, complete one real ASIN end to end in your configured browser and inspect all eight panels, retry behavior, product details, source/model consistency, text, and review decisions. Account availability and a changing web interface remain external dependencies.
+
+### Phase 3: dedicated user generation browsers
+
+The default is still one shared Chrome session and one worker. To run separate
+seller jobs concurrently, the host administrator can opt into dedicated mode:
+
+1. In User management, create accounts and copy each internal user ID from
+   Generation browsers. Assign their sellers as usual.
+2. Stop the API and any standalone pipeline commands. Edit the existing
+   `api:` mapping in the host's private `config.yaml` (do not add a duplicate
+   mapping). For three users, for example:
+
+   ```yaml
+   worker_mode: dedicated
+   max_workers: 3
+   max_parallel_tabs: 8
+   worker_profile_root: ".browser-profile-workers"
+   worker_profiles:
+     "0123456789abcdef0123456789abcdef": 9301
+     "fedcba9876543210fedcba9876543210": 9302
+     "abcdef0123456789abcdef0123456789": 9303
+   ```
+
+   Use actual IDs. Each port must be different from the shared/scraper CDP
+   ports and all other user ports. Keep `gemini.browser_mode: existing` for
+   either provider. Use CSV tracking. Profile directories must be outside seller
+   output folders; never copy or share Chrome cookie stores.
+3. Install updated requirements, rebuild the frontend, and restart the API
+   and trusted HTTPS dashboard. In User management on the API computer, select
+   Connect for each assigned user. Complete provider sign-in normally, close
+   all windows for that profile, select Start saved session, and Check editor.
+   Keep those separate automation Chrome windows open. Only administrators
+   can control these profiles; employees submit jobs via the dashboard.
+4. Test different employees on different assigned sellers, then confirm jobs for
+   the same employee or seller wait. A paused running job retains its worker
+   and profile; cancel or resume it to release that worker. The Amazon scraper
+   uses its separate common session, so scrape jobs are serialized with each
+   other. All output operations are still locked per seller.
+
+The selected generation provider applies to each worker. The tab budget is
+divided conservatively across configured workers (8 total with 3 workers
+allows 2 concurrent generation tabs per worker). The provider's own lower
+parallel-tab setting still applies. A maximum of 24 total tabs is configurable,
+but independent Chrome profiles do not create additional account allowance.
+Only share an account if the provider and your organization authorize it.
+Do not attempt to bypass limits or account restrictions. Start with a small
+budget and confirm actual host resources and provider behavior. Browser ports
+are loopback-only. Do not expose them through Caddy, a firewall rule, or a
+remote tunnel. Keep the Windows account and profile storage private.
+
+Existing ASIN requests reuse the exact saved creative plan and verified model
+anchor when source and generation settings match. Notes apply to a newly
+created plan, not a continuation. A selective replacement resets review and
+applies any correction notes only to selected images while retaining the other
+current images and their identity.
+Replacing the full eight-image set explicitly creates a fresh plan and
+clears prior approvals. Changed product facts, reference pixels, or generation
+settings still invalidate old provenance; old approvals are never transferred
+to changed inputs. A retry resumes valid outputs rather than replacing them.

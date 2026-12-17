@@ -6,6 +6,49 @@ import type { AuthAudit, User, UserRole } from "../types";
 
 const blank = { username: "", name: "", password: "", role: "employee" as UserRole };
 
+interface WorkerProfile {
+  userId: string; username: string; name: string; active: boolean;
+  assigned: boolean; state: string; detail: string; port?: number; profileSaved?: boolean;
+}
+interface WorkerOverview {
+  mode: "shared" | "dedicated"; maxWorkers: number; tabBudget: number; profiles: WorkerProfile[];
+}
+function WorkerProfilesPanel() {
+  const api = useApi();
+  const workers = useResource<WorkerOverview>("/api/workers", 15000);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>();
+  const [message, setMessage] = useState("");
+  async function act(userId: string, action: "connect" | "start" | "verify") {
+    setBusy(true); setError(null); setMessage("");
+    try {
+      await api.post(`/api/workers/${userId}/${action}`, {});
+      setMessage(action === "connect"
+        ? "Sign in using the Chrome window on the server. Close all windows using that profile before starting it."
+        : "Browser action completed. Check the status below.");
+    } catch (e) { setError(e); }
+    finally { setBusy(false); void workers.refetch(); }
+  }
+  return <Panel title="Generation browsers">
+    <ErrorNotice error={workers.error || error} />
+    {message && <Notice success>{message}</Notice>}
+    {workers.data?.mode === "shared" && <Notice>Shared mode runs one job at a time. To enable parallel user jobs, configure dedicated worker profiles in config.yaml on the server and restart the API.</Notice>}
+    {workers.data?.mode === "dedicated" && <Notice>Up to {workers.data.maxWorkers} concurrent jobs; {workers.data.tabBudget} total generation tabs configured. Sign in separately in each Chrome profile using an authorized provider account. Browser controls run on the API computer and require an idle queue.</Notice>}
+    {workers.data?.profiles?.map(profile => <div key={profile.userId} className="row wrap" style={{ padding: "12px 0", borderBottom: "1px solid var(--border)" }}>
+      <div style={{ flex: 1, minWidth: 240 }}>
+        <strong>{profile.name} ({profile.username})</strong>
+        <p className="muted small-text">User ID: <code>{profile.userId}</code></p>
+        {workers.data?.mode === "dedicated" && <><p className="small-text">{profile.assigned ? `Port ${profile.port ?? "?"}: ${profile.state.replaceAll("_", " ")}` : "Not assigned"}</p><p className="muted small-text">{profile.detail}</p></>}
+      </div>
+      {workers.data?.mode === "dedicated" && profile.active && profile.assigned && <div className="row wrap">
+        <button className="button secondary" disabled={busy} onClick={() => void act(profile.userId, "connect")}>Connect</button>
+        <button className="button secondary" disabled={busy || !profile.profileSaved} onClick={() => void act(profile.userId, "start")}>Start saved session</button>
+        <button className="button secondary" disabled={busy || !profile.profileSaved} onClick={() => void act(profile.userId, "verify")}>Check editor</button>
+      </div>}
+    </div>)}
+  </Panel>;
+}
+
 export function UsersPage({ current }: { current: User }) {
   const api = useApi();
   const queries = useQueryClient();
@@ -62,6 +105,7 @@ export function UsersPage({ current }: { current: User }) {
     <Heading title="User management" description="Create employee accounts, manage roles and revoke access." />
     <ErrorNotice error={error} />
     {message && <Notice success>{message}</Notice>}
+    <WorkerProfilesPanel />
     <Panel title="Create account">
       <form className="form-grid" onSubmit={add}>
         <label>Username<input value={create.username} onChange={e => setCreate({...create, username:e.target.value})} required pattern="[A-Za-z0-9][A-Za-z0-9._-]{2,63}" autoComplete="off" /></label>

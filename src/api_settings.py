@@ -261,6 +261,9 @@ def persist_settings(cfg: Config, update: SettingsUpdate, project_root: Path) ->
         raise ValueError("Panel dimensions must have the exact 3:4 portrait ratio.")
     validate_cdp_url(str(candidate.get("gemini.cdp_url", "http://127.0.0.1:9222")))
     candidate.validate()
+    from .worker_profiles import topology
+    if topology(candidate) != topology(cfg):
+        raise ValueError("Worker topology changed on disk. Restart the API before saving settings.")
     target.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(prefix=".config-", suffix=".yaml", dir=target.parent)
     try:

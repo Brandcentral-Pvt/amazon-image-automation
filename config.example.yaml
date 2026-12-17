@@ -227,6 +227,17 @@ api:
   # auth_db: data/auth.sqlite3
   # Optional administrator-only remote Chrome controls; false by default.
   allow_remote_browser_controls: false
+  # Shared is backward compatible. Dedicated mode requires one unique port per
+  # user ID (shown in User management); restart the API after changing topology.
+  worker_mode: shared
+  max_workers: 1
+  max_parallel_tabs: 8
+  worker_profile_root: ".browser-profile-workers"
+  worker_profiles: {}
+  # Example for dedicated mode (replace IDs with actual user IDs):
+  # worker_profiles:
+  #   0123456789abcdef0123456789abcdef: 9301
+  #   fedcba9876543210fedcba9876543210: 9302
 
 # The dashboard development server also binds to loopback by default.
 dashboard:

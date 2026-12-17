@@ -1,4 +1,4 @@
-"""Durable, single-worker local jobs with cooperative lifecycle controls.
+"""Durable, bounded local jobs with cooperative lifecycle controls.
 
 SQLite records survive process restarts. A process lock prevents two servers
 from driving the same browser/profile concurrently. Interrupted jobs require an
@@ -14,6 +14,7 @@ import sqlite3
 import threading
 import uuid
 from collections.abc import Iterator
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -168,13 +169,27 @@ class JobStore:
     def claim(self) -> dict[str, Any] | None:
         with self._lock, self._connect() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute("SELECT record FROM jobs WHERE status='queued' ORDER BY created_at,rowid LIMIT 1").fetchone()
-            if not row:
-                return None
-            record = json.loads(row["record"])
-            record.update(status="running", startedAt=utc_now())
-            self._write(db, record)
-        return record
+            active = [json.loads(row["record"]) for row in db.execute(
+                "SELECT record FROM jobs WHERE status IN ('running','pausing','paused','cancelling')")]
+            active = [row for row in active if row.get("startedAt")]
+            def conflicts(candidate):
+                owner = candidate.get("ownerId")
+                folder = str(candidate.get("outputFolder") or "").casefold()
+                for other in active:
+                    other_folder = str(other.get("outputFolder") or "").casefold()
+                    if (owner == other.get("ownerId") or not folder or not other_folder
+                            or folder == other_folder
+                            or candidate["kind"] == other["kind"] == "scrape"):
+                        return True
+                return False
+            for row in db.execute("SELECT record FROM jobs WHERE status='queued' ORDER BY created_at,rowid"):
+                record = json.loads(row["record"])
+                if conflicts(record):
+                    continue
+                record.update(status="running", startedAt=utc_now())
+                self._write(db, record)
+                return record
+        return None
 
 
 def public_job(record: dict[str, Any]) -> dict[str, Any]:
@@ -184,9 +199,13 @@ def public_job(record: dict[str, Any]) -> dict[str, Any]:
 
 class JobManager:
     def __init__(self, path: Path | str,
-                 execute: Callable[[str, dict[str, Any], Callable, Callable], dict[str, Any]]):
+                 execute: Callable[[str, dict[str, Any], Callable, Callable], dict[str, Any]],
+                 max_workers: int = 1):
         self.store = JobStore(path)
         self.execute = execute
+        if type(max_workers) is not int or not 1 <= max_workers <= 3:
+            raise ValueError("max_workers must be an integer from 1 to 3")
+        self.max_workers = max_workers
         self._process_lock = FileLock(str(self.store.path) + ".worker.lock", thread_local=False)
         self._wake = threading.Event()
         self._stopping = threading.Event()
@@ -199,6 +218,8 @@ class JobManager:
     def start(self) -> None:
         if self.running:
             return
+        if self._thread and self._thread.is_alive():
+            raise RuntimeError("The previous worker is still stopping.")
         try:
             self._process_lock.acquire(timeout=0)
         except Timeout as exc:
@@ -217,8 +238,6 @@ class JobManager:
         self._wake.set()
         if self._thread:
             self._thread.join(timeout=timeout)
-        if not self._thread or not self._thread.is_alive():
-            self._process_lock.release()
 
     def enqueue(self, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
         record = self.store.create(kind, payload)
@@ -366,12 +385,20 @@ class JobManager:
 
     def _loop(self) -> None:
         try:
-            while not self._stopping.is_set():
-                record = self.store.claim()
-                if record:
-                    self._run_one(record)
-                else:
-                    self._wake.wait(0.25)
-                    self._wake.clear()
+            with ThreadPoolExecutor(max_workers=self.max_workers, thread_name_prefix="image-job") as pool:
+                futures = set()
+                while not self._stopping.is_set():
+                    for future in list(futures):
+                        if future.done():
+                            futures.remove(future)
+                            future.result()
+                    record = self.store.claim() if len(futures) < self.max_workers else None
+                    if record:
+                        futures.add(pool.submit(self._run_one, record))
+                    else:
+                        self._wake.wait(0.25)
+                        self._wake.clear()
+                # The executor waits for all unfinished jobs to reach a safe
+                # checkpoint before the process-wide ownership lock is released.
         finally:
             self._process_lock.release()
