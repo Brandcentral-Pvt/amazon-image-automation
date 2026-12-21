@@ -231,8 +231,31 @@ def _asin_dir(cfg: Config, asin: str) -> Path:
     return cfg.asin_dir(asin)
 
 
-def _manifest(cfg: Config, asin: str) -> dict:
+def _asin_location(cfg: Config, asin: str) -> Path:
+    """Return the ASIN directory, checking marketplace-scoped subdirectories.
+
+    The same product can have separate plans, slots and generated images under
+    ``<output.root>/<out>/marketplaces/<marketplace>/<ASIN>``. When no manifest
+    exists at the top-level ASIN directory, look for one there.
+    """
     directory = _asin_dir(cfg, asin)
+    if directory.is_dir() and (directory / "manifest.json").is_file():
+        return directory
+    root = cfg.out_root().resolve()
+    marketplaces_dir = root / "marketplaces"
+    if marketplaces_dir.is_dir():
+        for mp_dir in marketplaces_dir.iterdir():
+            if not mp_dir.is_dir() or mp_dir.is_symlink():
+                continue
+            candidate = mp_dir / asin
+            if (candidate.is_dir() and not candidate.is_symlink()
+                    and (candidate / "manifest.json").is_file()):
+                return candidate
+    return directory
+
+
+def _manifest(cfg: Config, asin: str) -> dict:
+    directory = _asin_location(cfg, asin)
     path = directory / "manifest.json"
     if path.is_symlink() or not path.resolve().is_relative_to(directory):
         raise ValueError("Manifest path is outside its ASIN directory.")
@@ -260,7 +283,7 @@ def _image_path(cfg: Config, asin: str, slot: dict) -> Path | None:
         candidate = Path("generated") / candidate
     if len(candidate.parts) != 2 or candidate.parts[0] != "generated" or candidate.suffix.lower() not in IMAGE_EXTENSIONS:
         return None
-    directory = _asin_dir(cfg, asin)
+    directory = _asin_location(cfg, asin)
     path = (directory / candidate).resolve()
     if not path.is_relative_to(directory / "generated") or not path.is_file():
         return None
@@ -384,6 +407,19 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
             if (directory.is_dir() and ASIN_PATTERN.fullmatch(directory.name) and not directory.is_symlink()
                     and not getattr(directory, "is_junction", lambda: False)()):
                 rows[directory.name] = {}
+        # Also discover ASINs scoped under marketplaces/<marketplace>/<ASIN>
+        # so the same product can appear once per marketplace with its own
+        # slots, plan and generated images.
+        marketplaces_dir = root / "marketplaces"
+        if marketplaces_dir.is_dir():
+            for mp_dir in marketplaces_dir.iterdir():
+                if not mp_dir.is_dir() or mp_dir.is_symlink():
+                    continue
+                for directory in mp_dir.iterdir():
+                    if (directory.is_dir() and ASIN_PATTERN.fullmatch(directory.name)
+                            and not directory.is_symlink()
+                            and not getattr(directory, "is_junction", lambda: False)()):
+                        rows[directory.name] = {}
     # Supplement with tracking CSV metadata (only for ASINs that exist in this folder)
     for row in _tracking_rows(cfg):
         try:
@@ -981,21 +1017,53 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         if path.is_symlink() or not path.resolve().is_relative_to(directory):
             raise ValueError("Prompt path is outside its ASIN directory.")
         document = read_json(path, {})
-        if not isinstance(document, dict) or not document.get("slots"):
+        if isinstance(document, dict) and document.get("slots"):
+            casting = document.get("casting") if isinstance(document.get("casting"), dict) else {}
+            return api_ok({
+                "plannedBy": str(document.get("planned_by") or "local"),
+                "provider": str(document.get("provider") or ""),
+                "modelRequired": bool(casting.get("model_required")),
+                "modelCard": _safe_detail(casting.get("model_card")),
+                "backgroundFamily": _safe_detail(casting.get("background_family")),
+                "audience": _safe_detail(casting.get("audience")),
+                "panels": [{"id": str(item.get("slot_id")), "order": item.get("order"),
+                            "title": str(item.get("title") or ""),
+                            "promptSource": str(item.get("prompt_source") or ""),
+                            "prompt": str(item.get("prompt") or "")}
+                           for item in document["slots"] if isinstance(item, dict)],
+            })
+        # No saved plan yet; build one from the scraped product and catalog so the
+        # frontend can show panels immediately instead of a 404.
+        product = _product(settings, asin)
+        if not product:
             raise HTTPException(404, "No prompts have been prepared for this product yet.")
-        casting = document.get("casting") if isinstance(document.get("casting"), dict) else {}
+        catalog = _catalog(settings)
+        panels = []
+        for item in catalog:
+            panels.append({
+                "id": str(item.get("id")),
+                "order": item.get("order", 0),
+                "title": str(item.get("title") or ""),
+                "promptSource": "catalog",
+                "prompt": f"Create a {str(item.get('title') or 'product')} image for {str(product.get('title') or asin)}.",
+            })
+        casting = {}
+        profile = settings.get("studio.marketplace_profile")
+        if profile:
+            casting = {
+                "model_required": bool(profile.get("modelRequired")),
+                "model_card": profile.get("categoryLabel", ""),
+                "background_family": profile.get("background", ""),
+                "audience": profile.get("marketplace", ""),
+            }
         return api_ok({
-            "plannedBy": str(document.get("planned_by") or "local"),
-            "provider": str(document.get("provider") or ""),
+            "plannedBy": "local",
+            "provider": "",
             "modelRequired": bool(casting.get("model_required")),
             "modelCard": _safe_detail(casting.get("model_card")),
             "backgroundFamily": _safe_detail(casting.get("background_family")),
             "audience": _safe_detail(casting.get("audience")),
-            "panels": [{"id": str(item.get("slot_id")), "order": item.get("order"),
-                        "title": str(item.get("title") or ""),
-                        "promptSource": str(item.get("prompt_source") or ""),
-                        "prompt": str(item.get("prompt") or "")}
-                       for item in document["slots"] if isinstance(item, dict)],
+            "panels": panels,
         })
 
     @application.get("/api/asins", dependencies=workspace)
