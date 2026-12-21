@@ -159,8 +159,8 @@ class Config:
             provider = str(self.get("generation.provider", "gemini")).strip().lower()
             aspect_key = "chatgpt.aspect_ratio" if provider == "chatgpt" else "gemini.aspect_ratio"
             ui_aspect = parse_aspect(str(self.get(aspect_key, "3:4")))
-            if not (256 <= width < height <= 8192 and max(width, height) >= 1000):
-                raise ValueError("portrait dimensions must be between 256 and 8192 pixels, longest side at least 1000")
+            if not (256 <= width <= height <= 8192 and max(width, height) >= 1000):
+                raise ValueError("square or portrait dimensions must be between 256 and 8192 pixels, longest side at least 1000")
             if aspect is None or ui_aspect is None or abs(width / height - aspect) > 0.001 or abs(aspect - ui_aspect) > 0.001:
                 raise ValueError("studio dimensions, studio.panel_aspect, and the selected provider's aspect ratio must match")
             if not 0 <= int(self.get("gemini.slot_retries", 2)) <= 5:
@@ -206,8 +206,16 @@ class Config:
         base = (p if p.is_absolute() else PROJECT_ROOT / p).resolve()
         return direct_child(base, self.out_folder) if self.out_folder else base
 
-    def asin_dir(self, asin: str) -> Path:
+    def source_asin_dir(self, asin: str) -> Path:
         return direct_child(self.out_root(), validate_asin(asin))
+
+    def asin_dir(self, asin: str) -> Path:
+        root = self.source_asin_dir(asin)
+        profile = self.get("studio.marketplace_profile")
+        if not profile:
+            return root
+        from .marketplaces import validate_marketplace
+        return direct_child(direct_child(root, "marketplaces"), validate_marketplace(profile["marketplace"]))
 
     def resolve(self, value: str | Path) -> Path:
         p = Path(value)

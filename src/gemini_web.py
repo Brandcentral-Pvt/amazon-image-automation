@@ -1138,7 +1138,7 @@ class GeminiWeb:
                 pass
 
         # Click 3:4 option
-        ar_opt_sel = self._sel("aspect_ratio_3_4", '')
+        ar_opt_sel = self._sel(f"aspect_ratio_{ratio.replace(':', '_')}", '')
         if ar_opt_sel:
             try:
                 if ar_opt_sel.startswith('//') or ar_opt_sel.startswith('xpath='):
@@ -1732,8 +1732,8 @@ class GeminiWeb:
                 width, height = image.size
                 minimum = int(check.get("min_long_side_px", 1000))
                 tolerance = float(check.get("aspect_tolerance", 0.03))
-                if max(width, height) < minimum or height <= width:
-                    raise GeminiError(f"Generated image must be portrait and at least {minimum}px: {width}x{height}")
+                if max(width, height) < minimum or height < width:
+                    raise GeminiError(f"Generated image must be square or portrait and at least {minimum}px: {width}x{height}")
                 if not any(abs(width / height - ratio) <= tolerance for ratio in aspect_targets(self.cfg)):
                     raise GeminiError(f"Generated image aspect does not match the requested panel: {width}x{height}")
                 raw_fingerprint = image_fingerprint(raw)
@@ -1741,8 +1741,8 @@ class GeminiWeb:
                     raise GeminiError("Gemini returned an uploaded reference image")
                 target = (int(self.cfg.get("studio.panel_width", 1536)),
                           int(self.cfg.get("studio.panel_height", 2048)))
-                if target[0] <= 0 or target[1] <= target[0]:
-                    raise GeminiError("Configured output dimensions must form a positive portrait panel")
+                if target[0] <= 0 or target[1] < target[0]:
+                    raise GeminiError("Configured output dimensions must form a positive square or portrait panel")
                 fitted = ImageOps.contain(image, target, Image.Resampling.LANCZOS)
                 panel = Image.new("RGB", target, "white")
                 panel.paste(fitted, ((target[0] - fitted.width) // 2, (target[1] - fitted.height) // 2))

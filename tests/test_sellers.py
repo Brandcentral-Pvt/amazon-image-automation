@@ -277,3 +277,67 @@ def test_admin_can_cancel_job_if_registered_directory_is_missing(setup_sellers):
     assert client.post("/api/outputs",headers=h["admin"],json={"name":"seller-a"}).status_code == 409
     assert data(client.post("/api/jobs/control",headers=h["admin"],json={"jobId":jobid,"action":"cancel"}))["status"] == "cancelled"
     assert data(update(client,h["admin"],a,active=False))["active"] is False
+
+
+def test_marketplace_preview_and_queue_enforce_seller_and_profile(setup_sellers):
+    client, app, cfg, admin, employees, h = setup_sellers
+    register_pair(client, employees, h)
+    bundle(scoped(cfg, "seller-a"), "Women's kurta", "red")
+    bundle(scoped(cfg, "seller-b"), "Running shoes", "blue")
+    request = {"asins": [ASIN], "marketplace": "myntra", "out": "seller-a"}
+    response = client.post("/api/generation/preview", headers=h["alice"], json=request)
+    profile = data(response)[0]
+    assert profile["category"] == "apparel"
+    assert profile["ratio"] == "3:4"
+    assert client.post("/api/generation/preview", headers=h["bob"], json=request).status_code == 403
+    payload = {**request, "slotSelections": {ASIN: [SLOT]}, "profileDigests": {ASIN: profile["profileDigest"]}}
+    assert client.post("/api/generate", headers=h["bob"], json=payload).status_code == 403
+    assert client.post("/api/generate", headers=h["alice"], json={**payload, "slotSelections": {ASIN: ["07_feature_highlight"]}}).status_code == 422
+    assert client.post("/api/generate", headers=h["alice"], json={**payload, "profileDigests": {ASIN: "stale"}}).status_code == 409
+    job = data(client.post("/api/generate", headers=h["alice"], json=payload), 202)
+    record = data(client.get(f"/api/jobs/{job['jobId']}", headers=h["alice"]))
+    assert record["marketplace"] == "myntra"
+    assert client.get(f"/api/asins/{ASIN}/slots?out=seller-a&marketplace=myntra", headers=h["bob"]).status_code == 403
+    assert client.post("/api/download", headers=h["bob"], json=request).status_code == 403
+
+
+def test_marketplace_review_download_and_legacy_outputs_are_separate(setup_sellers):
+    from src.marketplaces import scoped_market_config
+    client, app, cfg, admin, employees, h = setup_sellers
+    register_pair(client, employees, h)
+    base = scoped(cfg, "seller-a")
+    legacy = bundle(base, "Cooking pan", "red")
+    legacy_bytes = legacy.read_bytes()
+    market = scoped_market_config(base, ASIN, "amazon")
+    directory = market.asin_dir(ASIN)
+    generated = directory / "generated"
+    generated.mkdir(parents=True)
+    product = ProductData.from_dict(read_json(base.asin_dir(ASIN) / "product.json"))
+    refs = [image_fingerprint(p) for p in (base.asin_dir(ASIN) / "base_images").iterdir()]
+    prompts, _ = build_bundle(product, directory, market)
+    path = generated / f"{SLOT}.png"
+    Image.new("RGB", (2000, 2000), "blue").save(path)
+    record = {"status": "ok", "file": f"generated/{SLOT}.png", "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+              "image_fingerprint": image_fingerprint(path), "input_digest": compute_input_digest(market, prompts[0], refs)}
+    write_json(directory / "manifest.json", {"asin": ASIN, "source_digest": compute_source_digest(product, refs),
+                                             "slots": {SLOT: record}})
+    query = "?out=seller-a&marketplace=amazon"
+    slots = data(client.get(f"/api/asins/{ASIN}/slots{query}", headers=h["alice"]))
+    assert slots[0]["status"] == "completed" and "marketplace=amazon" in slots[0]["imageUrl"]
+    reviewed = data(client.post(f"/api/asins/{ASIN}/review{query}", headers=h["alice"],
+                               json={"approved": True, "slot_ids": [SLOT]}))
+    assert reviewed[0]["reviewStatus"] == "approved"
+    assert data(client.get(f"/api/asins/{ASIN}/slots?out=seller-a", headers=h["alice"]))[0]["reviewStatus"] == "pending"
+    archive = client.post("/api/download", headers=h["alice"],
+                          json={"asins": [ASIN], "marketplace": "amazon", "out": "seller-a", "approvedOnly": True})
+    assert archive.status_code == 200, archive.text
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as z:
+        assert z.namelist() == [f"{ASIN}/amazon/{ASIN}.MAIN.jpg"]
+        with Image.open(io.BytesIO(z.read(z.namelist()[0]))) as image:
+            assert image.format == "JPEG" and image.size == (2000, 2000)
+    assert legacy.read_bytes() == legacy_bytes
+    assert client.get(f"/api/asins/{ASIN}/slots{query}", headers=h["bob"]).status_code == 403
+    # Re-scrape changed source data invalidates only market lineage, not file bytes.
+    product.title = "Changed source"
+    write_json(base.asin_dir(ASIN) / "product.json", product.to_dict())
+    assert data(client.get(f"/api/asins/{ASIN}/slots{query}", headers=h["alice"]))[0]["status"] == "stale"

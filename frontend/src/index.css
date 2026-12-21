@@ -1588,3 +1588,9 @@ legend {
 }
 .gemini-profile-note svg { flex-shrink: 0; margin-top: 2px; }
 .gemini-connection.compact .gemini-connection-summary { margin-bottom: 7px; }
+
+.marketplace-preview { display: grid; gap: 1rem; margin: 1rem 0; }
+.marketplace-product { min-width: 0; padding: 1rem; border: 1px solid var(--border, #d9e0e8); border-radius: 0.65rem; }
+.marketplace-product legend { padding: 0 0.4rem; font-weight: 600; }
+.marketplace-product .slot-options { margin: 0.75rem 0; }
+.marketplace-product p { margin: 0.4rem 0; }

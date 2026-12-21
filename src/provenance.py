@@ -63,15 +63,16 @@ def current_proof(cfg: Config, asin: str, manifest: dict, *,
         directory = cfg.asin_dir(asin)
         if not isinstance(manifest, dict) or not manifest.get("source_digest"):
             return False, {}
-        product_path = directory / "product.json"
+        source = cfg.source_asin_dir(asin)
+        product_path = source / "product.json"
         if product_path.is_symlink():
             return False, {}
-        product = read_json(safe_child(directory, "product.json"), {})
+        product = read_json(safe_child(source, "product.json"), {})
         if (not isinstance(product, dict) or product.get("asin") != asin
                 or product.get("scrape_status") != "ok"
                 or manifest.get("stages", {}).get("scrape", {}).get("status") == "failed"):
             return False, {}
-        references = safe_child(directory, "base_images")
+        references = safe_child(source, "base_images")
         if not references.is_dir():
             return False, {}
         hashes = []

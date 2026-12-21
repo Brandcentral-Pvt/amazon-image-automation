@@ -46,6 +46,8 @@ from .gemini_session import (cdp_reachable, dedicated_profile_dir, open_automati
                              open_normal_login, verify_chatgpt_ui, verify_gemini_ui)
 from .jobs import JobConflict, JobManager, UNFINISHED, public_job, utc_now
 from .pipeline import Pipeline, PipelineCancelled, write_bundle_index
+from .marketplaces import (active_ids, export_jpeg, product_for, profile_digest,
+                           profile_for, scoped_market_config, validate_marketplace)
 from .provenance import current_proof as _current_proof
 from .prompt_gallery import SLOT_IDS
 from .utils import PROJECT_ROOT, direct_child, image_fingerprint, operation_lock as pipeline_lock, read_json, sha256_file, verify_generated_image, write_json
@@ -120,7 +122,17 @@ class ChangePasswordRequest(PasswordRequest):
     currentPassword: str = Field(min_length=1, max_length=128)
 
 
+Marketplace = Literal["amazon", "myntra", "flipkart", "ajio"]
+
+
+class MarketplacePreviewRequest(ASINRequest):
+    marketplace: Marketplace
+
+
 class GenerateRequest(ASINRequest):
+    marketplace: Marketplace | None = None
+    slotSelections: dict[str, list[str]] | None = None
+    profileDigests: dict[str, str] | None = None
     notes: str = Field(default="", max_length=10000)
     onlySlots: list[str] | None = Field(default=None, min_length=1, max_length=8)
     force: bool = False
@@ -136,6 +148,7 @@ class DownloadRequest(ASINRequest):
     asins: list[str] = Field(min_length=1, max_length=200)
     slotIds: list[str] | None = Field(default=None, min_length=1, max_length=8)
     approvedOnly: bool = False
+    marketplace: Marketplace | None = None
 
     @field_validator("slotIds")
     @classmethod
@@ -215,8 +228,7 @@ def _scoped_config(base: Config, folder: str | None) -> Config:
 
 def _asin_dir(cfg: Config, asin: str) -> Path:
     asin = normalize_asin(asin)
-    root = cfg.out_root().resolve()
-    return direct_child(root, asin)
+    return cfg.asin_dir(asin)
 
 
 def _manifest(cfg: Config, asin: str) -> dict:
@@ -229,7 +241,7 @@ def _manifest(cfg: Config, asin: str) -> dict:
 
 
 def _product(cfg: Config, asin: str) -> dict:
-    directory = _asin_dir(cfg, asin)
+    directory = cfg.source_asin_dir(asin)
     path = directory / "product.json"
     if path.is_symlink() or not path.resolve().is_relative_to(directory):
         raise ValueError("Product path is outside its ASIN directory.")
@@ -339,7 +351,12 @@ def _slots(cfg: Config, asin: str) -> list[dict]:
         status, validation_detail = _technical_state(cfg, data, path, source_current, expected_inputs.get(slot_id))
         review = _review(data, path, status == "completed")
         watermark = _watermark(data)
-        suffix = f"?out={cfg.out_folder}" if cfg.out_folder else ""
+        query = {"out": cfg.out_folder} if cfg.out_folder else {}
+        profile = cfg.get("studio.marketplace_profile")
+        if profile:
+            query["marketplace"] = profile["marketplace"]
+        from urllib.parse import urlencode
+        suffix = "?" + urlencode(query) if query else ""
         result.append({**spec, "status": status, "file": data.get("file"),
                        "validationDetail": validation_detail,
                        "imageUrl": (f"/api/asins/{asin}/slots/{slot_id}/image{suffix}"
@@ -378,7 +395,7 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
     active = {}
     latest_jobs = {}
     for job in manager.store.records():
-        if not _job_in_scope(job, cfg):
+        if not _job_in_scope(job, cfg) or job.get("payload", {}).get("marketplace"):
             continue
         for asin in job["asins"]:
             if asin not in rows and job["status"] not in UNFINISHED:
@@ -556,6 +573,30 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             if kind == "generate":
                 settings = worker_config(settings, user_id)
         auto_generate = bool(settings.get("studio.auto_generate_after_scrape", True))
+        if kind == "generate" and payload.get("marketplace"):
+            selections = payload["slotSelections"]
+            totals = {"ok": 0, "failed": 0, "slots_ok": 0, "slots_failed": 0}
+            event({"type": "plan", "slots_total": sum(map(len, selections.values()))})
+            for asin in payload["asins"]:
+                control()
+                selected = selections[asin]
+                try:
+                    market_settings = scoped_market_config(settings, asin, payload["marketplace"])
+                    profile = market_settings.get("studio.marketplace_profile")
+                    if profile_digest(profile) != payload["profileDigests"][asin]:
+                        raise ValueError("Marketplace profile changed after queueing. Preview and submit a new job.")
+                    pipe = Pipeline(market_settings, force=payload.get("force", False),
+                                    on_event=lambda e: event(e) if e.get("type") != "plan" else None,
+                                    check_control=control, user_id=user_id)
+                    result = pipe.generate([asin], only_slots=selected, user_id=user_id)
+                except PipelineCancelled:
+                    raise
+                except (ValueError, ConfigError) as exc:
+                    event({"type": "asin_failed", "asin": asin, "error": str(exc)})
+                    result = {"failed": 1, "slots_failed": len(selected)}
+                for key in totals:
+                    totals[key] += result.get(key, 0)
+            return totals
         if kind in {"generate", "scrape"}:
             pipe = Pipeline(settings, force=payload.get("force", False), on_event=event, check_control=control,
                            user_id=user_id)
@@ -848,15 +889,37 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                                           request.state.user["id"] in settings.get("api.worker_profiles", {})),
                        "maxWorkers": manager(request).max_workers})
 
+    def marketplace_settings(settings: Config, asin: str, marketplace: str | None) -> Config:
+        if not marketplace:
+            return settings
+        return scoped_market_config(settings, asin, validate_marketplace(marketplace))
+
+    @application.post("/api/generation/preview", dependencies=workspace)
+    def preview_generation(req: MarketplacePreviewRequest, request: Request):
+        settings = scoped_settings(request, req.out)
+        products = []
+        for asin in req.asins:
+            product = product_for(settings, asin)
+            profile = profile_for(product, req.marketplace)
+            market_settings = marketplace_settings(settings, asin, req.marketplace)
+            states = {slot["id"]: slot for slot in _slots(market_settings, asin)}
+            products.append({"asin": asin, "title": product.title, "scrapedCategory": product.category,
+                             **profile, "profileDigest": profile_digest(profile),
+                             "slots": [{**slot, "status": states[slot["id"]]["status"],
+                                        "reviewStatus": states[slot["id"]]["reviewStatus"]}
+                                       for slot in profile["slots"]]})
+        return api_ok(products)
+
     @application.post("/api/download", dependencies=workspace)
     def download_images(req: DownloadRequest, request: Request):
         """Stream the current, verified generated images of the requested products as a ZIP."""
         settings = scoped_settings(request, req.out)
         wanted = set(req.slotIds or [])
-        files: list[tuple[Path, str]] = []
+        files: list[tuple[Path, str, dict | None, str | None]] = []
         for asin in req.asins:
             try:
-                slots = _slots(settings, asin)
+                product_settings = marketplace_settings(settings, asin, req.marketplace)
+                slots = _slots(product_settings, asin)
             except HTTPException:
                 continue  # unknown here; other requested products are still packed
             for slot in slots:
@@ -864,17 +927,33 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                     continue
                 if req.approvedOnly and slot["reviewStatus"] != "approved":
                     continue
-                path = _image_path(settings, asin, {"file": slot.get("file")})
+                path = _image_path(product_settings, asin, {"file": slot.get("file")})
                 if path:
-                    files.append((path, f"{asin}/{path.name}"))
+                    profile = product_settings.get("studio.marketplace_profile")
+                    if profile:
+                        export_file = next(spec["exportFile"] for spec in profile["slots"] if spec["id"] == slot["id"])
+                        name = f"{asin}/{req.marketplace}/{export_file}"
+                    else:
+                        name = f"{asin}/{path.name}"
+                    files.append((path, name, profile, slot.get("imageVersion")))
         if not files:
             raise HTTPException(404, "No approved images to download yet." if req.approvedOnly
                                 else "No completed images to download yet.")
         # Images are already compressed, so they are stored rather than deflated.
         archive = tempfile.SpooledTemporaryFile(max_size=32 * 1024 * 1024)
-        with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
-            for path, name in files:
-                bundle.write(path, name)
+        try:
+            with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
+                for path, name, profile, digest in files:
+                    if profile:
+                        data = export_jpeg(path, profile)
+                        if _digest(path) != digest:
+                            raise ValueError("Image changed during export; refresh and try again.")
+                        bundle.writestr(name, data)
+                    else:
+                        bundle.write(path, name)
+        except (OSError, ValueError) as exc:
+            archive.close()
+            raise HTTPException(409, str(exc)) from exc
         size = archive.tell()
         archive.seek(0)
 
@@ -886,17 +965,17 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 archive.close()
 
         label = req.asins[0] if len(req.asins) == 1 else f"{len(req.asins)}-products"
-        filename = f"{settings.out_folder or 'images'}-{label}.zip"
+        filename = f"{settings.out_folder or 'images'}-{label}{'-' + req.marketplace if req.marketplace else ''}.zip"
         return StreamingResponse(chunks(), media_type="application/zip", headers={
             "Content-Disposition": f'attachment; filename="{filename}"', "Content-Length": str(size),
             "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff",
             "X-Image-Count": str(len(files))})
 
     @application.get("/api/asins/{asin}/plan", dependencies=workspace)
-    def get_plan(asin: str, request: Request, out: str = ""):
+    def get_plan(asin: str, request: Request, out: str = "", marketplace: Marketplace | None = None):
         """The saved creative plan: who planned it, the invented model, and each panel prompt."""
         asin = normalize_asin(asin)
-        settings = scoped_settings(request, out)
+        settings = marketplace_settings(scoped_settings(request, out), asin, marketplace)
         directory = _asin_dir(settings, asin)
         path = directory / "prompts" / "prompts.json"
         if path.is_symlink() or not path.resolve().is_relative_to(directory):
@@ -959,14 +1038,15 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         return enqueue(request, "scrape", req.model_dump())
 
     @application.get("/api/asins/{asin}/slots", dependencies=workspace)
-    def get_slots(asin: str, request: Request, out: str = ""):
-        return api_ok(_slots(scoped_settings(request, out), normalize_asin(asin)))
+    def get_slots(asin: str, request: Request, out: str = "", marketplace: Marketplace | None = None):
+        asin = normalize_asin(asin)
+        return api_ok(_slots(marketplace_settings(scoped_settings(request, out), asin, marketplace), asin))
 
     @application.get("/api/asins/{asin}/slots/{slot_id}/image", dependencies=workspace)
-    def get_slot_image(asin: str, slot_id: str, request: Request, out: str = ""):
+    def get_slot_image(asin: str, slot_id: str, request: Request, out: str = "", marketplace: Marketplace | None = None):
         asin, slot_id = normalize_asin(asin), normalize_slot(slot_id)
-        settings = scoped_settings(request, out)
-        if slot_id not in SLOT_IDS:
+        settings = marketplace_settings(scoped_settings(request, out), asin, marketplace)
+        if slot_id not in active_ids(settings):
             raise HTTPException(404, "Slot not found.")
         slot = _manifest(settings, asin).get("slots", {}).get(slot_id, {})
         path = _image_path(settings, asin, slot)
@@ -976,10 +1056,10 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                             headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
 
     @application.post("/api/asins/{asin}/review", dependencies=workspace)
-    def review_asin(asin: str, req: ReviewRequest, request: Request, out: str = ""):
+    def review_asin(asin: str, req: ReviewRequest, request: Request, out: str = "", marketplace: Marketplace | None = None):
         asin = normalize_asin(asin)
         with operation_lock:
-            settings = scoped_settings(request, out, write=True)
+            settings = marketplace_settings(scoped_settings(request, out, write=True), asin, marketplace)
             return save_review(asin, req, request, settings)
 
     def save_review(asin: str, req: ReviewRequest, request: Request, settings: Config):
@@ -991,8 +1071,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             if not manifest:
                 raise HTTPException(404, "ASIN not found.")
             slots = manifest.get("slots", {})
-            selected = req.slot_ids or [slot_id for slot_id in SLOT_IDS if slots.get(slot_id, {}).get("status") == "ok"]
-            if not set(selected).issubset(SLOT_IDS):
+            selected = req.slot_ids or [slot_id for slot_id in active_ids(settings) if slots.get(slot_id, {}).get("status") == "ok"]
+            if not set(selected).issubset(active_ids(settings)):
                 raise HTTPException(422, "Review must use canonical slot IDs.")
             if not selected:
                 raise HTTPException(409, "There are no generated images to review.")
@@ -1019,7 +1099,23 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
 
     @application.post("/api/generate", dependencies=workspace, status_code=202)
     def start_generation(req: GenerateRequest, request: Request):
-        scoped_settings(request, req.out, write=True)
+        settings = scoped_settings(request, req.out, write=True)
+        if req.marketplace:
+            if req.notes or req.onlySlots or not req.slotSelections or not req.profileDigests:
+                raise HTTPException(422, "Marketplace jobs require previewed per-product selections, not creative notes or global slots.")
+            if set(req.slotSelections) != set(req.asins) or set(req.profileDigests) != set(req.asins):
+                raise HTTPException(422, "Preview and select slots for every requested ASIN.")
+            for asin in req.asins:
+                profile = profile_for(product_for(settings, asin), req.marketplace)
+                selected = req.slotSelections[asin]
+                if (not selected or len(selected) != len(set(selected))
+                        or not set(selected).issubset({slot["id"] for slot in profile["slots"]})):
+                    raise HTTPException(422, f"{asin}: select valid category-specific slots.")
+                if req.profileDigests[asin] != profile_digest(profile):
+                    raise HTTPException(409, f"{asin}: profile changed; refresh the generation preview.")
+            return enqueue(request, "generate", req.model_dump())
+        if req.slotSelections is not None or req.profileDigests is not None:
+            raise HTTPException(422, "Select a marketplace for per-product slot selections.")
         if req.onlySlots:
             allowed = {item["id"] for item in _catalog(cfg())}
             if not set(req.onlySlots).issubset(allowed):

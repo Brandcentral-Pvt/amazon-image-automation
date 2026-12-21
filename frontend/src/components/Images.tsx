@@ -1,17 +1,19 @@
 import { useEffect, useRef, useState } from "react";
 import { Download, Expand, ImageOff, X } from "lucide-react";
 import { useApi } from "../context";
-import type { Slot } from "../types";
+import type { Slot, Marketplace } from "../types";
 import { Badge, ErrorNotice, Loading } from "./Common";
 
 export function ImageCard({
   asin,
+  marketplace,
   slot,
   selected,
   onSelect,
   onRegenerate,
 }: {
   asin: string;
+  marketplace?: Marketplace;
   slot: Slot;
   selected?: boolean;
   onSelect?: (selected: boolean) => void;
@@ -51,7 +53,7 @@ export function ImageCard({
       if (objectUrl) URL.revokeObjectURL(objectUrl);
     };
   }, [api, slot.imageUrl, slot.generatedAt, slot.imageVersion, attempt]);
-  const fileName = `${asin}_${(slot.targetFile || slot.id + ".png").split(/[\\/]/).pop()}`;
+  const fileName = `${asin}_${marketplace ? marketplace + "_" : ""}${(slot.targetFile || slot.id + ".png").split(/[\\/]/).pop()}`;
   return (
     <article className="image-card">
       <div className="image-preview">
@@ -123,7 +125,7 @@ export function ImageCard({
               download={fileName}
             >
               <Download size={14} />
-              Download
+              {marketplace ? "PNG master" : "Download"}
             </a>
           )}
           {onRegenerate && (
@@ -161,7 +163,7 @@ export function ImageCard({
           {url && (
             <a className="button primary" href={url} download={fileName}>
               <Download size={16} />
-              Download image
+              {marketplace ? "Download PNG master" : "Download image"}
             </a>
           )}
         </div>

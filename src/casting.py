@@ -143,6 +143,9 @@ def local_casting(product: ProductData, cfg: Config | None = None,
         audience = override.get("audience", audience)
         age = override.get("age_group", age)
         apparel = bool(override.get("model_required", apparel))
+    profile = cfg.get("studio.marketplace_profile") if cfg else None
+    if profile:
+        apparel = profile["modelRequired"]
     policy = cfg.get("studio.model_policy", "fresh") if cfg else "fresh"
     identity: dict[str, str] = {}
     if not apparel:

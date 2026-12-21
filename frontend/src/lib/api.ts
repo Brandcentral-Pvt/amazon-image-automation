@@ -215,6 +215,7 @@ export class ApiClient {
     out?: string;
     slotIds?: string[];
     approvedOnly?: boolean;
+    marketplace?: "amazon" | "myntra" | "flipkart" | "ajio";
   }): Promise<Blob> {
     const response = await this.fetch(
       "/api/download",

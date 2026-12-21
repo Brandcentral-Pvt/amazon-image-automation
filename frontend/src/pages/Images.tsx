@@ -1,6 +1,6 @@
 import { useSearchParams } from "react-router-dom";
 import { useResource } from "../context";
-import type { Asin, Slot } from "../types";
+import type { Asin, Slot, Marketplace } from "../types";
 import {
   Empty,
   ErrorNotice,
@@ -8,11 +8,15 @@ import {
   Loading,
   Panel,
 } from "../components/Common";
+import { MarketplaceSelect, MARKETPLACES } from "../components/MarketplaceSelect";
+import { PlanPanel } from "../components/PlanPanel";
 import { SlotWorkspace } from "./Asins";
 
 export function ImagesPage() {
   const [params, setParams] = useSearchParams();
   const asin = params.get("asin") || "";
+  const rawMarket = params.get("marketplace");
+  const marketplace = MARKETPLACES.find(([id]) => id === rawMarket)?.[0] || "";
   const products = useResource<Asin[]>("/api/asins", 15000);
   return (
     <>
@@ -27,7 +31,7 @@ export function ImagesPage() {
           <select
             value={asin}
             onChange={(e) =>
-              setParams(e.target.value ? { asin: e.target.value } : {})
+              setParams({ ...(e.target.value ? { asin: e.target.value } : {}), ...(marketplace ? { marketplace } : {}) })
             }
           >
             <option value="">Select a product</option>
@@ -38,6 +42,7 @@ export function ImagesPage() {
             ))}
           </select>
         </label>
+        <MarketplaceSelect value={marketplace} legacy onChange={value => setParams({ ...(asin ? { asin } : {}), ...(value ? { marketplace: value } : {}) })} />
         <ErrorNotice
           error={products.error}
           onRetry={() => void products.refetch()}
@@ -45,7 +50,7 @@ export function ImagesPage() {
         {products.isPending && <Loading />}
       </Panel>
       {asin ? (
-        <ImageLibraryProduct key={asin} asin={asin} />
+        <ImageLibraryProduct key={asin + marketplace} asin={asin} marketplace={marketplace} />
       ) : (
         <Panel>
           <Empty title="Choose a product to review">
@@ -58,18 +63,22 @@ export function ImagesPage() {
   );
 }
 
-function ImageLibraryProduct({ asin }: { asin: string }) {
+function ImageLibraryProduct({ asin, marketplace }: { asin: string; marketplace: Marketplace | "" }) {
   const slots = useResource<Slot[]>(
-    `/api/asins/${encodeURIComponent(asin)}/slots`,
+    `/api/asins/${encodeURIComponent(asin)}/slots${marketplace ? `?marketplace=${marketplace}` : ""}`,
     5000,
   );
   return (
+    <>
+    {marketplace && <PlanPanel asin={asin} marketplace={marketplace} />}
     <SlotWorkspace
       asin={asin}
+      marketplace={marketplace}
       slots={slots.data || []}
       pending={slots.isPending}
       error={slots.error}
       onRefresh={() => void slots.refetch()}
     />
+    </>
   );
 }

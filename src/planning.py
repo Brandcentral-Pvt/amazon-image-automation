@@ -103,6 +103,8 @@ def plan_input_digest(cfg: Config, product: Any, ref_hashes: list[str],
             "casting": cfg.get("casting.overrides", {}),
         },
     }
+    if cfg.get("studio.marketplace_profile"):
+        data["marketplace_profile"] = cfg.get("studio.marketplace_profile")
     return hashlib.sha256(
         json.dumps(data, sort_keys=True, ensure_ascii=False, default=str).encode()
     ).hexdigest()
@@ -220,6 +222,13 @@ def build_plan_request(product: Any, casting: dict[str, Any], brief: dict[str, A
         "- 07_feature_highlight: Editorial feature callout — 3–5 key attributes (material, construction, fit, versatility) with MINIMAL supporting graphics. NO spec tables, NO measurement grids, NO icon arrays.\n"
         "- 08_detail_closeup: Tight macro detail — ONE focused close-up showing texture, stitching, hardware, fabric hand-feel or finish. NO text overlays, NO measurement graphics, NO callout lines.",
     ]
+    profile = cfg.get("studio.marketplace_profile")
+    if profile:
+        parts.append("MARKETPLACE OVERRIDE (authoritative): " + json.dumps(profile, ensure_ascii=False)
+                     + ". Use the selected marketplace background and category slots rather than the Amazon defaults above. "
+                     "The eight canonical IDs remain the JSON schema; unused slots will be discarded. "
+                     "No promotional text or graphics in any selected slot. Only the model identity and casting "
+                     "will be used; executable slot instructions are governed by the marketplace preset.")
     if extra_notes.strip():
         parts.append("SELLER NOTES (follow unless they conflict with product fidelity, "
                      "age appropriateness or platform rules):\n" + extra_notes.strip())

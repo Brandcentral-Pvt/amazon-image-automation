@@ -3,8 +3,8 @@ import { Link, useNavigate, useParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, Plus, Search } from "lucide-react";
 import { useApi, useResource, useSession } from "../context";
-import { formatDate, parseAsins } from "../lib/api";
-import type { Asin, Slot } from "../types";
+import { formatDate, parseAsins, withOutputFolder } from "../lib/api";
+import type { Asin, Slot, Marketplace, MarketplaceProduct } from "../types";
 import {
   Badge,
   Empty,
@@ -357,12 +357,14 @@ export function AsinDetail() {
 
 export function SlotWorkspace({
   asin,
+  marketplace = "",
   slots,
   pending,
   error,
   onRefresh,
 }: {
   asin: string;
+  marketplace?: Marketplace | "";
   slots: Slot[];
   pending: boolean;
   error?: unknown;
@@ -399,7 +401,7 @@ export function SlotWorkspace({
     setBusy(true);
     try {
       await api.post(
-        `/api/asins/${encodeURIComponent(asin)}/review${output ? `?out=${encodeURIComponent(output)}` : ""}`,
+        withOutputFolder(`/api/asins/${encodeURIComponent(asin)}/review${marketplace ? `?marketplace=${marketplace}` : ""}`, output),
         {
           approved,
           notes: notes.trim(),
@@ -425,9 +427,11 @@ export function SlotWorkspace({
     setBusy(true);
     setActionError(null);
     try {
+      const preview = marketplace ? await api.post<MarketplaceProduct[]>("/api/generation/preview", { asins: [asin], marketplace, out: output }) : [];
       const job = await api.post<{ jobId: string }>("/api/generate", {
         asins: [asin],
-        onlySlots: [regenerate.id],
+        ...(marketplace ? { marketplace, slotSelections: { [asin]: [regenerate.id] },
+          profileDigests: { [asin]: preview[0].profileDigest } } : { onlySlots: [regenerate.id] }),
         force: true,
         out: output,
       });
@@ -448,7 +452,7 @@ export function SlotWorkspace({
         <p className="muted">
           Check product identity, garment details, model consistency, text and
           image quality before approval. Technical completion alone does not
-          approve an image.
+          approve an image. {marketplace && "ZIP downloads export marketplace JPEGs; individual previews retain PNG masters."}
         </p>
         <div className="review-form">
           <label className="grow">
@@ -470,6 +474,7 @@ export function SlotWorkspace({
               {available.length > 0 && (
                 <DownloadZipButton
                   asins={[asin]}
+                  marketplace={marketplace || undefined}
                   slotIds={targetIds.length ? targetIds : undefined}
                   className="button secondary"
                   label={
@@ -482,6 +487,7 @@ export function SlotWorkspace({
               {approvedCount > 0 && !targetIds.length && (
                 <DownloadZipButton
                   asins={[asin]}
+                  marketplace={marketplace || undefined}
                   approvedOnly
                   className="button secondary"
                   label={`Download approved (${approvedCount})`}
@@ -548,6 +554,7 @@ export function SlotWorkspace({
             .map((slot) => (
               <ImageCard
                 asin={asin}
+                marketplace={marketplace || undefined}
                 slot={slot}
                 key={`${asin}/${slot.id}`}
                 selected={targetIds.includes(slot.id)}

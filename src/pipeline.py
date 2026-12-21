@@ -11,10 +11,11 @@ from .backends import get_driver, image_check_cfg, provider_name
 from .casting import CAST_VERSION, MODEL_SLOT_IDS, local_casting
 from .downloader import download_base_images
 from .models import ProductData
+from .marketplaces import active_ids, profile_for
 from .product_brief import BRIEF_VERSION, product_brief
 from .prompt_gallery import GALLERY_VERSION, SLOT_IDS
 from .prompts import PROMPT_VERSION, build_bundle, save_prompt_bundle
-from .tracker import build_tracker
+from .tracker import build_tracker, NullTracker
 from .utils import (aspect_targets, atomic_write_bytes, ensure_dir, human_delay,
                     image_fingerprint, iter_real_files, log, operation_lock,
                     read_json, safe_child, sha256_file, utc_now, validate_asin,
@@ -68,6 +69,8 @@ def compute_input_digest(cfg: Config, item: dict, ref_hashes: list[str], *, incl
             "dimensions": [cfg.get("studio.panel_width", 1536), cfg.get("studio.panel_height", 2048)],
             "format": "PNG",
             "image_check": image_check}
+    if cfg.get("studio.marketplace_profile"):
+        data["marketplace_profile"] = cfg.get("studio.marketplace_profile")
     if include_watermark:
         enabled = bool(cfg.get("watermark.enabled", False))
         data["watermark"] = {"enabled": enabled}
@@ -83,7 +86,7 @@ def write_bundle_index(cfg: Config, asin: str, manifest: dict[str, Any]) -> None
     lines = [f"# {asin}: image bundle", "", str(manifest.get("product", {}).get("title", "")), "",
              "Technical success does not certify product fidelity or marketplace compliance. Review every image before use.", "",
              "| Slot | File | Technical status | Human review |", "|---|---|---|---|"]
-    for sid in SLOT_IDS:
+    for sid in active_ids(cfg):
         slot = manifest.get("slots", {}).get(sid, {})
         review = slot.get("review_status", "pending")
         record = slot.get("review", {})
@@ -101,7 +104,7 @@ class Pipeline:
         cfg.validate()
         self.cfg, self.dry_run, self.force = cfg, dry_run, force
         self.on_event, self.check_control = on_event, check_control
-        self.tracker = build_tracker(cfg)
+        self.tracker = NullTracker() if cfg.get("studio.marketplace_profile") else build_tracker(cfg)
         self.user_id = user_id
 
     def _checkpoint(self) -> None:
@@ -120,7 +123,7 @@ class Pipeline:
 
     def load_manifest(self, asin: str) -> dict[str, Any]:
         manifest = read_json(self.manifest_path(asin), {}) or {}
-        manifest.update(asin=asin, provider=provider_name(self.cfg), expected_slots=list(SLOT_IDS))
+        manifest.update(asin=asin, provider=provider_name(self.cfg), expected_slots=active_ids(self.cfg))
         manifest.setdefault("created_at", utc_now())
         manifest.setdefault("stages", {})
         manifest.setdefault("slots", {})
@@ -133,12 +136,12 @@ class Pipeline:
     def report(self, asin: str, product: ProductData | None, manifest: dict[str, Any],
                status: str, error: str = "") -> None:
         manifest["status"] = status
-        slots_done = sum(manifest.get("slots", {}).get(s, {}).get("status") == "ok" for s in SLOT_IDS)
+        slots_done = sum(manifest.get("slots", {}).get(s, {}).get("status") == "ok" for s in active_ids(self.cfg))
         job = {"asin": asin, "status": status,
                "product_title": (product.title if product else manifest.get("product", {}).get("title", ""))[:250],
                "brand": product.brand if product else manifest.get("product", {}).get("brand", ""),
                "base_images_found": len(self._reference_files(asin, validate=False)),
-               "slots_done": f"{slots_done}/8", "bundle_path": str(self.asin_dir(asin)),
+               "slots_done": f"{slots_done}/{len(active_ids(self.cfg))}", "bundle_path": str(self.asin_dir(asin)),
                "error": error[:400], "updated_at": utc_now()}
         self.save_manifest(asin, manifest)
         try:
@@ -148,7 +151,7 @@ class Pipeline:
 
     def _reference_files(self, asin: str, validate: bool = True) -> list[Path]:
         from PIL import Image
-        directory = safe_child(self.asin_dir(asin), "base_images")
+        directory = safe_child(self.cfg.source_asin_dir(asin), "base_images")
         paths = [p for p in iter_real_files(directory)
                  if p.suffix.lower() in {".png", ".jpg", ".jpeg", ".webp"}]
         checked = []
@@ -344,11 +347,12 @@ class Pipeline:
         contract = compute_input_digest(self.cfg, {"prompt": ""}, hashes, include_watermark=False)
         doc = read_json(safe_child(adir, "prompts", "prompts.json"), {}) or {}
         items = doc.get("slots", []) if isinstance(doc, dict) else []
-        valid = (isinstance(items, list) and len(items) == len(SLOT_IDS)
+        ids = active_ids(self.cfg)
+        valid = (isinstance(items, list) and len(items) == len(ids)
                  and all(isinstance(item, dict) and item.get("slot_id") == sid
                          and item.get("order") == i and item.get("target_file") == f"{sid}.png"
                          and isinstance(item.get("prompt"), str) and item["prompt"].strip()
-                         for i, (sid, item) in enumerate(zip(SLOT_IDS, items), 1))
+                         for i, (sid, item) in enumerate(zip(ids, items), 1))
                  and doc.get("asin") == asin and doc.get("provider") == provider_name(self.cfg)
                  and doc.get("version") == PROMPT_VERSION)
         if valid and doc.get("source_digest") is None:
@@ -362,7 +366,7 @@ class Pipeline:
                 for item in items)
         elif valid:
             valid = doc.get("source_digest") == source and doc.get("contract_digest") == contract
-        refresh = self.force and set(selected) == set(SLOT_IDS) and not self.dry_run
+        refresh = self.force and set(selected) == set(ids) and not self.dry_run
         if valid and not refresh:
             # Corrections are explicit only for selected replacements. Preserve
             # the base casting, background and every unselected prompt digest.
@@ -386,8 +390,8 @@ class Pipeline:
     def generate(self, asins: list[str], only_slots: list[str] | None = None,
                  extra_notes: str = "", user_id: str | None = None) -> dict[str, Any]:
         asins = self._asins(asins)
-        selected = list(SLOT_IDS) if only_slots is None else list(dict.fromkeys(only_slots))
-        if not selected or any(s not in SLOT_IDS for s in selected):
+        selected = active_ids(self.cfg) if only_slots is None else list(dict.fromkeys(only_slots))
+        if not selected or any(s not in active_ids(self.cfg) for s in selected):
             raise ValueError("only_slots must contain one or more canonical slot IDs")
         if user_id:
             self.user_id = user_id
@@ -401,7 +405,7 @@ class Pipeline:
                 product = None
                 prepared = False
                 try:
-                    data = read_json(safe_child(self.asin_dir(asin), "product.json"))
+                    data = read_json(safe_child(self.cfg.source_asin_dir(asin), "product.json"))
                     if not data:
                         raise ValueError("Missing or corrupt product.json; scrape this ASIN first")
                     product = ProductData.from_dict(data)
@@ -409,6 +413,9 @@ class Pipeline:
                         raise ValueError("Stored product ASIN does not match its directory")
                     if product.scrape_status != "ok":
                         raise ValueError(product.scrape_error or "The current product scrape was unsuccessful")
+                    profile = self.cfg.get("studio.marketplace_profile")
+                    if profile and profile_for(product, profile["marketplace"]) != profile:
+                        raise ValueError("Product category or marketplace profile changed; preview the product again.")
                     refs = self._reference_files(asin)
                     bundle = self._planned_bundle(asin, product, refs, selected, extra_notes)
                     prepared = True
@@ -453,7 +460,7 @@ class Pipeline:
             raise ValueError("Product reference images are mandatory")
         adir = self.asin_dir(asin)
         gen_dir = ensure_dir(safe_child(adir, "generated"))
-        selected = set(SLOT_IDS if only_slots is None else only_slots)
+        selected = set(active_ids(self.cfg) if only_slots is None else only_slots)
         manifest = self.load_manifest(asin)
         manifest["product"] = product.to_dict()
         fingerprints = [image_fingerprint(p) for p in refs]
@@ -759,8 +766,8 @@ class Pipeline:
         return self._finish(asin, product, manifest, ok, failed)
 
     def _finish(self, asin, product, manifest, ok, failed) -> dict[str, int]:
-        complete = sum(manifest["slots"].get(s, {}).get("status") == "ok" for s in SLOT_IDS)
-        status = "generated" if complete == 8 else "partial" if complete else "failed"
+        complete = sum(manifest["slots"].get(s, {}).get("status") == "ok" for s in active_ids(self.cfg))
+        status = "generated" if complete == len(active_ids(self.cfg)) else "partial" if complete else "failed"
         manifest["stages"]["generate"] = {"status": status, "ok": complete, "failed": failed, "at": utc_now()}
         self.report(asin, product, manifest, status, f"{failed} requested slot(s) failed" if failed else "")
         self._write_index(asin, manifest)

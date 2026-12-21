@@ -530,3 +530,59 @@ Replacing the full eight-image set explicitly creates a fresh plan and
 clears prior approvals. Changed product facts, reference pixels, or generation
 settings still invalidate old provenance; old approvals are never transferred
 to changed inputs. A retry resumes valid outputs rather than replacing them.
+
+## Marketplace generation workspace
+
+The Generation page now uses the selected target marketplace and **saved Amazon product facts**, not manual Creative Notes or a user-selected category. Enter already-scraped ASINs, select a marketplace, load image requirements, and select the desired slots for each product. Mixed-category batches can have different slot counts and dimensions. The server recomputes and validates each profile before queueing and again at execution. Missing/failed scrapes must be corrected first.
+
+| Target | Apparel production preset | Other categories |
+| --- | --- | --- |
+| Amazon India | 1536 × 2048 (3:4) | 2000 × 2000 (1:1) |
+| Myntra | 1200 × 1600 (3:4) | 1200 × 1600 (3:4) |
+| Flipkart | 1500 × 2000 (3:4) | 1600 × 1600 (1:1) |
+| AJIO | 1600 × 2000 (4:5) | 1600 × 2000 (4:5) |
+
+These are versioned production presets, not a guarantee of listing approval. Amazon's
+[India image requirements](https://sellercentral.amazon.in/help/hub/reference/external/G9D4LHG7VDLCMHTY)
+and [clothing guide](https://sellercentral.amazon.in/gp/help/external/G200498950?locale=en-IN)
+inform its defaults. The [Myntra](https://documentation.fynd.com/commerce/docs/openapi/listings-management/myntra/image-guidelines-myntra),
+[Flipkart](https://documentation.fynd.com/commerce/docs/openapi/listings-management/flipkart/image-guidelines-flipkart)
+and [AJIO](https://documentation.fynd.com/commerce/docs/openapi/listings-management/ajio/image-guidelines-ajio)
+presets use the Fynd integration guidelines; confirm the marketplace's current
+seller vertical template before upload. Unknown categories use conservative
+generic slots with a warning. Category eligibility, missing source angles,
+actual product fidelity, image content, and account-specific restrictions require human review.
+Do not publish generated images that misrepresent the real product.
+
+The server resolves categories from the scraped breadcrumb, title and type
+attributes, including apparel (sarees, ethnic sets, topwear, bottomwear and kids),
+footwear, jewellery, accessories, bags, beauty, grocery, electronics and home.
+The preset supplies the slot instructions, dimensions and background; client requests
+cannot override these values. Existing plans and valid completed images are reused
+within each marketplace set, unless explicit replacement is selected.
+
+Storage is additive:
+`<seller>/<ASIN>/marketplaces/<marketplace>/{generated,prompts,manifest.json}`.
+Original `product.json` and `base_images` are read from the original ASIN directory.
+Legacy eight-panel outputs remain untouched and accessible as **Legacy image set**
+in Image Library. Select the new marketplace in Image Library to review its plan,
+approve/reject individual slots, regenerate and download the selected set.
+ZIP exports contain JPEG files with exact preset dimensions and 72 DPI/sRGB
+metadata (Amazon variant codes and AJIO sequence names where applicable).
+Myntra and AJIO enforce the documented JPEG file-size ranges at export;
+if the image cannot meet the range at the target dimensions, export fails rather
+than resizing, fabricating bytes or silently returning a nonconforming file.
+Individual preview downloads remain PNG masters.
+
+Existing CLI, auto-generation after scrape, and legacy API contracts are preserved.
+The latter continue to use the legacy pack; disable `studio.auto_generate_after_scrape`
+if you want only manually selected marketplace jobs. Marketplace jobs are visible in
+the job queue; the existing dashboard aggregate totals and legacy tracking CSV
+continue to describe legacy image sets. Dedicated browser profiles and seller
+authorization are unchanged. No database migration is needed.
+
+Before deploying, run one authenticated generation and JPEG export per marketplace,
+including a square hard-goods image and AJIO 4:5 image. Provider web interfaces
+may not honor all requested ratios; mismatched images are rejected, not silently
+stretched to the requested size. An offline pass cannot certify that Gemini or
+ChatGPT currently supplies every requested aspect ratio.
