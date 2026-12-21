@@ -1,0 +1,28 @@
+{
+  "name": "amazon-image-automation",
+  "version": "1.0.0",
+  "description": "A local pipeline for turning Amazon product references into eight image panels using either the Gemini or ChatGPT website. It scrapes product facts and images, prepares provider-aware prompts, controls an authenticated local browser session, saves verified PNG files, and records a separate manual review decision. The dashboard uses the same Python pipeline through an authenticated local API.",
+  "main": "index.js",
+  "directories": {
+    "test": "tests"
+  },
+  "scripts": {
+    "test": "echo \"Error: no test specified\" && exit 1"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Brandcentral-Pvt/amazon-image-automation.git"
+  },
+  "keywords": [],
+  "author": "",
+  "license": "ISC",
+  "type": "module",
+  "bugs": {
+    "url": "https://github.com/Brandcentral-Pvt/amazon-image-automation/issues"
+  },
+  "homepage": "https://github.com/Brandcentral-Pvt/amazon-image-automation#readme",
+  "dependencies": {
+    "@lightpanda/browser": "^2.0.3",
+    "playwright-core": "^1.66.1"
+  }
+}
