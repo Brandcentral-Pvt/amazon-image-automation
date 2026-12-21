@@ -1,17 +1,20 @@
 import { useState } from "react";
 import { Download } from "lucide-react";
 import { useApi, useSession } from "../context";
+import type { Marketplace } from "../types";
 import { saveBlob } from "../lib/api";
 
 /** Download the completed images of one or more products as a single ZIP. */
 export function DownloadZipButton({
   asins,
+  marketplace,
   slotIds,
   approvedOnly = false,
   label,
   className = "button secondary small",
 }: {
   asins: string[];
+  marketplace?: Marketplace;
   slotIds?: string[];
   approvedOnly?: boolean;
   label: string;
@@ -30,13 +33,14 @@ export function DownloadZipButton({
         asins,
         out: output,
         approvedOnly,
+        ...(marketplace ? { marketplace } : {}),
         ...(slotIds?.length ? { slotIds } : {}),
       });
       const subject =
         asins.length === 1 ? asins[0] : `${asins.length}-products`;
       saveBlob(
         blob,
-        `${output || "images"}-${subject}${approvedOnly ? "-approved" : ""}.zip`,
+        `${output || "images"}-${subject}${marketplace ? `-${marketplace}` : ""}${approvedOnly ? "-approved" : ""}.zip`,
       );
     } catch (error) {
       setProblem(error instanceof Error ? error.message : String(error));

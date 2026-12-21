@@ -1,6 +1,6 @@
 import { useResource } from "../context";
 import { ApiError } from "../lib/api";
-import type { CreativePlan } from "../types";
+import type { CreativePlan, Marketplace } from "../types";
 import { Badge, ErrorNotice, Loading, Panel } from "./Common";
 
 const PLANNERS: Record<string, string> = {
@@ -10,9 +10,9 @@ const PLANNERS: Record<string, string> = {
 };
 
 /** Who planned this product's image set, the model it invented, and every panel prompt. */
-export function PlanPanel({ asin }: { asin: string }) {
+export function PlanPanel({ asin, marketplace = "" }: { asin: string; marketplace?: Marketplace | "" }) {
   const plan = useResource<CreativePlan>(
-    `/api/asins/${encodeURIComponent(asin)}/plan`,
+    `/api/asins/${encodeURIComponent(asin)}/plan${marketplace ? `?marketplace=${marketplace}` : ""}`,
   );
   const missing = plan.error instanceof ApiError && plan.error.status === 404;
   return (

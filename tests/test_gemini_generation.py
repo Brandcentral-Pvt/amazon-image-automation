@@ -16,6 +16,7 @@ from src.downloader import download_base_images, _allowed_image_url
 from src.gemini_web import (
     GeminiError, GeminiSubmissionUncertain, GeminiWeb,
     JS_COUNT_BLOCKS, JS_COUNT_LAST, JS_LAST_TEXT, JS_UPLOAD_PENDING,
+    JS_GENERATED_SOURCES, JS_NEW_GENERATED,
     JS_UPLOAD_PREVIEWS, JS_USER_MESSAGES,
 )
 from src.models import ProductData
@@ -137,7 +138,7 @@ class DriverTests(unittest.TestCase):
         driver = self.prepared_generation()
         with patch("src.gemini_web.human_delay") as pacing:
             driver.generate_image("a complete image prompt", [self.ref], self.root / "one.png")
-            with self.assertRaisesRegex(GeminiError, "completed panel"):
+            with self.assertRaisesRegex(GeminiSubmissionUncertain, "automatic resend stopped"):
                 driver.generate_image("a second image prompt", [self.ref], self.root / "two.png")
             self.assertEqual(pacing.call_count, 2)
         driver.upload_images.assert_called_once_with([self.ref])
@@ -349,7 +350,7 @@ class DriverTests(unittest.TestCase):
                 return buttons
             return Mock(first=box)
         page.locator.side_effect = locator
-        page.evaluate.side_effect = lambda script: [] if script == JS_USER_MESSAGES else 0
+        page.evaluate.side_effect = lambda script, *_: [] if script in (JS_USER_MESSAGES, JS_GENERATED_SOURCES) else 0
         with self.assertRaises(GeminiSubmissionUncertain) as raised:
             driver.send_prompt(prompt)
         self.assertTrue(raised.exception.unsafe_to_retry)
@@ -416,11 +417,14 @@ class DriverTests(unittest.TestCase):
         page = Mock()
         driver.page = page
         driver._baseline_blocks = 1
+        driver._baseline_sources = ["old"]
         driver._dismiss_lightbox = Mock()
         clock = [0.0]
         page.wait_for_timeout.side_effect = lambda milliseconds: clock.__setitem__(0, clock[0] + milliseconds / 1000)
 
-        def evaluate(script):
+        def evaluate(script, *_):
+            if script == JS_NEW_GENERATED:
+                return ["new"]
             if script == JS_COUNT_BLOCKS:
                 return 2
             if script == JS_COUNT_LAST:
@@ -538,7 +542,9 @@ class DriverTests(unittest.TestCase):
         file_input = Mock()
         file_input.set_input_files.side_effect = lambda files: state.__setitem__("previews", len(files))
 
-        def evaluate(script):
+        def evaluate(script, *_):
+            if script in (JS_GENERATED_SOURCES, JS_NEW_GENERATED):
+                return ["blob:https://gemini.google.com/1"] if state["submitted"] else []
             if script == JS_COUNT_BLOCKS:
                 return 1 if state["submitted"] else 0
             if script == JS_USER_MESSAGES:
@@ -641,7 +647,7 @@ class DriverTests(unittest.TestCase):
         for path in outputs:
             self.assertTrue(path.is_file())
 
-    def test_generate_parallel_rejects_duplicate_and_retries_failed_tab(self):
+    def test_generate_parallel_rejects_duplicate_without_resubmitting(self):
         clock = [0.0]
         self.cfg.data["gemini"]["parallel_tabs"] = 2
         self.cfg.data["gemini"]["parallel_stagger_sec"] = [0, 0]
@@ -665,10 +671,10 @@ class DriverTests(unittest.TestCase):
         ]
         with patch("src.gemini_web.time.monotonic", side_effect=lambda: clock[0]):
             stats = driver.generate_parallel(tasks, parallel_tabs=2)
-        self.assertEqual(stats, {"ok": 2, "failed": 0})
-        self.assertEqual(slot2_attempts[0], 2)
+        self.assertEqual(stats, {"ok": 1, "failed": 1})
+        self.assertEqual(slot2_attempts[0], 1)
         self.assertTrue((self.root / "s1.png").is_file())
-        self.assertTrue((self.root / "s2.png").is_file())
+        self.assertFalse((self.root / "s2.png").is_file())
 
     def test_generate_parallel_uncertain_submission_halts_unsubmitted_but_finishes_submitted(self):
         clock = [0.0]

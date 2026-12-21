@@ -127,43 +127,41 @@ it("requires a successful authenticated connection before saving credentials", a
   );
 });
 
-it("queues selected generation slots and creative notes using the actual API payload", async () => {
+it("queues server-derived marketplace slots without creative notes", async () => {
   const requests: { path: string; body: unknown }[] = [];
-  vi.stubGlobal(
-    "fetch",
-    vi.fn((path: string, init: RequestInit) => {
-      if (init.method === "POST") {
-        requests.push({ path, body: JSON.parse(init.body as string) });
-        return Promise.resolve(reply({ jobId: "job-real" }));
-      }
-      return Promise.resolve(reply([]));
-    }),
-  );
+  const product = {
+    asin: "B012345678", title: "Women's kurta", scrapedCategory: "Kurtas",
+    categoryLabel: "Apparel / topwear", width: 1200, height: 1600, ratio: "3:4",
+    format: "JPEG", background: "light grey", source: "https://example.com/guidelines",
+    warning: "Recommended preset", profileDigest: "server-profile",
+    slots: [
+      { id: "01_hero_white", title: "Main / front", status: "completed", reviewStatus: "approved" },
+      { id: "02_back_view", title: "Back view", status: "pending", reviewStatus: "pending" },
+    ],
+  };
+  vi.stubGlobal("fetch", vi.fn((path: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      requests.push({ path, body: JSON.parse(init.body as string) });
+      return Promise.resolve(reply(path.endsWith("/api/generation/preview") ? [product] : { jobId: "job-real" }));
+    }
+    return Promise.resolve(reply([]));
+  }));
   const user = userEvent.setup();
   mount(<GenerationPage />, "/generation?asins=B012345678");
+  await user.selectOptions(screen.getByLabelText("Marketplace"), "myntra");
+  await user.click(screen.getByRole("button", { name: "Load image requirements" }));
+  expect(await screen.findByText("1200 × 1600 px")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Creative notes")).not.toBeInTheDocument();
   await user.click(screen.getByRole("checkbox", { name: /Back view/ }));
-  await user.type(
-    screen.getByLabelText("Creative notes"),
-    "Use a neutral studio background",
-  );
-  await user.click(
-    screen.getByRole("button", { name: "Queue image generation" }),
-  );
-  expect(
-    await screen.findByText(/Generation queued as job-real/),
-  ).toBeInTheDocument();
-  expect(requests[0].path.endsWith("/api/generate")).toBe(true);
-  const body = requests[0].body as {
-    asins: string[];
-    notes: string;
-    onlySlots: string[];
-    force: boolean;
-  };
-  expect(body.asins).toEqual(["B012345678"]);
-  expect(body.notes).toBe("Use a neutral studio background");
-  expect(body.onlySlots).toHaveLength(7);
-  expect(body.onlySlots).not.toContain("02_back_view");
-  expect(body.force).toBe(false);
+  await user.click(screen.getByRole("button", { name: "Queue image generation" }));
+  expect(await screen.findByText(/Generation queued as job-real/)).toBeInTheDocument();
+  expect(requests[1].path.endsWith("/api/generate")).toBe(true);
+  expect(requests[1].body).toEqual({
+    asins: ["B012345678"], marketplace: "myntra",
+    slotSelections: { B012345678: ["01_hero_white"] },
+    profileDigests: { B012345678: "server-profile" },
+    force: false, out: "",
+  });
 });
 
 it("uses ChatGPT mode without blocking on Gemini connection state", async () => {
@@ -179,7 +177,7 @@ it("uses ChatGPT mode without blocking on Gemini connection state", async () => 
   expect(await screen.findByText("CHATGPT GENERATION")).toBeInTheDocument();
   expect(await screen.findByText(/ChatGPT website mode requires chatgpt.com/)).toBeInTheDocument();
   expect(screen.queryByRole("heading", { name: "Gemini connection" })).not.toBeInTheDocument();
-  expect(screen.getByRole("button", { name: "Queue image generation" })).toBeEnabled();
+  expect(screen.getByRole("button", { name: "Load image requirements" })).toBeEnabled();
 });
 
 it("shows generation rejection instead of reporting a successful job", async () => {
@@ -196,7 +194,7 @@ it("shows generation rejection instead of reporting a successful job", async () 
   const user = userEvent.setup();
   mount(<GenerationPage />, "/generation?asins=B012345678");
   await user.click(
-    screen.getByRole("button", { name: "Queue image generation" }),
+    screen.getByRole("button", { name: "Load image requirements" }),
   );
   expect(await screen.findByRole("alert")).toHaveTextContent(
     "Product reference images are required",
@@ -569,6 +567,11 @@ it("opens only assigned sellers for an employee and scopes generation to the sel
     if (path === "/api/auth/me") return reply({...admin, id:"employee1",name:"Operator",role:"employee"});
     if (path === "/api/outputs") return reply(assigned);
     if (path === "/api/workspace/options") return reply({provider:"gemini",watermarkEnabled:false});
+    if (path === "/api/generation/preview") return reply([{
+      asin: "B012345678", title: "Kurta", categoryLabel: "Apparel", scrapedCategory: "Kurtas",
+      width: 1536, height: 2048, ratio: "3:4", format: "JPEG", profileDigest: "profile",
+      slots: [{ id: "01_hero_white", title: "Main / front", status: "pending", reviewStatus: "pending" }]
+    }]);
     if (path === "/api/generate" && init.method === "POST") {
       posts.push(JSON.parse(String(init.body))); return reply({jobId:"job-real"},202);
     }
@@ -587,10 +590,11 @@ it("opens only assigned sellers for an employee and scopes generation to the sel
   await user.selectOptions(screen.getByLabelText("Output folder"),"seller-two");
   await waitFor(() => expect(screen.getByLabelText("ASINs")).toHaveValue(""));
   await user.type(screen.getByLabelText("ASINs"),"B012345678");
+  await user.click(screen.getByRole("button",{name:"Load image requirements"}));
   const button = screen.getByRole("button",{name:"Queue image generation"});
   await waitFor(() => expect(button).toBeEnabled());
   await user.click(button);
-  await waitFor(() => expect(posts).toEqual([{asins:["B012345678"],notes:"",force:false,out:"seller-two"}]));
+  await waitFor(() => expect(posts).toEqual([{asins:["B012345678"],marketplace:"amazon",slotSelections:{B012345678:["01_hero_white"]},profileDigests:{B012345678:"profile"},force:false,out:"seller-two"}]));
   expect(calls.some(url=>/\/api\/(settings|gemini|users|health)/.test(url))).toBe(false);
   expect(calls.some(url=>url.includes("/api/jobs?out=seller-two"))).toBe(true);
 });

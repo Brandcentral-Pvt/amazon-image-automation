@@ -189,8 +189,8 @@ def verify_generated_image(path: Path | str, *, targets: list[float],
         result["reason"] = (f"too small: {w}x{h} - longest side must be >= "
                             f"{min_long_side}px (Amazon minimum)")
         return result
-    if h <= w:
-        result["reason"] = f"not a portrait panel: {w}x{h}"
+    if h < w or (h == w and not any(abs(t - 1) <= 0.001 for t in targets)):
+        result["reason"] = f"not a requested square or portrait panel: {w}x{h}"
         return result
     ratio = w / h
     if not any(abs(ratio - t) <= aspect_tol for t in targets):

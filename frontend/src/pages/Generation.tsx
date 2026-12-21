@@ -3,12 +3,14 @@ import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Play } from "lucide-react";
 import { useApi, useResource, useSession } from "../context";
-import type { GeminiConnection, Settings, WorkspaceOptions } from "../types";
+import type { GeminiConnection, Settings, WorkspaceOptions, Marketplace, MarketplaceProduct } from "../types";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
 import { AsinInput } from "../components/AsinInput";
-import { parseAsins, SLOT_LABELS } from "../lib/api";
+import { parseAsins } from "../lib/api";
 import { ErrorNotice, Heading, Notice, Panel } from "../components/Common";
 import { JobsPanel } from "../components/Jobs";
+import { MarketplaceSelect } from "../components/MarketplaceSelect";
+import { Link } from "react-router-dom";
 
 export function GenerationPage({ admin = true }: { admin?: boolean }) {
   const api = useApi(),
@@ -19,8 +21,33 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
     gemini = useResource<GeminiConnection>("/api/gemini/connection", 12000, admin),
     [params] = useSearchParams();
   const [asins, setAsins] = useState(params.get("asins") || ""),
-    [notes, setNotes] = useState("");
-  const [slots, setSlots] = useState<string[]>(SLOT_LABELS.map(([id]) => id));
+    [marketplace, setMarketplace] = useState<Marketplace>("amazon");
+  const [preview, setPreview] = useState<MarketplaceProduct[]>([]);
+  const [previewKey, setPreviewKey] = useState("");
+  const [slots, setSlots] = useState<Record<string, string[]>>({});
+  const currentKey = JSON.stringify([output, marketplace, parseAsins(asins).asins, parseAsins(asins).invalid]);
+  const currentPreview = previewKey === currentKey ? preview : [];
+  const selectedCount = currentPreview.reduce((n, product) => n + (slots[product.asin]?.length || 0), 0);
+  async function loadPreview() {
+    setError(null);
+    setMessage("");
+    setPreviewKey("");
+    const parsed = parseAsins(asins);
+    if (!parsed.asins.length || parsed.invalid.length) {
+      setError(new Error("Enter valid scraped ASINs before loading image requirements."));
+      return;
+    }
+    setBusy(true);
+    try {
+      const products = await api.post<MarketplaceProduct[]>("/api/generation/preview", {
+        asins: parsed.asins, marketplace, out: output,
+      });
+      setPreview(products);
+      setSlots(Object.fromEntries(products.map(product => [product.asin, product.slots.map(slot => slot.id)])));
+      setPreviewKey(currentKey);
+    } catch (e) { setError(e); }
+    finally { setBusy(false); }
+  }
   const [force, setForce] = useState(false),
     [busy, setBusy] = useState(false),
     [message, setMessage] = useState("");
@@ -55,18 +82,19 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
       );
       return;
     }
-    if (!slots.length) {
-      setError(new Error("Select at least one image to generate."));
+    if (!currentPreview.length || currentPreview.some(product => !slots[product.asin]?.length)) {
+      setError(new Error("Load the marketplace requirements and select at least one image for each product."));
       return;
     }
     setBusy(true);
     try {
       const job = await api.post<{ jobId: string }>("/api/generate", {
         asins: parsed.asins,
-        notes: notes.trim(),
+        marketplace,
+        slotSelections: Object.fromEntries(currentPreview.map(product => [product.asin, slots[product.asin]])),
+        profileDigests: Object.fromEntries(currentPreview.map(product => [product.asin, product.profileDigest])),
         force,
         out: output,
-        ...(slots.length < 8 ? { onlySlots: slots } : {}),
       });
       setMessage(`Generation queued as ${job.jobId}. Progress appears below.`);
       await queries.invalidateQueries();
@@ -105,44 +133,49 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
               placeholder="Paste ASINs that have collected references…"
               help="Type or paste scraped ASINs, or import a .txt or .csv list."
             />
-            <label>
-              Creative notes
-              <textarea
-                aria-label="Creative notes"
-                rows={3}
-                value={notes}
-                onChange={(e) => setNotes(e.target.value)}
-                placeholder="Describe styling, backgrounds, or corrections without changing product details"
-              />
-              <span className="field-help">
-                Notes apply to fresh plans and selected replacements. Continuing an existing set uses its saved plan and identity.
-              </span>
-            </label>
-          </div>
-          <fieldset>
-            <legend>Images to generate</legend>
-            <div className="slot-options">
-              {SLOT_LABELS.map(([id, title], index) => (
-                <label className="check-option" key={id}>
-                  <input
-                    type="checkbox"
-                    checked={slots.includes(id)}
-                    onChange={(e) =>
-                      setSlots(
-                        e.target.checked
-                          ? [...slots, id]
-                          : slots.filter((s) => s !== id),
-                      )
-                    }
-                  />
-                  <span>
-                    <b>{String(index + 1).padStart(2, "0")}</b>
-                    {title}
-                  </span>
-                </label>
-              ))}
+            <div>
+              <MarketplaceSelect value={marketplace} onChange={value => {
+                if (value) setMarketplace(value);
+              }} />
+              <p className="field-help">Category, dimensions and slots are derived from the saved product listing. No manual category selection.</p>
+              <button type="button" className="button secondary" disabled={busy || (!admin && (!options.data || Boolean(options.error)))} onClick={() => void loadPreview()}>
+                {busy ? "Please wait…" : "Load image requirements"}
+              </button>
             </div>
-          </fieldset>
+          </div>
+          {currentPreview.length > 0 && (
+            <section className="marketplace-preview">
+              <div className="row wrap">
+                <strong>{currentPreview.length} products · {selectedCount} selected images</strong>
+                <button type="button" className="button secondary small" onClick={() =>
+                  setSlots(Object.fromEntries(currentPreview.map(product => [product.asin, product.slots.map(slot => slot.id)])))}>
+                  Select all
+                </button>
+              </div>
+              {currentPreview.map(product => <fieldset key={product.asin} className="marketplace-product">
+                <legend>{product.asin} · {product.categoryLabel}</legend>
+                <p>{product.title}</p>
+                <p className="muted small-text">Scraped category: {product.scrapedCategory || "Not supplied"}</p>
+                <div className="row wrap">
+                  <strong>{product.width} × {product.height} px</strong>
+                  <span>{product.ratio} · {product.format} export</span>
+                  <span>{product.background}</span>
+                  {product.maxBytes && <span>{product.minBytes / 1000}–{product.maxBytes / 1000} KB</span>}
+                </div>
+                <p className="small-text muted">{product.warning} <a href={product.source} target="_blank" rel="noreferrer">Image guidelines</a></p>
+                <div className="slot-options">
+                  {product.slots.map(slot => <label className="check-option" key={slot.id}>
+                    <input type="checkbox" checked={slots[product.asin]?.includes(slot.id) || false}
+                      onChange={e => setSlots(previous => ({ ...previous, [product.asin]: e.target.checked
+                        ? [...(previous[product.asin] || []), slot.id]
+                        : (previous[product.asin] || []).filter(id => id !== slot.id) }))} />
+                    <span>{slot.title}<small className="muted"> · {slot.status}{slot.reviewStatus === "approved" ? " · Approved" : ""}</small></span>
+                  </label>)}
+                </div>
+                <Link to={`/images?asin=${encodeURIComponent(product.asin)}&marketplace=${marketplace}`}>Review this marketplace set</Link>
+              </fieldset>)}
+            </section>
+          )}
           <label className="check-row">
             <input
               type="checkbox"
@@ -156,7 +189,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
           {force && (
             <p className="small-text error-text">
               Selected existing outputs will be replaced by newly generated
-              results. Review the new images again. Replacing all eight creates a fresh plan; replacing selected images keeps the plan and identity where available, and applies notes only to those images.
+              results. Review the new images again. Replacing the full marketplace set creates a fresh plan. Replacing selected images keeps the existing plan and identity where available.
             </p>
           )}
           <ErrorNotice error={error} />
@@ -169,7 +202,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
                   ? "Generation uses the signed-in ChatGPT website in the saved Chrome profile. Keep Chrome open while jobs run."
                   : "Generation uses your saved Gemini Chrome profile. Keep Chrome open while jobs run."}
             </p>
-            <button className="button primary" type="submit" disabled={busy || providerUnavailable || (!admin && (!options.data || Boolean(options.error)))}>
+            <button className="button primary" type="submit" disabled={busy || providerUnavailable || !currentPreview.length || currentPreview.some(product => !slots[product.asin]?.length) || (!admin && (!options.data || Boolean(options.error)))}>
               <Play size={16} />
               {busy ? "Queueing..." : "Queue image generation"}
             </button>

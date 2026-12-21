@@ -80,7 +80,7 @@ export function JobsPanel({
             <article className="job" key={job.id}>
               <div className="job-main">
                 <div className="row wrap">
-                  <span className="job-kind">{job.kind}</span>
+                  <span className="job-kind">{job.kind}{job.marketplace ? ` · ${job.marketplace.toUpperCase()}` : ""}</span>
                   <Badge status={job.status} />
                   <code className="subtle">{job.id}</code>
                 </div>

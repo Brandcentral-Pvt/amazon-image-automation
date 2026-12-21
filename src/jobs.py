@@ -82,6 +82,7 @@ class JobStore:
             "payload": payload, "results": {},
             "ownerId": payload.get("user_id"),
             "sellerId": payload.get("seller_id"), "outputFolder": payload.get("out", ""),
+            "marketplace": payload.get("marketplace"),
         }
 
     @staticmethod
@@ -319,7 +320,7 @@ class JobManager:
                 record["results"][str(asin)] = "ok" if kind == "asin_complete" else "failed"
             if record["kind"] == "generate" and kind == "asin_failed":
                 from .prompt_gallery import SLOT_IDS
-                selected = record["payload"].get("onlySlots") or SLOT_IDS
+                selected = (record["payload"].get("slotSelections") or {}).get(asin) or record["payload"].get("onlySlots") or SLOT_IDS
                 for selected_slot in selected:
                     record["results"].setdefault(f"{asin}/{selected_slot}", "failed")
             successes = sum(value in {"ok", "completed", "removed", "no-mark"} for value in record["results"].values())

@@ -71,6 +71,7 @@ export interface Slot {
 }
 export type JobAction = "pause" | "resume" | "cancel" | "retry";
 export interface Job {
+  marketplace?: Marketplace | null;
   ownerId?: string | null;
   sellerId?: string | null;
   outputFolder?: string;
@@ -253,4 +254,24 @@ export interface GeminiConnection {
   profilePath: string;
   checkedAt: string | null;
   editorReady: boolean;
+}
+
+export type Marketplace = "amazon" | "myntra" | "flipkart" | "ajio";
+export interface MarketplaceProduct {
+  asin: string;
+  title: string;
+  scrapedCategory: string;
+  marketplace: Marketplace;
+  categoryLabel: string;
+  width: number;
+  height: number;
+  ratio: string;
+  format: string;
+  background: string;
+  source: string;
+  warning: string;
+  profileDigest: string;
+  minBytes: number;
+  maxBytes: number | null;
+  slots: { id: string; title: string; instruction: string; exportFile: string; status: string; reviewStatus: string }[];
 }
