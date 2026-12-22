@@ -8,10 +8,10 @@ from typing import Any, Callable
 
 from .config import Config
 from .backends import get_driver, image_check_cfg, provider_name
-from .casting import CAST_VERSION, MODEL_SLOT_IDS, local_casting
+from .casting import CAST_VERSION, local_casting
 from .downloader import download_base_images
 from .models import ProductData
-from .marketplaces import active_ids, profile_for
+from .marketplaces import active_ids, profile_for, model_ids
 from .product_brief import BRIEF_VERSION, product_brief
 from .prompt_gallery import GALLERY_VERSION, SLOT_IDS
 from .prompts import PROMPT_VERSION, build_bundle, save_prompt_bundle
@@ -267,8 +267,8 @@ class Pipeline:
             return None
         record = manifest.get("model_anchor") or {}
         preferred = record.get("slot_id")
-        order = ([preferred] if preferred in MODEL_SLOT_IDS else []) + [
-            sid for sid in MODEL_SLOT_IDS if sid != preferred]
+        order = ([preferred] if preferred in model_ids(self.cfg) else []) + [
+            sid for sid in model_ids(self.cfg) if sid != preferred]
         for sid in order:
             slot = manifest.get("slots", {}).get(sid, {})
             if slot.get("status") != "ok":
@@ -296,7 +296,7 @@ class Pipeline:
         digest = planning.plan_input_digest(self.cfg, product, fingerprints,
                                             extra_notes, provider=provider)
         path = planning.plan_path(self.asin_dir(asin), provider=provider)
-        cached = planning.load_plan(path, asin, digest, provider=provider)
+        cached = planning.load_plan(path, asin, digest, provider=provider, ids=active_ids(self.cfg))
         if cached and not refresh:
             log.info("%s: reusing %s prompt plan", asin, provider.capitalize())
             return cached
@@ -320,7 +320,7 @@ class Pipeline:
                 text = planner.plan_prompts(request, plan_refs)
             plan = planning.create_plan(text, asin=asin, input_digest=digest,
                                         model_required=casting["model_required"],
-                                        provider=provider)
+                                        provider=provider, ids=active_ids(self.cfg))
         except PipelineCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -414,7 +414,7 @@ class Pipeline:
                     if product.scrape_status != "ok":
                         raise ValueError(product.scrape_error or "The current product scrape was unsuccessful")
                     profile = self.cfg.get("studio.marketplace_profile")
-                    if profile and profile_for(product, profile["marketplace"]) != profile:
+                    if profile and profile_for(product, profile["marketplace"], self.cfg, profile["qualityTier"]) != profile:
                         raise ValueError("Product category or marketplace profile changed; preview the product again.")
                     refs = self._reference_files(asin)
                     bundle = self._planned_bundle(asin, product, refs, selected, extra_notes)
@@ -463,6 +463,10 @@ class Pipeline:
         selected = set(active_ids(self.cfg) if only_slots is None else only_slots)
         manifest = self.load_manifest(asin)
         manifest["product"] = product.to_dict()
+        profile = self.cfg.get("studio.marketplace_profile")
+        if profile:
+            manifest["qualityTier"] = profile["qualityTier"]
+            manifest["selected_slots"] = list(dict.fromkeys(only_slots or active_ids(self.cfg)))
         fingerprints = [image_fingerprint(p) for p in refs]
         manifest["source_digest"] = compute_source_digest(product, fingerprints)
         reference_hashes, seen = set(fingerprints), set()
@@ -503,7 +507,7 @@ class Pipeline:
                     self._event("slot_complete", asin=asin, slot_id=sid, status="ok", cached=True)
                 continue
             # Failed/corrupt/changed inputs must never retain an old human approval.
-            manifest["slots"][sid] = {"status": "pending" if sid in selected else "stale",
+            manifest["slots"][sid] = {"status": "pending" if sid in selected or (profile and not destination.exists()) else "stale",
                                      "review_status": "pending", "input_digest": item["input_digest"],
                                      "generation_digest": item["generation_digest"],
                                      "file": f"generated/{item['target_file']}"}
@@ -577,7 +581,7 @@ class Pipeline:
         seen.add(check["fingerprint"])
         accepted.append(saved)
         if (state is not None and state.get("model_required") and state.get("anchor") is None
-                and sid in MODEL_SLOT_IDS):
+                and sid in model_ids(self.cfg)):
             state["anchor"] = {"slot_id": sid, "path": saved,
                                "file": f"generated/{item['target_file']}", "sha256": check["sha256"]}
             manifest["model_anchor"] = {key: state["anchor"][key]
@@ -648,10 +652,10 @@ class Pipeline:
             anchor_index = None
             if anchor_first and len(pending) > 1 and state["anchor"] is None:
                 anchor_index = next((i for i, item in enumerate(pending)
-                                     if item["slot_id"] == SLOT_IDS[0]), None)
-                if anchor_index is None and state["model_required"] and state["anchor"] is None:
+                                     if item["slot_id"] == (self.cfg.get("studio.marketplace_profile") or {}).get("mainSlot", SLOT_IDS[0])), None)
+                if (anchor_index is None or (state["model_required"] and pending[anchor_index]["slot_id"] not in model_ids(self.cfg))) and state["model_required"] and state["anchor"] is None:
                     anchor_index = next((i for i, item in enumerate(pending)
-                                         if item["slot_id"] in MODEL_SLOT_IDS), None)
+                                         if item["slot_id"] in model_ids(self.cfg)), None)
             if anchor_index is not None:
                 run([make_task(pending[anchor_index])], 1)
                 remaining = [item for i, item in enumerate(pending) if i != anchor_index]
@@ -665,8 +669,8 @@ class Pipeline:
                     # failed so a retry establishes one consistent model.
                     message = ("Skipped: the first model panel did not complete; retry so "
                                "every panel uses one consistent model")
-                    blocked = [item for item in remaining if item["slot_id"] in MODEL_SLOT_IDS]
-                    remaining = [item for item in remaining if item["slot_id"] not in MODEL_SLOT_IDS]
+                    blocked = [item for item in remaining if item["slot_id"] in model_ids(self.cfg)]
+                    remaining = [item for item in remaining if item["slot_id"] not in model_ids(self.cfg)]
                     for item in blocked:
                         sid = item["slot_id"]
                         manifest["slots"][sid].update(status="failed", error=message,
@@ -707,7 +711,7 @@ class Pipeline:
             sid = item["slot_id"]
             record = manifest["slots"][sid]
             message = stop_reason
-            if not message and anchor_blocked and state["anchor"] is None and sid in MODEL_SLOT_IDS:
+            if not message and anchor_blocked and state["anchor"] is None and sid in model_ids(self.cfg):
                 message = ("Skipped: the first model panel did not complete; retry so "
                            "every panel uses one consistent model")
             if message:
@@ -757,7 +761,7 @@ class Pipeline:
             if last_error is not None:
                 record.update(status="failed", error=str(last_error)[:600], attempts=attempt, at=utc_now())
                 failed += 1
-                if state["model_required"] and state["anchor"] is None and sid in MODEL_SLOT_IDS:
+                if state["model_required"] and state["anchor"] is None and sid in model_ids(self.cfg):
                     anchor_blocked = True
             self.save_manifest(asin, manifest)
             self._event("slot_complete", asin=asin, slot_id=sid, status=record["status"],
@@ -767,7 +771,10 @@ class Pipeline:
 
     def _finish(self, asin, product, manifest, ok, failed) -> dict[str, int]:
         complete = sum(manifest["slots"].get(s, {}).get("status") == "ok" for s in active_ids(self.cfg))
-        status = "generated" if complete == len(active_ids(self.cfg)) else "partial" if complete else "failed"
+        if self.cfg.get("studio.marketplace_profile"):
+            status = "generated" if ok and not failed else "partial" if ok else "failed"
+        else:
+            status = "generated" if complete == len(active_ids(self.cfg)) else "partial" if complete else "failed"
         manifest["stages"]["generate"] = {"status": status, "ok": complete, "failed": failed, "at": utc_now()}
         self.report(asin, product, manifest, status, f"{failed} requested slot(s) failed" if failed else "")
         self._write_index(asin, manifest)

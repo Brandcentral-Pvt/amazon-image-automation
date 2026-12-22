@@ -11,9 +11,10 @@ import {
   Panel,
 } from "../components/Common";
 import { Tabs } from "../components/Tabs";
+import { CatalogRulesEditor } from "../components/CatalogRules";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
 
-type Group = "generation" | "chatgpt" | "gemini" | "studio" | "scraper" | "watermark" | "output" | "paapi" | "spapi";
+type Group = "catalog" | "generation" | "chatgpt" | "gemini" | "studio" | "scraper" | "watermark" | "output" | "paapi" | "spapi";
 interface Field {
   key: string;
   label: string;
@@ -25,6 +26,7 @@ interface Field {
   readOnly?: boolean;
 }
 const fields: Record<Group, Field[]> = {
+  catalog: [],
   generation: [
     {
       key: "provider",
@@ -316,6 +318,7 @@ export function SettingsPage() {
     { id: "chatgpt", label: "ChatGPT" },
     { id: "gemini", label: "Gemini" },
     { id: "studio", label: "Image output" },
+    { id: "catalog", label: "Catalogue rules" },
     { id: "paapi", label: "PA-API 5.0" },
     { id: "spapi", label: "SP-API" },
     { id: "scraper", label: "Amazon scraper" },
@@ -372,6 +375,9 @@ export function SettingsPage() {
                 className="settings-panel"
               >
                 <h2>{tabs.find((item) => item.id === tab)?.label}</h2>
+                {tab === "catalog" && draft.catalog && <CatalogRulesEditor value={draft.catalog} onChange={catalog => {
+                  setDraft(current => current ? {...current, catalog} : current); setDirty(true); setMessage("");
+                }} />}
                 <div className="form-grid">
                   {fields[tab].map((field) => {
                     const values = draft[tab] as unknown as Record<

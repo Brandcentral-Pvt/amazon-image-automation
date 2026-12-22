@@ -14,6 +14,7 @@ import yaml
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from .config import Config
+from .catalog_rules import CatalogRules, effective_rules
 
 
 def validate_cdp_url(value: str) -> str:
@@ -136,6 +137,7 @@ class OutputSettings(StrictModel):
 
 
 class SettingsUpdate(StrictModel):
+    catalog: CatalogRules | None = None
     generation: GenerationSettings | None = None
     gemini: GeminiSettings | None = None
     chatgpt: ChatGPTSettings | None = None
@@ -221,6 +223,7 @@ def public_settings(cfg: Config) -> dict:
     for group, fields in PRIVATE_FIELDS.items():
         for field in fields:
             result[group][field] = ""
+    result["catalog"] = effective_rules(cfg)
     result["generation"]["provider"] = str(cfg.get("generation.provider", "gemini"))
     result["studio"]["panelCount"] = 8
     result["output"]["keepBaseImages"] = True
@@ -240,7 +243,11 @@ def persist_settings(cfg: Config, update: SettingsUpdate, project_root: Path) ->
     if not isinstance(raw, dict):
         raise ValueError("Configuration must contain a YAML mapping.")
     incoming = update.model_dump(exclude_unset=True, exclude_none=True, mode="json")
+    if "catalog" in incoming:
+        raw.setdefault("catalog", {})["rules"] = update.catalog.model_dump(mode="json")
     for group, values in incoming.items():
+        if group == "catalog":
+            continue
         for name, value in values.items():
             if name in PRIVATE_FIELDS.get(group, set()) and not str(value).strip():
                 continue

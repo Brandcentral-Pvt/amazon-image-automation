@@ -1594,3 +1594,7 @@ legend {
 .marketplace-product legend { padding: 0 0.4rem; font-weight: 600; }
 .marketplace-product .slot-options { margin: 0.75rem 0; }
 .marketplace-product p { margin: 0.4rem 0; }
+.catalog-rules { display: grid; gap: 1rem; }
+.catalog-size-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 340px), 1fr)); gap: 1rem; }
+.catalog-rules textarea { min-height: 5rem; }
+.marketplace-product .check-option:has(input:disabled) { opacity: .55; }
