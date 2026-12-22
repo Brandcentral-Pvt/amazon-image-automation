@@ -69,6 +69,8 @@ export function CatalogRulesEditor({ value, onChange }: { value: CatalogRules; o
                 {tiers.map(({key, label}) => <option key={key} value={key}>{label}</option>)}
               </select></label>
               <label>Max images<input type="number" min={1} max={100} value={rule.maxImages ?? ""} placeholder="Not specified" onChange={e => setRule(market, { ...rule, maxImages: e.target.value ? Number(e.target.value) : null })} /></label>
+              <label>Minimum JPEG bytes<input type="number" min={0} max={20000000} value={rule.minBytes ?? ""} placeholder="Inherited; 0 = none" onChange={e => setRule(market, {...rule, minBytes: e.target.value === "" ? null : Number(e.target.value)})} /></label>
+              <label>Maximum JPEG bytes<input type="number" min={0} max={20000000} value={rule.maxBytes ?? ""} placeholder="Inherited; 0 = unlimited" onChange={e => setRule(market, {...rule, maxBytes: e.target.value === "" ? null : Number(e.target.value)})} /></label>
               <label className="check-row"><input type="checkbox" checked={rule.whiteMain} onChange={e => setRule(market, { ...rule, whiteMain: e.target.checked })} /> Main image on white</label>
             </div>
             {scope && overrides[market] && <button type="button" className="button secondary" onClick={() => reset(market)}>Reset to marketplace default</button>}

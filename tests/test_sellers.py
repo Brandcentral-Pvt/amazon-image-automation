@@ -392,6 +392,11 @@ def test_shared_examples_authorization_review_and_multi_market_export(setup_sell
     payload = {"asins": [ASIN], "out": "seller-a", "approvedOnly": True, "exportTargets": [
         {"marketplace": "amazon", "qualityTier": "standard"}, {"marketplace": "flipkart", "qualityTier": "highRes"}]}
     assert client.post("/api/download", headers=h["bob"], json=payload).status_code == 403
+    summary = data(client.get(f"/api/asins/{ASIN}?out=seller-a", headers=h["alice"]))
+    assert summary["slotsCompleted"] == 1 and summary["slotsTotal"] == 1
+    default_slots = data(client.get(f"/api/asins/{ASIN}/slots?out=seller-a", headers=h["alice"]))
+    assert any(s["id"] == "shot_white" and s["status"] == "completed" for s in default_slots)
+    assert client.post("/api/download", headers=h["alice"], json={**payload, "requireMain": True}).status_code == 422
     before_bytes = path.read_bytes()
     archive = client.post("/api/download", headers=h["alice"], json=payload)
     assert archive.status_code == 200, archive.text

@@ -19,9 +19,13 @@ class SizeRule(BaseModel):
     defaultTier: Literal["standard", "highQuality", "highRes"] = "highRes"
     whiteMain: bool = False
     maxImages: int | None = Field(default=None, ge=1, le=100)
+    minBytes: int | None = Field(default=None, ge=0, le=20_000_000)
+    maxBytes: int | None = Field(default=None, ge=0, le=20_000_000)
 
     @model_validator(mode="after")
     def validate_sizes(self):
+        if self.maxBytes and self.minBytes is not None and self.minBytes > self.maxBytes:
+            raise ValueError("Minimum JPEG bytes cannot exceed maximum JPEG bytes.")
         sizes = [getattr(self, tier) for tier in TIERS]
         w, h = sizes[0]
         for x, y in sizes:
@@ -34,16 +38,16 @@ class SizeRule(BaseModel):
         return self
 
 
-def _rule(s, q, h, white=False, limit=None):
+def _rule(s, q, h, white=False, limit=None, minimum=0, maximum=0):
     return SizeRule(standard=s, highQuality=q, highRes=h, whiteMain=white,
-                    maxImages=limit).model_dump(mode="json")
+                    maxImages=limit, minBytes=minimum, maxBytes=maximum).model_dump(mode="json")
 
 
 DEFAULT_SIZES = {
     "amazon": _rule((1600, 1920), (1800, 2160), (2000, 2400), True, 9),
-    "myntra": _rule((1080, 1440), (1800, 2400), (2250, 3000), True, 8),
+    "myntra": _rule((1080, 1440), (1800, 2400), (2250, 3000), True, 8, 500_000, 1_000_000),
     "flipkart": _rule((1080, 1440), (1500, 2000), (1800, 2400), False, 8),
-    "ajio": _rule((1080, 1350), (1200, 1500), (1600, 2000)),
+    "ajio": _rule((1080, 1350), (1200, 1500), (1600, 2000), minimum=200_000, maximum=1_000_000),
 }
 
 
@@ -123,7 +127,7 @@ class CatalogRules(BaseModel):
 def effective_rules(cfg=None):
     raw = cfg.get("catalog.rules", {}) if cfg else {}
     saved = CatalogRules.model_validate(raw or {}).model_dump(mode="json")
-    return {"masterSize": saved["masterSize"], "sizes": {**deepcopy(DEFAULT_SIZES), **saved["sizes"]},
+    return {"masterSize": saved["masterSize"], "sizes": {market: {**DEFAULT_SIZES[market], **{k: v for k, v in saved["sizes"].get(market, {}).items() if k not in {"minBytes", "maxBytes"} or v is not None}} for market in MARKET_IDS},
             "categorySizes": saved["categorySizes"],
             "shots": saved["shots"] if saved["shots"] is not None else deepcopy(DEFAULT_SHOTS)}
 
@@ -135,7 +139,7 @@ def resolve_size(rules, marketplace, scraped_category, category):
     for key in (scraped_category, category):
         row = matches.get((key or "").casefold().strip(), {})
         if marketplace in row:
-            return row[marketplace], "category override"
+            return {**rules["sizes"][marketplace], **{k: v for k, v in row[marketplace].items() if k not in {"minBytes", "maxBytes"} or v is not None}}, "category override"
     return rules["sizes"][marketplace], "marketplace default"
 
 

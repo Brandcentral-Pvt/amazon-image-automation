@@ -84,6 +84,8 @@ def profile_for(product: ProductData, marketplace: str, cfg: Config | None = Non
     if tier not in TIERS:
         raise ValueError("Invalid marketplace quality tier.")
     width, height = size[tier]
+    if size.get("maxBytes") and (size.get("minBytes") or 0) > size["maxBytes"]:
+        raise ValueError("Inherited JPEG minimum exceeds the selected marketplace maximum.")
     background = "plain light neutral studio background with natural soft shadow"
     slots = []
     main_id = "shot_white" if size["whiteMain"] else "shot_hero"
@@ -129,8 +131,8 @@ def profile_for(product: ProductData, marketplace: str, cfg: Config | None = Non
             "qualityTier": tier, "sizeSource": size_source, "maxImages": limit,
             "mainSlot": main_id, "whiteMain": size["whiteMain"],
             "background": background, "format": "JPEG",
-            "minBytes": 500_000 if market == "myntra" else 200_000 if market == "ajio" else 0,
-            "maxBytes": 1_000_000 if market in {"myntra", "ajio"} else None,
+            "minBytes": size["minBytes"] or 0,
+            "maxBytes": size["maxBytes"] or None,
             "modelRequired": model_required, "source": SOURCES[market], "slots": slots,
             "warning": "Editable production preset; verify the current seller category template before upload."
                        + (" Category unclassified; review shot recommendations." if category == "general" else "")}

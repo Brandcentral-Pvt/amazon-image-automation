@@ -106,6 +106,7 @@ export function ImageCard({
           )}
         </div>
         {slot.error && <p className="error-text small-text">{slot.error}</p>}
+        {slot.visualQa && <p className="small-text muted">Visual QA: {slot.visualQa.status} · {slot.visualQa.reason}</p>}
         {slot.validationDetail && (
           <p className="error-text small-text">{slot.validationDetail}</p>
         )}

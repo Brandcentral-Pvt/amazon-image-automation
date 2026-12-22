@@ -81,6 +81,7 @@ class StudioSettings(StrictModel):
     panelHeight: int | None = Field(default=None, ge=1000, le=8192)
     panelCount: Literal[8] | None = None
     aiPlanning: bool | None = None
+    aiShotValidation: bool | None = None
     autoGenerateAfterScrape: bool | None = None
 
 
@@ -176,6 +177,7 @@ SETTINGS_MAP = {
         "panelWidth": ("studio.panel_width", 1536),
         "panelHeight": ("studio.panel_height", 2048),
         "aiPlanning": ("studio.ai_planning", True),
+        "aiShotValidation": ("studio.ai_shot_validation", True),
         "autoGenerateAfterScrape": ("studio.auto_generate_after_scrape", True),
     },
     "scraper": {
