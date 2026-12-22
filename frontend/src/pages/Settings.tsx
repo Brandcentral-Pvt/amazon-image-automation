@@ -146,15 +146,15 @@ const fields: Record<Group, Field[]> = {
     },
     {
       key: "aiPlanning",
-      label: "Use the selected website model to plan prompts for all eight panels",
+      label: "Use the selected website model to plan requested shots",
       type: "check",
       help: "The plan is validated and wrapped in local product-fidelity rules; if planning fails, local prompts are used.",
     },
     {
       key: "autoGenerateAfterScrape",
-      label: "Auto-generate images after scrape",
+      label: "Legacy API auto-generate after scrape",
       type: "check",
-      help: "When enabled, image generation starts automatically right after a successful scrape — no manual step needed.",
+      help: "Applies only to legacy scrape API clients. The dashboard waits for explicit shot selection.",
     },
   ],
   paapi: [

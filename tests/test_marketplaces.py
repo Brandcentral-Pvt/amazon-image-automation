@@ -83,7 +83,7 @@ def test_dry_run_reuses_marketplace_bundle_and_source_lineage(pipeline_config):
 
 
 def test_square_verification_and_jpeg_export(pipeline_config, tmp_path: Path):
-    product = source(pipeline_config, "Cookware", "Home & Kitchen")
+    source(pipeline_config, "Cookware", "Home & Kitchen")
     from src.catalog_rules import effective_rules
     rules = effective_rules()
     rules["sizes"]["amazon"] = {"standard": [1000, 1000], "highQuality": [1500, 1500], "highRes": [2000, 2000], "whiteMain": True, "defaultTier": "highRes", "maxImages": 9}
@@ -131,3 +131,119 @@ def test_per_job_quality_tier_changes_profile_digest(pipeline_config):
     assert high.get("studio.panel_width") == 2000
     assert profile_digest(standard.get("studio.marketplace_profile")) != profile_digest(high.get("studio.marketplace_profile"))
     assert profile_for(product, "amazon", standard, "standard") == standard.get("studio.marketplace_profile")
+
+
+def test_shared_master_selected_planning_reuse_and_examples(pipeline_config, monkeypatch):
+    import base64
+    from src import shot_examples
+    from src.marketplaces import scoped_master_config, master_profile
+    from src.planning import build_plan_request
+    from src.casting import local_casting
+    from src.product_brief import product_brief
+    product = source(pipeline_config)
+    pipeline_config.data["catalog"] = {"rules": {"masterSize": [1000, 1250]}}
+    cfg = scoped_master_config(pipeline_config, ASIN)
+    pipe = Pipeline(cfg, dry_run=True)
+    requested = []
+
+    def plan(asin, product, refs, notes, **kwargs):
+        requested.append(kwargs["selected_ids"])
+        return None
+
+    monkeypatch.setattr(pipe, "_ensure_plan", plan)
+    assert pipe.generate([ASIN], only_slots=["shot_mid"])["ok"] == 1
+    path = cfg.asin_dir(ASIN) / "prompts/prompts.json"
+    initial = read_json(path)
+    assert [item["slot_id"] for item in initial["slots"]] == ["shot_mid"]
+    assert pipe.generate([ASIN], only_slots=["shot_mid"])["ok"] == 1
+    assert requested == [["shot_mid"]]
+    assert pipe.generate([ASIN], only_slots=["shot_mid", "shot_back"])["ok"] == 1
+    assert requested[-1] == ["shot_back"]
+    saved = read_json(path)
+    assert len(saved["slots"]) == 2
+    assert saved["slots"][0] == initial["slots"][0]
+    original = cfg.get("studio.marketplace_profile")
+    pipeline_config.data["catalog"]["rules"]["sizes"] = {"amazon": {
+        "standard": [1000, 1000], "highQuality": [1500, 1500], "highRes": [2000, 2000],
+        "defaultTier": "highRes", "whiteMain": True, "maxImages": 9}}
+    assert master_profile(product, pipeline_config) == original
+    casting = local_casting(product, cfg)
+    request = build_plan_request(product, casting, product_brief(product, casting, cfg),
+                                 cfg, selected_ids=["shot_mid"])
+    assert "exactly 1 panels" in request
+    assert '"id": "shot_mid"' in request and '"id": "shot_back"' not in request
+    buf = io.BytesIO()
+    Image.new("RGB", (300, 400), "green").save(buf, "PNG")
+    encoded = base64.b64encode(buf.getvalue()).decode()
+    shot_examples.upload(pipeline_config, ASIN, "shot_back", encoded)
+    assert shot_examples.paths(pipeline_config, ASIN, "shot_back")
+    assert not shot_examples.paths(pipeline_config, ASIN, "shot_mid")
+    manifest = pipe.load_manifest(ASIN)
+    manifest["source_digest"] = compute_source_digest(product, [image_fingerprint(p) for p in (cfg.source_asin_dir(ASIN) / "base_images").iterdir()])
+    assert set(current_proof(cfg, ASIN, manifest)[1]) == {"shot_mid"}
+    assert pipe.generate([ASIN], only_slots=["shot_back"])["ok"] == 1
+    assert requested[-1] == ["shot_back"]
+    updated = read_json(path)
+    assert "COMPOSITION EXAMPLES" in next(s["prompt"] for s in updated["slots"] if s["slot_id"] == "shot_back")
+    refs = list((cfg.source_asin_dir(ASIN) / "base_images").iterdir())
+    attached = pipe._shot_refs(ASIN, "shot_back", refs, [], product, None)
+    assert attached[-1] == shot_examples.paths(cfg, ASIN, "shot_back")[0]
+    assert pipe._shot_refs(ASIN, "shot_mid", refs, [], product, None) == refs
+    with pytest.raises(ValueError):
+        shot_examples.upload(cfg, ASIN, "shot_mid", "not-base64!")
+
+
+def test_shared_master_exports_multiple_dimensions_without_mutation(pipeline_config, tmp_path):
+    from src.marketplaces import scoped_master_config
+    product = source(pipeline_config)
+    cfg = scoped_master_config(pipeline_config, ASIN)
+    path = tmp_path / "master.png"
+    Image.new("RGB", (2250, 3000), "red").save(path)
+    before = path.read_bytes()
+    for market in ("amazon", "flipkart"):
+        for tier in ("standard", "highRes"):
+            target = profile_for(product, market, cfg, tier)
+            with Image.open(io.BytesIO(export_jpeg(path, target, shared=True))) as rendered:
+                assert rendered.size == (target["width"], target["height"])
+                assert rendered.format == "JPEG"
+    assert path.read_bytes() == before
+
+
+def test_shared_master_reuses_completed_pixels_across_export_settings(pipeline_config, monkeypatch):
+    from src.marketplaces import scoped_master_config
+    source(pipeline_config, "Cooking pan", "Home & Kitchen")
+    pipeline_config.data["catalog"] = {"rules": {"masterSize": [1000, 1250]}}
+    pipeline_config.data["studio"]["ai_planning"] = False
+    calls = []
+
+    class Driver:
+        def __init__(self, cfg, **kwargs):
+            self.cfg = cfg
+        def __enter__(self):
+            return self
+        def __exit__(self, *args):
+            pass
+        def begin_batch(self, reference_images):
+            pass
+        restart_batch = begin_batch
+        def set_completed_images(self, paths):
+            pass
+        def generate_image(self, prompt, reference_images, dest, **kwargs):
+            calls.append(dest.name)
+            Image.new("RGB", (1000, 1250), "blue").save(dest, "PNG")
+            return {"ok": True, "path": str(dest)}
+
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", Driver)
+    cfg = scoped_master_config(pipeline_config, ASIN)
+    assert Pipeline(cfg).generate([ASIN], only_slots=["shot_white"])["slots_ok"] == 1
+    path = cfg.asin_dir(ASIN) / "generated/shot_white.png"
+    before = path.read_bytes()
+    # Changing export tier or dimensions does not change the master contract.
+    pipeline_config.data["catalog"]["rules"]["sizes"] = {"amazon": {
+        "standard": [1000, 1000], "highQuality": [1500, 1500], "highRes": [2000, 2000],
+        "defaultTier": "standard", "whiteMain": True, "maxImages": 9}}
+    next_cfg = scoped_master_config(pipeline_config, ASIN)
+    monkeypatch.setattr("src.gemini_web.GeminiWeb", lambda *a, **k: pytest.fail("Opened provider for cached master"))
+    assert Pipeline(next_cfg).generate([ASIN], only_slots=["shot_white"])["slots_ok"] == 1
+    assert calls == ["shot_white.png"]
+    assert path.read_bytes() == before

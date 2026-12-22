@@ -38,6 +38,8 @@ export function CatalogRulesEditor({ value, onChange }: { value: CatalogRules; o
     </div>
     {section === "sizes" ? <>
       <div className="form-grid">
+        <label>Shared master width (px)<input type="number" min={1000} max={8192} value={value.masterSize?.[0] || 2250} onChange={e => onChange({...value, masterSize: [Number(e.target.value), value.masterSize?.[1] || 3000]})} /></label>
+        <label>Shared master height (px)<input type="number" min={1000} max={8192} value={value.masterSize?.[1] || 3000} onChange={e => onChange({...value, masterSize: [value.masterSize?.[0] || 2250, Number(e.target.value)]})} /></label>
         <label>Applies to<select value={scope} onChange={e => setScope(e.target.value)}>
           <option value="">All categories</option>
           {Object.keys(value.categorySizes).map(key => <option key={key} value={key}>{key}</option>)}

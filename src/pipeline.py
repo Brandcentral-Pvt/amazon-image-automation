@@ -11,7 +11,7 @@ from .backends import get_driver, image_check_cfg, provider_name
 from .casting import CAST_VERSION, local_casting
 from .downloader import download_base_images
 from .models import ProductData
-from .marketplaces import active_ids, profile_for, model_ids
+from .marketplaces import active_ids, profile_for, model_ids, master_profile
 from .product_brief import BRIEF_VERSION, product_brief
 from .prompt_gallery import GALLERY_VERSION, SLOT_IDS
 from .prompts import PROMPT_VERSION, build_bundle, save_prompt_bundle
@@ -71,6 +71,8 @@ def compute_input_digest(cfg: Config, item: dict, ref_hashes: list[str], *, incl
             "image_check": image_check}
     if cfg.get("studio.marketplace_profile"):
         data["marketplace_profile"] = cfg.get("studio.marketplace_profile")
+    if item.get("exampleDigest") is not None:
+        data["exampleDigest"] = item["exampleDigest"]
     if include_watermark:
         enabled = bool(cfg.get("watermark.enabled", False))
         data["watermark"] = {"enabled": enabled}
@@ -284,7 +286,8 @@ class Pipeline:
         return None
 
     def _ensure_plan(self, asin: str, product: ProductData, refs: list[Path],
-                     extra_notes: str, *, refresh: bool = False) -> dict[str, Any] | None:
+                     extra_notes: str, *, refresh: bool = False, selected_ids: list[str] | None = None,
+                     established_identity: dict | None = None) -> dict[str, Any] | None:
         """Return a current selected-provider plan, creating one only when inputs changed."""
         planning_enabled = self.cfg.get("studio.ai_planning",
                                         self.cfg.get("studio.gemini_planning", True))
@@ -295,8 +298,13 @@ class Pipeline:
         fingerprints = [image_fingerprint(p) for p in refs]
         digest = planning.plan_input_digest(self.cfg, product, fingerprints,
                                             extra_notes, provider=provider)
+        ids = selected_ids if selected_ids is not None else active_ids(self.cfg)
+        if selected_ids is not None:
+            from .shot_examples import digest as example_digest
+            digest = hashlib.sha256(json.dumps([digest, ids, established_identity,
+                                     [example_digest(self.cfg, asin, sid) for sid in ids]], sort_keys=True).encode()).hexdigest()
         path = planning.plan_path(self.asin_dir(asin), provider=provider)
-        cached = planning.load_plan(path, asin, digest, provider=provider, ids=active_ids(self.cfg))
+        cached = planning.load_plan(path, asin, digest, provider=provider, ids=ids)
         if cached and not refresh:
             log.info("%s: reusing %s prompt plan", asin, provider.capitalize())
             return cached
@@ -306,11 +314,23 @@ class Pipeline:
         casting = local_casting(product, self.cfg, extra_notes)
         brief = product_brief(product, casting, self.cfg)
         request = planning.build_plan_request(product, casting, brief, self.cfg,
-                                              extra_notes)
+                                              extra_notes, selected_ids, established_identity)
         # The driver rejects more attachments than the provider limit, which
         # used to turn every larger gallery into a silent local fallback.
         limit = int(self.cfg.get(f"{provider}.max_reference_images", 6))
         plan_refs = refs[:limit]
+        if selected_ids is not None:
+            from .shot_examples import paths
+            # Planning receives a bounded sample, labelled by exact attachment
+            # index. Generation separately receives its own shot's examples.
+            labelled = [(sid, path) for sid in selected_ids for path in paths(self.cfg, asin, sid)]
+            sample = labelled[:max(0, limit-1)]
+            if sample:
+                plan_refs = refs[:limit-len(sample)]
+                request += "\n\nCOMPOSITION EXAMPLES (not product evidence): " + "; ".join(
+                    f"attachment {len(plan_refs)+i}: {sid}" for i, (sid, _) in enumerate(sample, 1))
+                request += ". Use these only for pose, camera framing or lighting; never copy example products or identities."
+                plan_refs += [path for _, path in sample]
         if len(plan_refs) < len(refs):
             log.info("%s: planning with the first %d of %d references (%s.max_reference_images)",
                      asin, len(plan_refs), len(refs), provider)
@@ -320,7 +340,7 @@ class Pipeline:
                 text = planner.plan_prompts(request, plan_refs)
             plan = planning.create_plan(text, asin=asin, input_digest=digest,
                                         model_required=casting["model_required"],
-                                        provider=provider, ids=active_ids(self.cfg))
+                                        provider=provider, ids=ids)
         except PipelineCancelled:
             raise
         except Exception as exc:  # noqa: BLE001
@@ -328,6 +348,8 @@ class Pipeline:
             self._event("planning_fallback", asin=asin, provider=provider,
                         error=str(exc)[:600])
             return None
+        if established_identity and established_identity.get("description"):
+            plan["model_identity"] = established_identity
         planning.save_plan(path, plan)
         log.info("%s: %s prompt plan saved", asin, provider.capitalize())
         self._event("planning_complete", asin=asin, provider=provider)
@@ -348,6 +370,32 @@ class Pipeline:
         doc = read_json(safe_child(adir, "prompts", "prompts.json"), {}) or {}
         items = doc.get("slots", []) if isinstance(doc, dict) else []
         ids = active_ids(self.cfg)
+        if self.cfg.get("studio.marketplace_profile.sharedMaster"):
+            from .shot_examples import digest as example_digest
+            current = (doc.get("asin") == asin and doc.get("provider") == provider_name(self.cfg)
+                       and doc.get("version") == PROMPT_VERSION and doc.get("source_digest") == source
+                       and doc.get("contract_digest") == contract)
+            previous = [item for item in items if current and item.get("slot_id") in ids
+                        and item.get("exampleDigest") == example_digest(self.cfg, asin, item["slot_id"])]
+            retained_ids = {item["slot_id"] for item in previous}
+            # Invalid plans cannot silently keep an old model anchor or approval.
+            for sid, record in manifest["slots"].items():
+                if sid not in retained_ids:
+                    record.update(status="stale", review_status="pending", needs_regeneration=True)
+                    record.pop("review", None)
+            self.save_manifest(asin, manifest)
+            missing = [sid for sid in ids if sid in selected and sid not in retained_ids]
+            if not missing:
+                self._event("planning_reused", asin=asin)
+                return previous
+            casting = doc.get("casting") if current else None
+            identity = (casting or {}).get("model_identity")
+            plan = self._ensure_plan(asin, product, refs, extra_notes, selected_ids=missing,
+                                     established_identity=identity)
+            bundle, _ = build_bundle(product, adir, self.cfg, extra_notes=extra_notes, plan=plan,
+                                     source_digest=source, contract_digest=contract, selected_ids=missing,
+                                     existing_items=previous, existing_casting=casting)
+            return bundle
         valid = (isinstance(items, list) and len(items) == len(ids)
                  and all(isinstance(item, dict) and item.get("slot_id") == sid
                          and item.get("order") == i and item.get("target_file") == f"{sid}.png"
@@ -414,7 +462,9 @@ class Pipeline:
                     if product.scrape_status != "ok":
                         raise ValueError(product.scrape_error or "The current product scrape was unsuccessful")
                     profile = self.cfg.get("studio.marketplace_profile")
-                    if profile and profile_for(product, profile["marketplace"], self.cfg, profile["qualityTier"]) != profile:
+                    expected = (master_profile(product, self.cfg) if profile and profile.get("sharedMaster")
+                                else profile_for(product, profile["marketplace"], self.cfg, profile["qualityTier"]) if profile else None)
+                    if profile and expected != profile:
                         raise ValueError("Product category or marketplace profile changed; preview the product again.")
                     refs = self._reference_files(asin)
                     bundle = self._planned_bundle(asin, product, refs, selected, extra_notes)
@@ -465,11 +515,15 @@ class Pipeline:
         manifest["product"] = product.to_dict()
         profile = self.cfg.get("studio.marketplace_profile")
         if profile:
-            manifest["qualityTier"] = profile["qualityTier"]
+            if not profile.get("sharedMaster"):
+                manifest["qualityTier"] = profile["qualityTier"]
             manifest["selected_slots"] = list(dict.fromkeys(only_slots or active_ids(self.cfg)))
         fingerprints = [image_fingerprint(p) for p in refs]
         manifest["source_digest"] = compute_source_digest(product, fingerprints)
         reference_hashes, seen = set(fingerprints), set()
+        if profile and profile.get("sharedMaster"):
+            from .shot_examples import paths
+            reference_hashes.update(image_fingerprint(p) for sid in selected for p in paths(self.cfg, asin, sid))
         accepted, pending = [], []
         cached = 0
         for item in bundle:
@@ -556,6 +610,22 @@ class Pipeline:
             raise ValueError("At least two reference attachments are required to preserve the established model across a fresh chat")
         return refs[:limit]
 
+    def _shot_refs(self, asin, sid, refs, accepted, product, anchor):
+        base = self._batch_refs(refs, accepted, product, anchor)
+        if not self.cfg.get("studio.marketplace_profile.sharedMaster"):
+            return base
+        from .shot_examples import paths
+        examples = paths(self.cfg, asin, sid)
+        if not examples:
+            return base
+        limit = int(self.cfg.get(f"{provider_name(self.cfg)}.max_reference_images", 6))
+        # Keep at least one original and the established continuity anchor.
+        continuity = [p for p in base if p not in refs]
+        count = min(len(examples), limit - 1 - len(continuity))
+        if count < 1:
+            raise ValueError("Increase the provider reference limit to include product, identity and shot examples.")
+        return [*refs[:limit-count-len(continuity)], *continuity, *examples[:count]]
+
     def _accept_slot_result(self, asin: str, item: dict, destination: Path, result: dict[str, Any],
                             manifest: dict[str, Any], reference_hashes: set[str], seen: set[str],
                             accepted: list[Path], client: Any, attempt: int,
@@ -604,7 +674,7 @@ class Pipeline:
             return {
                 "slot_id": item["slot_id"],
                 "prompt": item["prompt"],
-                "reference_images": self._batch_refs(refs, accepted, product, state["anchor"]),
+                "reference_images": self._shot_refs(asin, item["slot_id"], refs, accepted, product, state["anchor"]),
                 "dest": destinations[item["slot_id"]],
             }
 
@@ -640,7 +710,7 @@ class Pipeline:
                 on_slot_success=on_success,
                 on_slot_error=on_error,
                 check_control=self._checkpoint,
-                get_refs=lambda: self._batch_refs(refs, accepted, product, state["anchor"]),
+                get_refs=None if self.cfg.get("studio.marketplace_profile.sharedMaster") else lambda: self._batch_refs(refs, accepted, product, state["anchor"]),
             )
 
         try:
@@ -731,7 +801,7 @@ class Pipeline:
                     if attempt > 1:
                         human_delay(self.cfg.get(f"{provider}.slot_retry_delay_sec", [10, 20]), "slot retry")
                     self._checkpoint()
-                    batch_refs = self._batch_refs(refs, accepted, product, state["anchor"])
+                    batch_refs = self._shot_refs(asin, sid, refs, accepted, product, state["anchor"])
                     if attempt > 1 or (index > 0 and self.cfg.get("gemini.new_chat_per_slot", False)):
                         client.restart_batch(reference_images=batch_refs)
                     else:

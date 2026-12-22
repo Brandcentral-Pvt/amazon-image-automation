@@ -18,6 +18,7 @@ import {
 import { ImageCard } from "../components/Images";
 import { MarketplaceSelect, MARKETPLACES } from "../components/MarketplaceSelect";
 import { AsinInput } from "../components/AsinInput";
+import { MarketplaceExport } from "../components/MarketplaceExport";
 import { DownloadZipButton } from "../components/Downloads";
 import { PlanPanel } from "../components/PlanPanel";
 
@@ -53,6 +54,7 @@ export function AsinsPage() {
       const job = await api.post<{ jobId: string }>("/api/asins", {
         asins: parsed.asins,
         out: output,
+        scrapeOnly: true,
       });
       setMessage(
         `Scrape queued for ${parsed.asins.length} product(s). Job ${job.jobId}.`,
@@ -469,6 +471,7 @@ export function SlotWorkspace({
           image quality before approval. Technical completion alone does not
           approve an image. {marketplace && "ZIP downloads export marketplace JPEGs; individual previews retain PNG masters."}
         </p>
+        {marketplace && available.length > 0 && <MarketplaceExport asin={asin} initial={marketplace} slotIds={targetIds} />}
         <div className="review-form">
           <label className="grow">
             Review notes

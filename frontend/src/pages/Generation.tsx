@@ -6,6 +6,7 @@ import { useApi, useResource, useSession } from "../context";
 import type { GeminiConnection, Settings, WorkspaceOptions, Marketplace, MarketplaceProduct, QualityTier } from "../types";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
 import { AsinInput } from "../components/AsinInput";
+import { ShotExamples } from "../components/ShotExamples";
 import { parseAsins } from "../lib/api";
 import { ErrorNotice, Heading, Notice, Panel } from "../components/Common";
 import { JobsPanel } from "../components/Jobs";
@@ -31,7 +32,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
   const recommended = (product: MarketplaceProduct) => product.slots.filter(slot => slot.recommended !== false).map(slot => slot.id);
   const invalidSelection = currentPreview.some(product => !slots[product.asin]?.length || (product.maxImages != null && slots[product.asin].length > product.maxImages));
   const selectedCount = currentPreview.reduce((n, product) => n + (slots[product.asin]?.length || 0), 0);
-  async function loadPreview() {
+  async function loadPreview(preserve = false) {
     setError(null);
     setMessage("");
     setPreviewKey("");
@@ -46,7 +47,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
         asins: parsed.asins, marketplace, out: output, ...(quality ? {qualityTier: quality} : {}),
       });
       setPreview(products);
-      setSlots(Object.fromEntries(products.map(product => [product.asin, recommended(product)])));
+      setSlots(previous => Object.fromEntries(products.map(product => [product.asin, preserve ? (previous[product.asin] || []).filter(id => product.slots.some(s => s.id === id)) : recommended(product)])));
       setPreviewKey(currentKey);
     } catch (e) { setError(e); }
     finally { setBusy(false); }
@@ -145,7 +146,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
                 <option value="">Use marketplace default</option><option value="standard">Standard</option>
                 <option value="highQuality">High quality</option><option value="highRes">High-res</option>
               </select></label>
-              <p className="field-help">Category, dimensions and slots are derived from the saved product listing. No manual category selection.</p>
+              <p className="field-help">Shots are generated once as reusable masters. The selected marketplace and quality determine export sizes, not generation dimensions.</p>
               <button type="button" className="button secondary" disabled={busy || (!admin && (!options.data || Boolean(options.error)))} onClick={() => void loadPreview()}>
                 {busy ? "Please wait…" : "Load image requirements"}
               </button>
@@ -168,6 +169,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
                 <div className="row wrap">
                   <strong>{product.width} × {product.height} px</strong>
                   <span>{product.ratio} · {product.format} export</span>
+                  {product.masterWidth && <span>Shared master: {product.masterWidth} × {product.masterHeight} px</span>}
                   {product.qualityTier && <span>{product.qualityTier === "highRes" ? "High-res" : product.qualityTier === "highQuality" ? "High quality" : "Standard"} · {product.sizeSource}</span>}
                   {product.maxImages != null && <span>{slots[product.asin]?.length || 0} / {product.maxImages} images selected</span>}
                   {product.whiteMain && <span>White main image</span>}
@@ -176,16 +178,19 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
                 </div>
                 <p className="small-text muted">{product.warning} <a href={product.source} target="_blank" rel="noreferrer">Image guidelines</a></p>
                 <div className="slot-options">
-                  {product.slots.map(slot => <label className="check-option" key={slot.id} title={slot.instruction}>
+                  {product.slots.map(slot => <div className="shot-tile" key={slot.id}><label className="check-option" title={slot.instruction}>
                     <input type="checkbox" checked={slots[product.asin]?.includes(slot.id) || false}
                       disabled={product.maxImages != null && (slots[product.asin]?.length || 0) >= product.maxImages && !slots[product.asin]?.includes(slot.id)}
                       onChange={e => setSlots(previous => ({ ...previous, [product.asin]: e.target.checked
                         ? [...(previous[product.asin] || []), slot.id]
                         : (previous[product.asin] || []).filter(id => id !== slot.id) }))} />
                     <span>{slots[product.asin]?.includes(slot.id) && <b>{product.slots.filter(item => slots[product.asin]?.includes(item.id)).findIndex(item => item.id === slot.id) + 1}. </b>}{slot.title}{slot.recommended && <small className="muted"> · Recommended</small>}<small className="muted"> · {slot.status}{slot.reviewStatus === "approved" ? " · Approved" : ""}</small></span>
-                  </label>)}
+                  </label>
+                  <ShotExamples asin={product.asin} shotId={slot.id} title={slot.title} examples={slot.examples || []}
+                    disabled={busy} onBusy={setBusy} onChanged={() => loadPreview(true)} onError={setError} />
+                  </div>)}
                 </div>
-                <Link to={`/images?asin=${encodeURIComponent(product.asin)}&marketplace=${marketplace}`}>Review this marketplace set</Link>
+                <Link to={`/images?asin=${encodeURIComponent(product.asin)}&marketplace=${marketplace}`}>Review shared masters and export</Link>
               </fieldset>)}
             </section>
           )}
@@ -196,7 +201,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
               onChange={(e) => setForce(e.target.checked)}
             />
             <span>
-              Replace completed images and clear their existing approval
+              Replace completed shared masters and clear their approval across marketplaces
             </span>
           </label>
           {force && (

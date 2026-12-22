@@ -159,6 +159,7 @@ export interface CatalogShotRule {
   id: string; title: string; instruction: string; model: boolean; categories: string[];
 }
 export interface CatalogRules {
+  masterSize?: [number, number];
   sizes: Record<string, MarketplaceSizeRule>;
   categorySizes: Record<string, Record<string, MarketplaceSizeRule>>;
   shots: CatalogShotRule[];
@@ -288,11 +289,13 @@ export interface MarketplaceProduct {
   profileDigest: string;
   minBytes: number;
   maxBytes: number | null;
+  masterWidth?: number;
+  masterHeight?: number;
   qualityTier?: QualityTier;
   sizes?: Record<QualityTier, [number, number]>;
   sizeSource?: string;
   maxImages?: number | null;
   mainSlot?: string;
   whiteMain?: boolean;
-  slots: { id: string; title: string; instruction: string; exportFile: string; status: string; reviewStatus: string; recommended?: boolean; model?: boolean }[];
+  slots: { id: string; title: string; instruction: string; exportFile: string; status: string; reviewStatus: string; recommended?: boolean; model?: boolean; examples?: {id: string; bytes: number}[] }[];
 }

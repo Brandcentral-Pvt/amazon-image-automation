@@ -214,6 +214,8 @@ class Config:
         profile = self.get("studio.marketplace_profile")
         if not profile:
             return root
+        if profile.get("sharedMaster"):
+            return direct_child(root, "catalog-master")
         from .marketplaces import validate_marketplace
         return direct_child(direct_child(root, "marketplaces"), validate_marketplace(profile["marketplace"]))
 
