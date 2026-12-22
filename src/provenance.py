@@ -39,9 +39,9 @@ def _file_stamp(path: Path) -> tuple:
 
 @lru_cache(maxsize=4096)
 def _expected_digest(config_json: str, template_stamp: tuple, gallery_stamp: tuple,
-                     prompt: str, refs: tuple[str, ...], include_watermark: bool) -> str:
+                     prompt: str, refs: tuple[str, ...], include_watermark: bool, example_digest: str | None = None) -> str:
     from .pipeline import compute_input_digest
-    digest = compute_input_digest(Config(json.loads(config_json)), {"prompt": prompt}, list(refs),
+    digest = compute_input_digest(Config(json.loads(config_json)), {"prompt": prompt, "exampleDigest": example_digest}, list(refs),
                                   include_watermark=include_watermark)
     for stamp in (template_stamp, gallery_stamp):
         if stamp and _file_stamp(Path(stamp[0])) != stamp:
@@ -102,10 +102,13 @@ def current_proof(cfg: Config, asin: str, manifest: dict, *,
         config_json = json.dumps(contract, sort_keys=True)
         template_stamp = _file_stamp(template)
         gallery_stamp = _file_stamp(gallery) if cfg.get("gallery.enabled", True) else ()
+        from .shot_examples import digest as shot_digest
+        shared = bool(cfg.get("studio.marketplace_profile.sharedMaster"))
         expected = {item["slot_id"]: _expected_digest(config_json, template_stamp, gallery_stamp,
-                                                     item["prompt"], tuple(hashes), include_watermark)
+                                                     item["prompt"], tuple(hashes), include_watermark, item.get("exampleDigest"))
                     for item in saved.get("slots", []) if isinstance(item, dict)
-                    and item.get("slot_id") in active_ids(cfg) and isinstance(item.get("prompt"), str)}
+                    and item.get("slot_id") in active_ids(cfg) and isinstance(item.get("prompt"), str)
+                    and (not shared or item.get("exampleDigest") == shot_digest(cfg, asin, item["slot_id"]))}
         return True, expected
     except (OSError, ValueError, TypeError, AttributeError):
         return False, {}

@@ -155,8 +155,9 @@ it("queues server-derived marketplace slots without creative notes", async () =>
   await user.click(screen.getByRole("checkbox", { name: /Back view/ }));
   await user.click(screen.getByRole("button", { name: "Queue image generation" }));
   expect(await screen.findByText(/Generation queued as job-real/)).toBeInTheDocument();
-  expect(requests[1].path.endsWith("/api/generate")).toBe(true);
-  expect(requests[1].body).toEqual({
+  const generation = requests.find(request => request.path.endsWith("/api/generate"));
+  expect(generation).toBeDefined();
+  expect(generation?.body).toEqual({
     asins: ["B012345678"], marketplace: "myntra",
     slotSelections: { B012345678: ["01_hero_white"] },
     profileDigests: { B012345678: "server-profile" },
@@ -194,8 +195,9 @@ it("selects optional shots and queues chosen quality tier", async () => {
   await user.click(screen.getByRole("checkbox", { name: /Back view/ }));
   await user.click(screen.getByRole("button", { name: "Queue image generation" }));
   expect(await screen.findByText(/Generation queued as job-real/)).toBeInTheDocument();
-  expect(requests[1].path.endsWith("/api/generate")).toBe(true);
-  expect(requests[1].body).toEqual({
+  const generation = requests.find(request => request.path.endsWith("/api/generate"));
+  expect(generation).toBeDefined();
+  expect(generation?.body).toEqual({
     asins: ["B012345678"], marketplace: "myntra",
     qualityTier: "standard",
     slotSelections: { B012345678: ["01_hero_white", "02_back_view"] },
@@ -684,4 +686,38 @@ it("shows assigned dedicated browsers in user management and sends the selected 
   await screen.findByText("Port 9301: disconnected");
   await userEvent.click(screen.getByRole("button",{name:"Start saved session"}));
   await waitFor(() => expect(calls).toEqual(["/api/workers/employee1/start"]));
+});
+
+it("uploads a shot example, refreshes its preview digest and preserves selection", async () => {
+  const posts: {path: string; body: any}[] = [];
+  let uploaded = false;
+  const product = () => ({
+    asin: "B012345678", title: "Kurta", scrapedCategory: "Kurtas", categoryLabel: "Apparel",
+    width: 1600, height: 1920, ratio: "5:6", format: "JPEG", background: "neutral",
+    masterWidth: 2250, masterHeight: 3000, profileDigest: uploaded ? "new" : "old",
+    slots: [
+      {id: "shot_white", title: "White background", status: "pending", recommended: true, examples: []},
+      {id: "shot_back", title: "Back view", status: "pending", recommended: false, examples: uploaded ? [{id: "example", bytes: 10}] : []},
+    ],
+  });
+  vi.stubGlobal("fetch", vi.fn((path: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      posts.push({path, body: JSON.parse(init.body as string)});
+      if (path.includes("/shots/shot_back/examples")) { uploaded = true; return Promise.resolve(reply([{id: "example", bytes: 10}])); }
+      if (path.endsWith("/api/generation/preview")) return Promise.resolve(reply([product()]));
+      return Promise.resolve(reply({jobId: "shared-job"}));
+    }
+    return Promise.resolve(reply([]));
+  }));
+  const user = userEvent.setup();
+  mount(<GenerationPage />, "/generation?asins=B012345678");
+  await user.click(screen.getByRole("button", {name: "Load image requirements"}));
+  await user.click(await screen.findByRole("checkbox", {name: /Back view/}));
+  await user.upload(screen.getByLabelText("Reference examples for Back view"), new File(["photo"], "pose.png", {type: "image/png"}));
+  await waitFor(() => expect(screen.getByRole("button", {name: "Remove example from Back view"})).toBeInTheDocument());
+  expect(screen.getByRole("checkbox", {name: /Back view/})).toBeChecked();
+  await user.click(screen.getByRole("button", {name: "Queue image generation"}));
+  await waitFor(() => expect(posts.find(p => p.path.endsWith("/api/generate"))?.body).toMatchObject({
+    profileDigests: {B012345678: "new"}, slotSelections: {B012345678: ["shot_white", "shot_back"]},
+  }));
 });

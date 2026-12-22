@@ -98,12 +98,16 @@ DEFAULT_SHOTS = [
 
 class CatalogRules(BaseModel):
     model_config = ConfigDict(extra="forbid")
+    masterSize: tuple[int, int] = (2250, 3000)
     sizes: dict[str, SizeRule] = Field(default_factory=dict)
     categorySizes: dict[str, dict[str, SizeRule]] = Field(default_factory=dict)
     shots: list[ShotRule] | None = Field(default=None, min_length=1, max_length=100)
 
     @model_validator(mode="after")
     def validate_rules(self):
+        w, h = self.masterSize
+        if not 1000 <= w <= h <= 8192:
+            raise ValueError("Master dimensions must be square or portrait, 1000–8192 px.")
         for entries in [self.sizes, *self.categorySizes.values()]:
             if set(entries) - set(MARKET_IDS):
                 raise ValueError("Unknown marketplace in catalogue rules.")
@@ -119,7 +123,7 @@ class CatalogRules(BaseModel):
 def effective_rules(cfg=None):
     raw = cfg.get("catalog.rules", {}) if cfg else {}
     saved = CatalogRules.model_validate(raw or {}).model_dump(mode="json")
-    return {"sizes": {**deepcopy(DEFAULT_SIZES), **saved["sizes"]},
+    return {"masterSize": saved["masterSize"], "sizes": {**deepcopy(DEFAULT_SIZES), **saved["sizes"]},
             "categorySizes": saved["categorySizes"],
             "shots": saved["shots"] if saved["shots"] is not None else deepcopy(DEFAULT_SHOTS)}
 

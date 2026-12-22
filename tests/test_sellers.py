@@ -348,3 +348,58 @@ def test_marketplace_review_download_and_legacy_outputs_are_separate(setup_selle
     product.title = "Changed source"
     write_json(base.asin_dir(ASIN) / "product.json", product.to_dict())
     assert data(client.get(f"/api/asins/{ASIN}/slots{query}", headers=h["alice"]))[0]["status"] == "stale"
+
+
+def test_shared_examples_authorization_review_and_multi_market_export(setup_sellers):
+    import base64
+    from src.marketplaces import scoped_master_config
+    client, app, cfg, admin, employees, h = setup_sellers
+    register_pair(client, employees, h)
+    base = scoped(cfg, "seller-a")
+    bundle(base, "Cooking pan", "red")
+    bundle(scoped(cfg, "seller-b"), "Other pan", "green")
+    request = {"asins": [ASIN], "marketplace": "amazon", "out": "seller-a"}
+    before = data(client.post("/api/generation/preview", headers=h["alice"], json=request))[0]
+    buffer = io.BytesIO()
+    Image.new("RGB", (300, 400), "blue").save(buffer, "PNG")
+    value = {"content": base64.b64encode(buffer.getvalue()).decode()}
+    url = f"/api/asins/{ASIN}/shots/shot_white/examples"
+    assert client.post(url+"?out=seller-a", headers=h["bob"], json=value).status_code == 403
+    example = data(client.post(url+"?out=seller-a", headers=h["alice"], json=value))[0]
+    assert client.get(url+"/"+example["id"]+"?out=seller-a", headers=h["bob"]).status_code == 403
+    updated = data(client.post("/api/generation/preview", headers=h["alice"], json=request))[0]
+    assert updated["profileDigest"] != before["profileDigest"]
+    assert next(s for s in updated["slots"] if s["id"] == "shot_white")["examples"][0]["id"] == example["id"]
+    assert client.post("/api/generate", headers=h["alice"], json={**request, "slotSelections": {ASIN: ["shot_white"]}, "profileDigests": {ASIN: before["profileDigest"]}}).status_code == 409
+    master = scoped_master_config(base, ASIN)
+    directory = master.asin_dir(ASIN)
+    product = ProductData.from_dict(read_json(base.asin_dir(ASIN) / "product.json"))
+    refs = [image_fingerprint(p) for p in (base.asin_dir(ASIN) / "base_images").iterdir()]
+    prompts, _ = build_bundle(product, directory, master, selected_ids=["shot_white"])
+    path = directory / "generated/shot_white.png"
+    path.parent.mkdir(parents=True)
+    Image.new("RGB", (2250, 3000), "blue").save(path)
+    record = {"status": "ok", "file": "generated/shot_white.png", "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+              "image_fingerprint": image_fingerprint(path), "input_digest": compute_input_digest(master, prompts[0], refs)}
+    write_json(directory / "manifest.json", {"asin": ASIN, "source_digest": compute_source_digest(product, refs), "slots": {"shot_white": record}})
+    for market in ("amazon", "flipkart"):
+        slots = data(client.get(f"/api/asins/{ASIN}/slots?out=seller-a&marketplace={market}", headers=h["alice"]))
+        assert next(s for s in slots if s["id"] == "shot_white")["status"] == "completed"
+    data(client.post(f"/api/asins/{ASIN}/review?out=seller-a&marketplace=amazon", headers=h["alice"],
+                     json={"approved": True, "slot_ids": ["shot_white"]}))
+    slots = data(client.get(f"/api/asins/{ASIN}/slots?out=seller-a&marketplace=flipkart", headers=h["alice"]))
+    assert next(s for s in slots if s["id"] == "shot_white")["reviewStatus"] == "approved"
+    payload = {"asins": [ASIN], "out": "seller-a", "approvedOnly": True, "exportTargets": [
+        {"marketplace": "amazon", "qualityTier": "standard"}, {"marketplace": "flipkart", "qualityTier": "highRes"}]}
+    assert client.post("/api/download", headers=h["bob"], json=payload).status_code == 403
+    before_bytes = path.read_bytes()
+    archive = client.post("/api/download", headers=h["alice"], json=payload)
+    assert archive.status_code == 200, archive.text
+    with zipfile.ZipFile(io.BytesIO(archive.content)) as z:
+        assert len(z.namelist()) == 2
+        dimensions = {name.split("/")[1]: Image.open(io.BytesIO(z.read(name))).size for name in z.namelist()}
+        assert dimensions == {"amazon": (1600, 1920), "flipkart": (1800, 2400)}
+    assert path.read_bytes() == before_bytes
+    data(client.post(url+"/remove?out=seller-a", headers=h["alice"], json={"id": example["id"]}))
+    slots = data(client.get(f"/api/asins/{ASIN}/slots?out=seller-a&marketplace=amazon", headers=h["alice"]))
+    assert next(s for s in slots if s["id"] == "shot_white")["status"] == "stale"

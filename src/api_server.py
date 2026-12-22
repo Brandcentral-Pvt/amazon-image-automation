@@ -46,8 +46,9 @@ from .gemini_session import (cdp_reachable, dedicated_profile_dir, open_automati
                              open_normal_login, verify_chatgpt_ui, verify_gemini_ui)
 from .jobs import JobConflict, JobManager, UNFINISHED, public_job, utc_now
 from .pipeline import Pipeline, PipelineCancelled, write_bundle_index
-from .marketplaces import (active_ids, export_jpeg, product_for, profile_digest,
-                           profile_for, scoped_market_config, validate_marketplace)
+from . import shot_examples
+from .marketplaces import (active_ids, export_jpeg, product_for,
+                           profile_for, scoped_market_config, validate_marketplace, scoped_master_config, preview_digest)
 from .provenance import current_proof as _current_proof
 from .prompt_gallery import SLOT_IDS
 from .utils import PROJECT_ROOT, direct_child, image_fingerprint, operation_lock as pipeline_lock, read_json, sha256_file, verify_generated_image, write_json
@@ -98,6 +99,10 @@ class ASINRequest(StrictModel):
 
 
 
+class ScrapeRequest(ASINRequest):
+    scrapeOnly: bool = False
+
+
 class LoginRequest(StrictModel):
     username: str = Field(min_length=1, max_length=64)
     password: str = Field(min_length=1, max_length=128)
@@ -145,12 +150,27 @@ class GenerateRequest(ASINRequest):
         return list(dict.fromkeys(normalize_slot(value) for value in values)) if values else values
 
 
+class ExportTarget(StrictModel):
+    marketplace: Marketplace
+    qualityTier: Literal["standard", "highQuality", "highRes"] | None = None
+
+
+class ExampleUpload(StrictModel):
+    content: str = Field(min_length=1, max_length=7_000_000)
+
+
+class ExampleRemove(StrictModel):
+    id: str
+
+
 class DownloadRequest(ASINRequest):
     """Generated images of one or more products, packed into a single ZIP."""
     asins: list[str] = Field(min_length=1, max_length=200)
     slotIds: list[str] | None = Field(default=None, min_length=1, max_length=100)
     approvedOnly: bool = False
     marketplace: Marketplace | None = None
+    qualityTier: Literal["standard", "highQuality", "highRes"] | None = None
+    exportTargets: list[ExportTarget] | None = Field(default=None, min_length=1, max_length=4)
 
     @field_validator("slotIds")
     @classmethod
@@ -241,6 +261,8 @@ def _asin_location(cfg: Config, asin: str) -> Path:
     exists at the top-level ASIN directory, look for one there.
     """
     directory = _asin_dir(cfg, asin)
+    if cfg.get("studio.marketplace_profile.sharedMaster"):
+        return directory
     if directory.is_dir() and (directory / "manifest.json").is_file():
         return directory
     root = cfg.out_root().resolve()
@@ -379,7 +401,7 @@ def _slots(cfg: Config, asin: str) -> list[dict]:
         query = {"out": cfg.out_folder} if cfg.out_folder else {}
         profile = cfg.get("studio.marketplace_profile")
         if profile:
-            query["marketplace"] = profile["marketplace"]
+            query["marketplace"] = getattr(cfg, "_display_marketplace", "amazon") if profile.get("sharedMaster") else profile["marketplace"]
         from urllib.parse import urlencode
         suffix = "?" + urlencode(query) if query else ""
         result.append({**spec, "status": status, "file": data.get("file"),
@@ -620,14 +642,18 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 control()
                 selected = selections[asin]
                 try:
-                    market_settings = scoped_market_config(settings, asin, payload["marketplace"], payload.get("qualityTier"))
-                    profile = market_settings.get("studio.marketplace_profile")
-                    if profile_digest(profile) != payload["profileDigests"][asin]:
+                    product = product_for(settings, asin)
+                    profile = profile_for(product, payload["marketplace"], settings, payload.get("qualityTier"))
+                    market_settings = scoped_master_config(settings, asin)
+                    if preview_digest(settings, product, profile) != payload["profileDigests"][asin]:
                         raise ValueError("Marketplace profile changed after queueing. Preview and submit a new job.")
                     pipe = Pipeline(market_settings, force=payload.get("force", False),
                                     on_event=lambda e: event(e) if e.get("type") != "plan" else None,
                                     check_control=control, user_id=user_id)
                     result = pipe.generate([asin], only_slots=selected, user_id=user_id)
+                    manifest = pipe.load_manifest(asin)
+                    manifest.setdefault("exportTiers", {})[payload["marketplace"]] = profile["qualityTier"]
+                    pipe.save_manifest(asin, manifest)
                 except PipelineCancelled:
                     raise
                 except (ValueError, ConfigError) as exc:
@@ -646,7 +672,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             successful = [asin for asin, product in products.items() if product.scrape_status == "ok"]
             good, failed = len(successful), len(payload["asins"]) - len(successful)
             result = {"ok": good, "failed": failed}
-            if auto_generate and successful:
+            if auto_generate and successful and not payload.get("scrapeOnly"):
                 # JobManager commits the completed scrape and the queued generation
                 # child in one database transaction. Never mix their progress.
                 result["generation_followup"] = {"asins": successful}
@@ -931,6 +957,10 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     def marketplace_settings(settings: Config, asin: str, marketplace: str | None) -> Config:
         if not marketplace:
             return settings
+        master = scoped_master_config(settings, asin)
+        master._display_marketplace = marketplace
+        if (master.asin_dir(asin) / "manifest.json").is_file():
+            return master
         scoped = scoped_market_config(settings, asin, validate_marketplace(marketplace))
         manifest = _manifest(scoped, asin)
         tier = manifest.get("qualityTier")
@@ -945,53 +975,132 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         for asin in req.asins:
             product = product_for(settings, asin)
             profile = profile_for(product, req.marketplace, settings, req.qualityTier)
-            market_settings = scoped_market_config(settings, asin, req.marketplace, req.qualityTier)
+            market_settings = scoped_master_config(settings, asin)
+            market_settings._display_marketplace = req.marketplace
             states = {slot["id"]: slot for slot in _slots(market_settings, asin)}
             products.append({"asin": asin, "title": product.title, "scrapedCategory": product.category,
-                             **profile, "profileDigest": profile_digest(profile),
+                             **profile, "profileDigest": preview_digest(settings, product, profile),
+                             "masterWidth": market_settings.get("studio.panel_width"), "masterHeight": market_settings.get("studio.panel_height"),
                              "slots": [{**slot, "status": states[slot["id"]]["status"],
-                                        "reviewStatus": states[slot["id"]]["reviewStatus"]}
+                                        "reviewStatus": states[slot["id"]]["reviewStatus"],
+                                        "examples": shot_examples.describe(settings, asin, slot["id"])}
                                        for slot in profile["slots"]]})
         return api_ok(products)
+
+    def example_settings(request, asin, shot, out, write=False):
+        settings = scoped_settings(request, out, write=write)
+        master = scoped_master_config(settings, asin)
+        if shot not in active_ids(master):
+            raise HTTPException(404, "Shot not found.")
+        if write and any(asin in job["asins"] for job in manager(request).store.records(unfinished=True)
+                         if _job_in_scope(job, settings)):
+            raise HTTPException(409, "Wait for this ASIN's active jobs before editing examples.")
+        return settings
+
+    @application.post("/api/asins/{asin}/shots/{shot}/examples", dependencies=workspace)
+    def upload_example(asin: str, shot: str, req: ExampleUpload, request: Request, out: str = ""):
+        asin, shot = normalize_asin(asin), normalize_slot(shot)
+        with operation_lock:
+            settings = example_settings(request, asin, shot, out, write=True)
+            with _write_lock(settings):
+                examples = shot_examples.upload(settings, asin, shot, req.content)
+        return api_ok(examples)
+
+    @application.post("/api/asins/{asin}/shots/{shot}/examples/remove", dependencies=workspace)
+    def remove_example(asin: str, shot: str, req: ExampleRemove, request: Request, out: str = ""):
+        asin, shot = normalize_asin(asin), normalize_slot(shot)
+        with operation_lock:
+            settings = example_settings(request, asin, shot, out, write=True)
+            with _write_lock(settings):
+                examples = shot_examples.remove(settings, asin, shot, req.id)
+        return api_ok(examples)
+
+    @application.get("/api/asins/{asin}/shots/{shot}/examples/{example_id}", dependencies=workspace)
+    def get_example(asin: str, shot: str, example_id: str, request: Request, out: str = ""):
+        asin, shot = normalize_asin(asin), normalize_slot(shot)
+        settings = example_settings(request, asin, shot, out)
+        path = next((p for p in shot_examples.paths(settings, asin, shot) if p.stem == example_id), None)
+        if path is None:
+            raise HTTPException(404, "Example not found.")
+        return FileResponse(path, media_type="image/jpeg", headers={"Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+    @application.get("/api/asins/{asin}/export-options", dependencies=workspace)
+    def export_options(asin: str, request: Request, out: str = ""):
+        settings = scoped_settings(request, out)
+        asin = normalize_asin(asin)
+        product = product_for(settings, asin)
+        master = scoped_master_config(settings, asin)
+        manifest = _manifest(master, asin)
+        from .marketplaces import MARKETPLACES
+        results = []
+        for market in MARKETPLACES:
+            p = profile_for(product, market, settings, manifest.get("exportTiers", {}).get(market))
+            results.append({key: p[key] for key in ("marketplace", "sizes", "qualityTier", "ratio", "maxImages", "whiteMain")})
+        return api_ok({"shared": bool(manifest), "targets": results})
 
     @application.post("/api/download", dependencies=workspace)
     def download_images(req: DownloadRequest, request: Request):
         """Stream the current, verified generated images of the requested products as a ZIP."""
         settings = scoped_settings(request, req.out)
         wanted = set(req.slotIds or [])
-        files: list[tuple[Path, str, dict | None, str | None]] = []
+        files = []
+        if req.exportTargets and (req.marketplace or req.qualityTier):
+            raise HTTPException(422, "Use either a single marketplace or exportTargets.")
+        targets = req.exportTargets or ([ExportTarget(marketplace=req.marketplace, qualityTier=req.qualityTier)] if req.marketplace else [None])
+        if len({target.marketplace for target in targets if target}) != len(targets) and targets != [None]:
+            raise HTTPException(422, "Choose each marketplace only once.")
         for asin in req.asins:
-            try:
-                product_settings = marketplace_settings(settings, asin, req.marketplace)
-                slots = _slots(product_settings, asin)
-            except HTTPException:
-                continue  # unknown here; other requested products are still packed
-            eligible = [slot for slot in slots if slot["status"] == "completed"
-                        and (not wanted or slot["id"] in wanted)
-                        and (not req.approvedOnly or slot["reviewStatus"] == "approved")]
-            profile = product_settings.get("studio.marketplace_profile")
-            if profile and profile["maxImages"] is not None and len(eligible) > profile["maxImages"]:
-                raise HTTPException(422, f"{asin}: select at most {profile['maxImages']} completed shots for export.")
-            extra = 0
-            for slot in eligible:
-                path = _image_path(product_settings, asin, {"file": slot.get("file")})
-                if path:
+            for target in targets:
+                market = target.marketplace if target else None
+                try:
+                    product_settings = marketplace_settings(settings, asin, market)
+                    slots = _slots(product_settings, asin)
+                except HTTPException:
+                    continue
+                eligible = [slot for slot in slots if slot["status"] == "completed"
+                            and (not wanted or slot["id"] in wanted)
+                            and (not req.approvedOnly or slot["reviewStatus"] == "approved")]
+                stored = product_settings.get("studio.marketplace_profile")
+                shared = bool(stored and stored.get("sharedMaster"))
+                if req.exportTargets and not shared:
+                    raise HTTPException(409, f"{asin}: generate shared masters before multi-marketplace export.")
+                profile = stored
+                if target and shared:
+                    tier = target.qualityTier or _manifest(product_settings, asin).get("exportTiers", {}).get(market)
+                    profile = profile_for(product_for(settings, asin), market, settings, tier)
+                if target and not shared and target.qualityTier and target.qualityTier != stored.get("qualityTier"):
+                    raise HTTPException(409, "Generate shared masters before exporting a different quality tier.")
+                if shared and profile:
+                    master_specs = {s["id"]: s for s in stored["slots"]}
+                    export_specs = {s["id"]: s for s in profile["slots"]}
+                    incompatible = [s["title"] for s in eligible if master_specs[s["id"]]["model"] and not export_specs[s["id"]]["model"]]
+                    if incompatible:
+                        raise HTTPException(422, f"{asin}: {market} requires product-only images for: {', '.join(incompatible)}. Select compatible shots.")
+                if profile and profile["maxImages"] is not None and len(eligible) > profile["maxImages"]:
+                    raise HTTPException(422, f"{asin}: select at most {profile['maxImages']} completed shots for {market} export.")
+                if profile:
+                    eligible.sort(key=lambda s: s["id"] != profile["mainSlot"])
+                extra = 0
+                for slot in eligible:
+                    path = _image_path(product_settings, asin, {"file": slot.get("file")})
+                    if not path:
+                        continue
                     if profile:
-                        if req.marketplace == "amazon":
+                        if market == "amazon":
                             if slot["id"] == profile["mainSlot"]:
                                 export_file = f"{asin}.MAIN.jpg"
                             else:
                                 extra += 1
                                 export_file = f"{asin}.PT{extra:02d}.jpg"
-                        elif req.marketplace == "ajio":
+                        elif market == "ajio":
                             extra += 1
                             export_file = "MODEL.jpg" if extra == 1 else f"MODEL{extra}.jpg"
                         else:
                             export_file = next(spec["exportFile"] for spec in profile["slots"] if spec["id"] == slot["id"])
-                        name = f"{asin}/{req.marketplace}/{export_file}"
+                        name = f"{asin}/{market}/{export_file}"
                     else:
                         name = f"{asin}/{path.name}"
-                    files.append((path, name, profile, slot.get("imageVersion")))
+                    files.append((path, name, profile, slot.get("imageVersion"), shared, slot["id"] == "shot_white"))
         if not files:
             raise HTTPException(404, "No approved images to download yet." if req.approvedOnly
                                 else "No completed images to download yet.")
@@ -999,9 +1108,9 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         archive = tempfile.SpooledTemporaryFile(max_size=32 * 1024 * 1024)
         try:
             with zipfile.ZipFile(archive, "w", zipfile.ZIP_STORED) as bundle:
-                for path, name, profile, digest in files:
+                for path, name, profile, digest, shared, white in files:
                     if profile:
-                        data = export_jpeg(path, profile)
+                        data = export_jpeg(path, profile, shared=shared, white=white)
                         if _digest(path) != digest:
                             raise ValueError("Image changed during export; refresh and try again.")
                         bundle.writestr(name, data)
@@ -1122,7 +1231,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         return api_ok({"jobId": job["id"]}, "Job queued.")
 
     @application.post("/api/asins", dependencies=workspace, status_code=202)
-    def add_asins(req: ASINRequest, request: Request):
+    def add_asins(req: ScrapeRequest, request: Request):
         return enqueue(request, "scrape", req.model_dump())
 
     @application.get("/api/asins/{asin}/slots", dependencies=workspace)
@@ -1200,7 +1309,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                         or (profile["maxImages"] is not None and len(selected) > profile["maxImages"])
                         or not set(selected).issubset({slot["id"] for slot in profile["slots"]})):
                     raise HTTPException(422, f"{asin}: select valid shots within the marketplace image limit.")
-                if req.profileDigests[asin] != profile_digest(profile):
+                if req.profileDigests[asin] != preview_digest(settings, product_for(settings, asin), profile):
                     raise HTTPException(409, f"{asin}: profile changed; refresh the generation preview.")
             return enqueue(request, "generate", req.model_dump())
         if req.slotSelections is not None or req.profileDigests is not None or req.qualityTier is not None:

@@ -216,6 +216,8 @@ export class ApiClient {
     slotIds?: string[];
     approvedOnly?: boolean;
     marketplace?: "amazon" | "myntra" | "flipkart" | "ajio";
+    qualityTier?: "standard" | "highQuality" | "highRes";
+    exportTargets?: {marketplace: "amazon" | "myntra" | "flipkart" | "ajio"; qualityTier?: "standard" | "highQuality" | "highRes"}[];
   }): Promise<Blob> {
     const response = await this.fetch(
       "/api/download",

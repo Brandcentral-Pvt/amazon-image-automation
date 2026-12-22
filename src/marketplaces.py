@@ -163,18 +163,72 @@ def scoped_market_config(base: Config, asin: str, marketplace: str, tier: str | 
     return cfg
 
 
+def master_profile(product: ProductData, cfg: Config) -> dict:
+    """Stable creative contract; no export dimensions or channel policies in it."""
+    profile = profile_for(product, "flipkart", cfg)
+    rules = effective_rules(cfg)
+    width, height = rules["masterSize"]
+    # The registry order is independent of marketplace main-image ordering.
+    by_id = {slot["id"]: slot for slot in profile["slots"]}
+    slots = []
+    for raw in rules["shots"]:
+        shot = by_id[raw["id"]]
+        # For children's white-main shots use product only; supporting shots
+        # remain eligible for model-led fashion marketplaces.
+        if profile["category"] == "kids_apparel" and shot["id"] == "shot_white":
+            shot = {**shot, "model": False, "instruction": shot["instruction"] + " Product only; no person."}
+        slots.append({key: shot[key] for key in ("id", "title", "instruction", "model", "whiteBackground")})
+    return {"version": 3, "sharedMaster": True, "marketplace": "catalog",
+            "category": profile["category"], "categoryLabel": profile["categoryLabel"],
+            "style": profile["style"], "width": width, "height": height,
+            "ratio": size_ratio((width, height)), "background": profile["background"],
+            "format": "PNG", "modelRequired": profile["modelRequired"],
+            "mainSlot": "shot_hero", "slots": slots}
+
+
+def scoped_master_config(base: Config, asin: str) -> Config:
+    profile = master_profile(product_for(base, asin), base)
+    cfg = Config(copy.deepcopy(base.data), base.path).set_out_folder(base.out_folder)
+    cfg.seller_id = base.seller_id
+    cfg._worker_bound = getattr(base, "_worker_bound", False)
+    cfg.data.setdefault("studio", {}).update(panel_width=profile["width"], panel_height=profile["height"],
+                                              panel_aspect=profile["ratio"], marketplace_profile=profile)
+    for provider in ("gemini", "chatgpt"):
+        cfg.data.setdefault(provider, {})["aspect_ratio"] = profile["ratio"]
+    cfg.validate()
+    return cfg
+
+
+def preview_digest(base: Config, product: ProductData, target: dict) -> str:
+    from .shot_examples import digest
+    master = master_profile(product, base)
+    return profile_digest({"export": target, "master": master,
+                           "examples": {s["id"]: digest(base, product.asin, s["id"]) for s in master["slots"]}})
+
+
 def active_ids(cfg: Config) -> list[str]:
     profile = cfg.get("studio.marketplace_profile")
     return [slot["id"] for slot in profile["slots"]] if profile else list(SLOT_IDS)
 
 
-def export_jpeg(path: Path, profile: dict) -> bytes:
+def export_jpeg(path: Path, profile: dict, *, shared: bool = False, white: bool = False) -> bytes:
     """Create a new JPEG from the verified PNG master, never mutate that master."""
-    from PIL import Image, ImageCms
+    from PIL import Image, ImageCms, ImageOps, ImageStat
     with Image.open(path) as image:
-        if image.size != (profile["width"], profile["height"]):
+        target = (profile["width"], profile["height"])
+        if image.size != target and not shared:
             raise ValueError("Marketplace export dimensions no longer match the verified preset.")
         image = image.convert("RGB")
+        if image.size != target:
+            # Fit the full product without stretching or cropping. Use a
+            # sampled border colour for padding; white shots use pure white.
+            w, h = image.size
+            edges = [image.crop((0, 0, w, 1)), image.crop((0, h-1, w, h)),
+                     image.crop((0, 0, 1, h)), image.crop((w-1, 0, w, h))]
+            means = [ImageStat.Stat(edge).mean for edge in edges]
+            color = (255, 255, 255) if white else tuple(round(sum(m[c] for m in means)/4) for c in range(3))
+            image = ImageOps.pad(image, target, method=Image.Resampling.LANCZOS, color=color)
+
         icc = ImageCms.ImageCmsProfile(ImageCms.createProfile("sRGB")).tobytes()
         for quality in range(100, 49, -2):
             stream = io.BytesIO()
