@@ -16,8 +16,8 @@ export function ImagesPage() {
   const [params, setParams] = useSearchParams();
   const asin = params.get("asin") || "";
   const rawMarket = params.get("marketplace");
-  const marketplace = MARKETPLACES.find(([id]) => id === rawMarket)?.[0] || "";
   const products = useResource<Asin[]>("/api/asins", 15000);
+  const marketplace = MARKETPLACES.find(([id]) => id === rawMarket)?.[0] || products.data?.find(p => p.asin === asin)?.marketplace || "";
   return (
     <>
       <Heading

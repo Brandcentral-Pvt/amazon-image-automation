@@ -16,6 +16,9 @@ from .utils import atomic_write_bytes, write_json
 
 PROMPT_VERSION = 7
 
+def prompt_version(cfg: Config) -> int:
+    return PROMPT_VERSION + int(bool(cfg.get("studio.marketplace_profile.sharedMaster")))
+
 HARD_GOODS = {
     "01_hero_white": "Front hero view on pure white (#FFFFFF, RGB 255,255,255). Product only, fully visible, no people, props, text or graphics. Preserve all real labels and branding.",
     "02_back_view": "Show the complete rear of the product only when the rear is visible in the source photographs. If it is undocumented, use the closest supported reference angle and do not invent hidden construction.",
@@ -50,6 +53,8 @@ def load_studio(cfg: Config) -> tuple[list[SlotSpec], str]:
 def resolve_casting(product: ProductData, cfg: Config, extra_notes: str = "",
                     plan: dict[str, Any] | None = None) -> dict[str, Any]:
     casting = local_casting(product, cfg, extra_notes)
+    if plan and plan.get("background_family") and cfg.get("studio.marketplace_profile.sharedMaster"):
+        casting["background_family"] = str(plan["background_family"])
     if (not plan or not casting.get("model_required")
             or cfg.get("studio.model_policy", "fresh") != "fresh"):
         return casting
@@ -72,7 +77,7 @@ def resolve_casting(product: ProductData, cfg: Config, extra_notes: str = "",
         "preserve the same face, hair, skin tone, build and body proportions in "
         "every later panel. Natural appearance and age-appropriate everyday "
         "clothing and poses.")
-    if plan.get("background_family") and not cfg.get("studio.marketplace_profile"):
+    if plan.get("background_family") and (not cfg.get("studio.marketplace_profile") or cfg.get("studio.marketplace_profile.sharedMaster")):
         casting["background_family"] = str(plan["background_family"])
     casting["source"] = str(plan.get("provider", "ai"))
     return casting
@@ -108,6 +113,11 @@ def build_studio_prompt(slot: SlotSpec, product: ProductData, casting: dict[str,
         body = slot.template + ("\nProduct-specific creative direction (subject to the slot and fidelity rules): " + body_override.strip() if body_override and body_override.strip() else "")
         background = ("Pure white (#FFFFFF); no decorative objects." if spec["whiteBackground"]
                       else f"Use {profile['background']} consistently except when the shot calls for a realistic use setting.")
+        if profile.get("sharedMaster"):
+            from .shot_direction import direction, render
+            shot = direction(spec, brief)
+            body += "\n\nMANDATORY SHOT COMPOSITION (takes priority over generic creative direction):\n" + render(shot)
+            background = shot["setting"] + (f" Use {casting['background_family']} as a palette reference, never as a reason to turn a lifestyle shot into a studio hero." if not spec["whiteBackground"] else "")
         if not spec["model"]:
             casting = {**casting, "model_required": False, "model_card": "Product-only photography; no people or human body parts."}
     facts = {"asin": product.asin, "title": product.title, "brand": product.brand,
@@ -166,9 +176,12 @@ def build_bundle(product: ProductData, asin_dir: Path, cfg: Config,
     bundle = []
     for slot in slots:
         suggestion = gallery.get(slot.id)
-        body = (next((item["prompt"] for item in (plan or {}).get("panels", [])
-                      if item.get("slot_id") == slot.id), "")
-                if planned else "")
+        panel = next((item for item in (plan or {}).get("panels", []) if item.get("slot_id") == slot.id), {})
+        body = panel.get("prompt", "")
+        if cfg.get("studio.marketplace_profile.sharedMaster"):
+            from .shot_direction import render
+            body += "\n" + render({k: panel[k] for k in ("camera", "framing", "action", "setting", "focus") if panel.get(k)}) if panel else ""
+
         bundle.append({"slot_id": slot.id, "order": slot.order, "title": slot.title,
                        "intent": slot.intent, "allowed_text": slot.allowed_text,
                        "target_file": slot.file,
@@ -179,12 +192,17 @@ def build_bundle(product: ProductData, asin_dir: Path, cfg: Config,
                        "prompt_source": ("marketplace-ai-plan" if cfg.get("studio.marketplace_profile") and planned else "marketplace-preset" if cfg.get("studio.marketplace_profile") else f"{plan.get('provider', 'ai')}-plan" if planned else
                                          "product-data" if dynamic else "template"),
                        "product_brief_version": BRIEF_VERSION if dynamic or planned else 0,
-                       "prompt_version": PROMPT_VERSION})
+                       "prompt_version": prompt_version(cfg),
+                       **({"unsupported": panel.get("reason") or "Required shot evidence is missing."} if panel.get("supported") is False else {}),
+                       **({"direction": {k: panel[k] for k in ("camera", "framing", "action", "setting", "focus") if panel.get(k)}} if panel else {})})
     if cfg.get("studio.marketplace_profile.sharedMaster"):
         from .shot_examples import digest, paths
         for item in bundle:
             sid = item["slot_id"]
             examples = paths(cfg, product.asin, sid)
+            from .shot_direction import direction
+            spec = next(s for s in cfg.get("studio.marketplace_profile")["slots"] if s["id"] == sid)
+            item["direction"] = {**direction(spec, brief), **item.get("direction", {})}
             item["exampleDigest"] = digest(cfg, product.asin, sid)
             if examples:
                 item["prompt"] += ("\n\nCOMPOSITION EXAMPLES: The final uploaded image(s) are pose, framing or lighting examples only. "
@@ -193,7 +211,7 @@ def build_bundle(product: ProductData, asin_dir: Path, cfg: Config,
     prompts_dir = asin_dir / "prompts"
     provider = str(cfg.get("generation.provider", "gemini"))
     save_prompt_bundle(prompts_dir, {"asin": product.asin, "provider": provider,
-               "pack": "studio", "version": PROMPT_VERSION, "casting": casting,
+               "pack": "studio", "version": prompt_version(cfg), "casting": casting,
                "source_digest": source_digest, "contract_digest": contract_digest,
                "dynamic_prompts": dynamic,
                "planned_by": str(plan.get("provider")) if planned else "local",

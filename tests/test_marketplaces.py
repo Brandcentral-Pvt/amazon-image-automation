@@ -247,3 +247,104 @@ def test_shared_master_reuses_completed_pixels_across_export_settings(pipeline_c
     assert Pipeline(next_cfg).generate([ASIN], only_slots=["shot_white"])["slots_ok"] == 1
     assert calls == ["shot_white.png"]
     assert path.read_bytes() == before
+
+
+def test_structured_shot_plan_and_product_specific_fallback(pipeline_config):
+    import json
+    from src.marketplaces import scoped_master_config
+    from src.planning import parse_plan_text
+    from src.shot_direction import direction
+    from src.product_brief import product_brief
+    from src.casting import local_casting
+    product = source(pipeline_config, "Women's embroidered saree")
+    cfg = scoped_master_config(pipeline_config, ASIN)
+    selected = ["shot_back", "shot_lifestyle", "shot_craft"]
+    bundle, _ = build_bundle(product, cfg.asin_dir(ASIN), cfg, selected_ids=selected)
+    by_id = {item["slot_id"]: item for item in bundle}
+    assert "180 degrees" in by_id["shot_back"]["prompt"]
+    assert "environmental wide" in by_id["shot_lifestyle"]["prompt"]
+    assert "extreme macro" in by_id["shot_craft"]["prompt"]
+    assert "pallu" in by_id["shot_back"]["prompt"]
+    assert "no person" in by_id["shot_craft"]["prompt"].lower()
+    plan = {"panels": [{"slot_id": "shot_back", "prompt": "A true rear photograph showing the documented garment construction.",
+                         "camera": "direct rear", "framing": "whole garment", "action": "back to camera",
+                         "setting": "simple neutral studio", "focus": "rear construction"},
+                        {"slot_id": "shot_lifestyle", "prompt": "A credible everyday occasion showing the garment in context.",
+                         "camera": "eye-level wide", "framing": "environment and person", "action": "walking naturally",
+                         "setting": "appropriate use setting", "focus": "drape"}]}
+    assert parse_plan_text(json.dumps(plan), model_required=False, ids=selected[:2])["panels"][0]["camera"] == "direct rear"
+    plan["panels"][1].update({k: plan["panels"][0][k] for k in ("camera", "framing", "action", "setting")})
+    with pytest.raises(ValueError, match="repeats"):
+        parse_plan_text(json.dumps(plan), model_required=False, ids=selected[:2])
+    plan["panels"][1] = {"slot_id": "shot_lifestyle", "supported": False, "reason": "No evidenced use context"}
+    assert parse_plan_text(json.dumps(plan), model_required=False, ids=selected[:2])["panels"][1]["supported"] is False
+    assert direction({"id": "shot_custom", "instruction": "Document the fastening", "model": False, "whiteBackground": False},
+                     product_brief(product, local_casting(product,cfg),cfg))["action"] == "Document the fastening"
+
+
+def test_near_duplicate_gate_rejects_small_composition_change(tmp_path):
+    from PIL import ImageDraw
+    from src.visual_diversity import near_duplicate
+    a, b, c = [tmp_path / (x+".png") for x in "abc"]
+    for path, offset in ((a, 0), (b, 2)):
+        im = Image.new("RGB", (300, 400), "#eeeeee")
+        draw = ImageDraw.Draw(im)
+        draw.rectangle((100+offset, 70, 200+offset, 340), fill="#ad1132")
+        draw.ellipse((123, 40, 177, 100), fill="#e6b893")
+        im.save(path)
+    im = Image.new("RGB", (300, 400), "#eeeeee")
+    ImageDraw.Draw(im).rectangle((15, 10, 285, 390), fill="#ad1132")
+    im.save(c)
+    assert near_duplicate(a, b)
+    assert not near_duplicate(a, c)
+
+
+def test_shared_force_replans_only_replacement_and_reserves_other_directions(pipeline_config, monkeypatch):
+    from src.marketplaces import scoped_master_config
+    source(pipeline_config)
+    cfg = scoped_master_config(pipeline_config, ASIN)
+    first = Pipeline(cfg, dry_run=True)
+    monkeypatch.setattr(first, "_ensure_plan", lambda *args, **kw: None)
+    first.generate([ASIN], only_slots=["shot_back", "shot_hero"])
+    saved = read_json(cfg.asin_dir(ASIN)/"prompts/prompts.json")["slots"]
+    replace = Pipeline(cfg, dry_run=True, force=True)
+    calls = []
+    monkeypatch.setattr(replace, "_ensure_plan", lambda *a, **kw: calls.append(kw))
+    replace.generate([ASIN], only_slots=["shot_back"])
+    assert calls[0]["selected_ids"] == ["shot_back"]
+    assert calls[0]["existing_directions"][0]["slot_id"] == "shot_hero"
+    updated = read_json(cfg.asin_dir(ASIN)/"prompts/prompts.json")["slots"]
+    assert next(x for x in saved if x["slot_id"] == "shot_hero") == next(x for x in updated if x["slot_id"] == "shot_hero")
+
+
+def test_shared_vision_review_rejects_wrong_view(pipeline_config):
+    from src.marketplaces import scoped_master_config
+    product = source(pipeline_config)
+    cfg = scoped_master_config(pipeline_config, ASIN)
+    pipeline = Pipeline(cfg)
+    directory = cfg.asin_dir(ASIN)
+    path = directory / "generated/shot_back.png"
+    path.parent.mkdir(parents=True)
+    Image.new("RGB", (1000, 1250), "blue").save(path)
+    refs = list((cfg.source_asin_dir(ASIN)/"base_images").iterdir())
+    manifest = pipeline.load_manifest(ASIN)
+    manifest["slots"]["shot_back"] = {"status": "ok", "file": "generated/shot_back.png", "review": {"status": "approved"}}
+    class Inspector:
+        supports_planning = True
+        def plan_prompts(self, request, attachments):
+            assert "true rear" in request
+            assert attachments == [refs[0], path]
+            return '{"results":[{"slot_id":"shot_back","verdict":"reject","reason":"Model faces camera rather than facing away"}]}'
+    assert pipeline._visual_review(Inspector(), ASIN, product, [{"slot_id":"shot_back", "intent":"True rear"}], refs, manifest) == 1
+    assert manifest["slots"]["shot_back"]["status"] == "failed"
+    assert manifest["slots"]["shot_back"]["needs_regeneration"]
+    assert "review" not in manifest["slots"]["shot_back"]
+
+
+def test_marketplace_jpeg_limits_are_dynamic(pipeline_config):
+    product = source(pipeline_config)
+    pipeline_config.data["catalog"] = {"rules": {"sizes": {"myntra": {
+        "standard": [1080,1440], "highQuality": [1500,2000], "highRes": [1800,2400],
+        "minBytes": 0, "maxBytes": 300000, "maxImages": 8, "whiteMain": True}}}}
+    profile = profile_for(product, "myntra", pipeline_config)
+    assert profile["minBytes"] == 0 and profile["maxBytes"] == 300000

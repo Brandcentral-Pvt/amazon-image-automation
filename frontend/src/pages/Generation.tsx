@@ -10,7 +10,7 @@ import { ShotExamples } from "../components/ShotExamples";
 import { parseAsins } from "../lib/api";
 import { ErrorNotice, Heading, Notice, Panel } from "../components/Common";
 import { JobsPanel } from "../components/Jobs";
-import { MarketplaceSelect } from "../components/MarketplaceSelect";
+import { MarketplaceSelect, MARKETPLACES } from "../components/MarketplaceSelect";
 import { Link } from "react-router-dom";
 
 export function GenerationPage({ admin = true }: { admin?: boolean }) {
@@ -22,7 +22,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
     gemini = useResource<GeminiConnection>("/api/gemini/connection", 12000, admin),
     [params] = useSearchParams();
   const [asins, setAsins] = useState(params.get("asins") || ""),
-    [marketplace, setMarketplace] = useState<Marketplace>("amazon");
+    [marketplace, setMarketplace] = useState<Marketplace>(MARKETPLACES.find(([id]) => id === params.get("marketplace"))?.[0] || "amazon");
   const [quality, setQuality] = useState<QualityTier | "">("");
   const [preview, setPreview] = useState<MarketplaceProduct[]>([]);
   const [previewKey, setPreviewKey] = useState("");

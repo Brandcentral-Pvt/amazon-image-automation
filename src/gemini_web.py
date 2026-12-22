@@ -179,6 +179,11 @@ class GeminiError(RuntimeError):
     pass
 
 
+class GeminiQualityError(GeminiError):
+    """Captured pixels are known to be a duplicate; safe to request a different shot."""
+    quality_rejection = True
+
+
 class GeminiSubmissionUncertain(GeminiError):
     """The send action may have reached Gemini; automatic resend is unsafe."""
 
@@ -1738,7 +1743,7 @@ class GeminiWeb:
                     raise GeminiError(f"Generated image aspect does not match the requested panel: {width}x{height}")
                 raw_fingerprint = image_fingerprint(raw)
                 if raw_fingerprint in self._ref_hashes:
-                    raise GeminiError("Gemini returned an uploaded reference image")
+                    raise GeminiQualityError("Gemini returned an uploaded reference image")
                 target = (int(self.cfg.get("studio.panel_width", 1536)),
                           int(self.cfg.get("studio.panel_height", 2048)))
                 if target[0] <= 0 or target[1] < target[0]:
@@ -1759,9 +1764,9 @@ class GeminiWeb:
             raise GeminiError("Generated response is not a fully decodable image") from exc
         fingerprint = image_fingerprint(data)
         if fingerprint in self._ref_hashes:
-            raise GeminiError("Generated image duplicates an uploaded reference")
+            raise GeminiQualityError("Generated image duplicates an uploaded reference")
         if fingerprint in self._seen_hashes or raw_fingerprint in self._seen_hashes:
-            raise GeminiError("Generated image duplicates a completed panel")
+            raise GeminiQualityError("Generated image duplicates a completed panel")
         ensure_dir(dest.parent)
         descriptor, name = tempfile.mkstemp(prefix=".tmp_capture_", suffix=dest.suffix, dir=dest.parent)
         candidate = Path(name)
@@ -1827,8 +1832,14 @@ class GeminiWeb:
                     digest = self._save_candidate(image["bytes"], dest)
                     self._slots_generated = getattr(self, "_slots_generated", 0) + 1
                     return {"ok": True, "path": str(dest), "sha256": digest}
+                except GeminiQualityError:
+                    raise
                 except GeminiError:
                     continue
+        except GeminiQualityError:
+            if self.cfg.get("studio.marketplace_profile.sharedMaster"):
+                raise
+            raise GeminiSubmissionUncertain("Gemini generated a duplicate image; automatic resend stopped")
         except Exception as exc:
             raise GeminiSubmissionUncertain("Gemini generated an image but capture failed; automatic resend stopped") from exc
         raise GeminiSubmissionUncertain("Gemini generated an image but no validated download was captured; automatic resend stopped")
@@ -2006,6 +2017,10 @@ class GeminiWeb:
                 return
             if not unsafe_halted and attempt <= retries:
                 delay = random.uniform(float(retry_delay_cfg[0]), float(retry_delay_cfg[1]))
+                from .pipeline import ShotQualityError
+                if isinstance(exc, ShotQualityError) or getattr(exc, "quality_rejection", False):
+                    task = {**task, "prompt": task["prompt"] + "\n\nRETRY CORRECTION: " + str(exc) +
+                            ". Render a genuinely different shot with the required framing, angle and action."}
                 queue.append((task, attempt + 1, time.monotonic() + delay))
                 st["task"] = None
                 st["phase"] = "idle"

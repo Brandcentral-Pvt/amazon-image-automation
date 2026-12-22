@@ -171,6 +171,7 @@ class DownloadRequest(ASINRequest):
     marketplace: Marketplace | None = None
     qualityTier: Literal["standard", "highQuality", "highRes"] | None = None
     exportTargets: list[ExportTarget] | None = Field(default=None, min_length=1, max_length=4)
+    requireMain: bool = False
 
     @field_validator("slotIds")
     @classmethod
@@ -406,6 +407,7 @@ def _slots(cfg: Config, asin: str) -> list[dict]:
         suffix = "?" + urlencode(query) if query else ""
         result.append({**spec, "status": status, "file": data.get("file"),
                        "validationDetail": validation_detail,
+                       "visualQa": data.get("visual_qa"),
                        "imageUrl": (f"/api/asins/{asin}/slots/{slot_id}/image{suffix}"
                                     if path else None),
                        "imageVersion": _digest(path) if path else None,
@@ -455,7 +457,7 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
     active = {}
     latest_jobs = {}
     for job in manager.store.records():
-        if not _job_in_scope(job, cfg) or job.get("payload", {}).get("marketplace"):
+        if not _job_in_scope(job, cfg):
             continue
         for asin in job["asins"]:
             if asin not in rows and job["status"] not in UNFINISHED:
@@ -465,20 +467,29 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
             if job["status"] in UNFINISHED and asin not in active:
                 active[asin] = job
     result = []
-    total_expected = len(_catalog(cfg))
     for asin, row in rows.items():
         try:
-            manifest = _manifest(cfg, asin)
-            product = _product(cfg, asin) or manifest.get("product", {})
+            product_cfg = cfg
+            product = _product(cfg, asin)
+            if product and product.get("scrape_status") == "ok":
+                if (cfg.source_asin_dir(asin) / "catalog-master" / "manifest.json").is_file():
+                    product_cfg = scoped_master_config(cfg, asin)
+            manifest = _manifest(product_cfg, asin)
+            product = product or manifest.get("product", {})
         except ValueError:
             continue
         saved = manifest.get("slots", {})
-        source_current, expected_inputs = _current_proof(cfg, asin, manifest)
+        shared = bool(product_cfg.get("studio.marketplace_profile.sharedMaster"))
+        ids = active_ids(product_cfg)
+        if shared:
+            ids = [sid for sid in ids if sid in saved or sid in manifest.get("selected_slots", [])]
+        total_expected = len(ids)
+        source_current, expected_inputs = _current_proof(product_cfg, asin, manifest)
         valid = []
-        for slot_id in SLOT_IDS:
+        for slot_id in ids:
             slot = saved.get(slot_id, {})
-            path = _image_path(cfg, asin, slot)
-            technical, _detail = _technical_state(cfg, slot, path, source_current, expected_inputs.get(slot_id))
+            path = _image_path(product_cfg, asin, slot)
+            technical, _detail = _technical_state(product_cfg, slot, path, source_current, expected_inputs.get(slot_id))
             valid.append((slot, path, technical))
         completed = sum(technical == "completed" for slot, path, technical in valid)
         failed = sum(technical == "failed" for slot, path, technical in valid)
@@ -499,7 +510,7 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
         image_count = sum(p.is_file() and not p.is_symlink() and p.suffix.lower() in IMAGE_EXTENSIONS for p in bases.iterdir()) if bases.is_dir() and not bases.is_symlink() else 0
         result.append({"asin": asin, "title": product.get("title") or row.get("product_title", ""),
                        "brand": product.get("brand") or row.get("brand", ""), "category": product.get("category", ""),
-                       "marketplace": row.get("marketplace"),
+                       "marketplace": "amazon" if shared else row.get("marketplace"),
                        "price": product.get("price") or None, "status": state, "imageCount": image_count,
                        "slotsCompleted": completed, "slotsTotal": total_expected,
                        "createdAt": manifest.get("created_at") or row.get("updated_at", ""),
@@ -955,12 +966,14 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                        "maxWorkers": manager(request).max_workers})
 
     def marketplace_settings(settings: Config, asin: str, marketplace: str | None) -> Config:
+        # Default review, master download and plan routes must resolve the
+        # same shared workspace as explicitly marketplace-scoped routes.
+        if (settings.source_asin_dir(asin) / "catalog-master" / "manifest.json").is_file():
+            master = scoped_master_config(settings, asin)
+            master._display_marketplace = marketplace or "amazon"
+            return master
         if not marketplace:
             return settings
-        master = scoped_master_config(settings, asin)
-        master._display_marketplace = marketplace
-        if (master.asin_dir(asin) / "manifest.json").is_file():
-            return master
         scoped = scoped_market_config(settings, asin, validate_marketplace(marketplace))
         manifest = _manifest(scoped, asin)
         tier = manifest.get("qualityTier")
@@ -1049,7 +1062,10 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         targets = req.exportTargets or ([ExportTarget(marketplace=req.marketplace, qualityTier=req.qualityTier)] if req.marketplace else [None])
         if len({target.marketplace for target in targets if target}) != len(targets) and targets != [None]:
             raise HTTPException(422, "Choose each marketplace only once.")
+        active_asins = {asin for job in manager(request).store.records(unfinished=True) if _job_in_scope(job, settings) for asin in job["asins"]}
         for asin in req.asins:
+            if asin in active_asins and (settings.source_asin_dir(asin) / "catalog-master" / "manifest.json").is_file():
+                raise HTTPException(409, f"{asin}: wait for generation and visual review to finish before exporting.")
             for target in targets:
                 market = target.marketplace if target else None
                 try:
@@ -1064,12 +1080,14 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 shared = bool(stored and stored.get("sharedMaster"))
                 if req.exportTargets and not shared:
                     raise HTTPException(409, f"{asin}: generate shared masters before multi-marketplace export.")
-                profile = stored
+                profile = stored if target else None
                 if target and shared:
                     tier = target.qualityTier or _manifest(product_settings, asin).get("exportTiers", {}).get(market)
                     profile = profile_for(product_for(settings, asin), market, settings, tier)
                 if target and not shared and target.qualityTier and target.qualityTier != stored.get("qualityTier"):
                     raise HTTPException(409, "Generate shared masters before exporting a different quality tier.")
+                if req.exportTargets and not eligible:
+                    raise HTTPException(409, f"{asin}: no eligible completed images for {market}. Review or generate the requested shots first.")
                 if shared and profile:
                     master_specs = {s["id"]: s for s in stored["slots"]}
                     export_specs = {s["id"]: s for s in profile["slots"]}
@@ -1078,6 +1096,12 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                         raise HTTPException(422, f"{asin}: {market} requires product-only images for: {', '.join(incompatible)}. Select compatible shots.")
                 if profile and profile["maxImages"] is not None and len(eligible) > profile["maxImages"]:
                     raise HTTPException(422, f"{asin}: select at most {profile['maxImages']} completed shots for {market} export.")
+                if target and wanted and len(req.asins) == 1:
+                    missing = wanted - {s["id"] for s in eligible}
+                    if missing:
+                        raise HTTPException(409, f"{asin}: requested shots are not eligible for export: {', '.join(sorted(missing))}.")
+                if profile and req.requireMain and profile["mainSlot"] not in {s["id"] for s in eligible}:
+                    raise HTTPException(422, f"{asin}: {market} requires the {profile['mainSlot']} main image. Generate, review and select it, or choose a partial export.")
                 if profile:
                     eligible.sort(key=lambda s: s["id"] != profile["mainSlot"])
                 extra = 0
@@ -1158,9 +1182,12 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 "panels": [{"id": str(item.get("slot_id")), "order": item.get("order"),
                             "title": str(item.get("title") or ""),
                             "promptSource": str(item.get("prompt_source") or ""),
+                            "direction": item.get("direction", {}), "unsupported": item.get("unsupported"),
                             "prompt": str(item.get("prompt") or "")}
                            for item in document["slots"] if isinstance(item, dict)],
             })
+        if marketplace or settings.get("studio.marketplace_profile.sharedMaster"):
+            raise HTTPException(404, "No selected-shot plan has been prepared yet.")
         # No saved plan yet; build one from the scraped product and catalog so the
         # frontend can show panels immediately instead of a 404.
         product = _product(settings, asin)

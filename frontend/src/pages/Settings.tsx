@@ -151,6 +151,12 @@ const fields: Record<Group, Field[]> = {
       help: "The plan is validated and wrapped in local product-fidelity rules; if planning fails, local prompts are used.",
     },
     {
+      key: "aiShotValidation",
+      label: "AI visual review of generated catalogue shots",
+      type: "check",
+      help: "Checks actual images against selected roles after generation. Rejected shots cannot be exported. Uncertain or unavailable checks require human review.",
+    },
+    {
       key: "autoGenerateAfterScrape",
       label: "Legacy API auto-generate after scrape",
       type: "check",

@@ -55,3 +55,31 @@ generation. Changing the shared master dimensions does invalidate the current
 master contract. For children, white-background shared shots use product-only
 photography; supporting model shots can serve fashion marketplaces and must be
 reviewed for each channel's requirements.
+
+## Shot-specific creative planning and visual QA
+
+Shared catalogue masters now use a versioned shot-direction contract. The AI
+planner returns camera, framing, action, setting and visible feature focus for
+each requested shot; saved directions from other shots are supplied as reserved
+compositions. Duplicate or malformed plans fall back to product- and role-aware
+local directions. An explicitly unsupported view is recorded as failed rather
+than quietly substituted with another view. Gallery and shot examples remain
+product evidence and composition-only attachments respectively. A forced
+replacement replans the selected shot while retaining unaffected prompts.
+
+The shared master quality gate compares normalized thumbnail colours and
+foreground overlap against accepted siblings. This rejects exact and common
+near-duplicate compositions, including subtle pose changes. It is a heuristic,
+not a pose or product classifier. When AI shot validation is enabled, the
+provider's text vision planner additionally inspects generated candidates after
+image generation tabs finish. A clear rejection marks that shot failed and
+prevents review/export; uncertain or unavailable vision checks are shown as
+manual review. Human approval is still independent of automated checks.
+
+Existing shared-master prompts from the previous contract become stale and
+must be explicitly regenerated before approval/export; original files remain
+on disk. The legacy eight-slot contract is unchanged. Marketplace resizing
+continues to use the same verified masters. JPEG byte bounds are editable per
+marketplace and category; 0 disables the corresponding bound. Exports can
+require the marketplace main image (default in the UI) or explicitly permit
+partial sets. The API's legacy partial-export default is retained.

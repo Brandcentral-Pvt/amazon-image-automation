@@ -712,12 +712,14 @@ class ChatGPTWeb:
         # conversation image as the result for this slot. The viewer's Download
         # button is preferred; the image shown on the page is the fallback.
         errors = []
+        known_duplicate = False
         downloaded = self._download_image(Path(dest))
         if downloaded:
             try:
                 digest = validator._save_candidate(downloaded, Path(dest))
                 return {"ok": True, "path": str(dest), "sha256": digest, "capture": "download"}
             except Exception as exc:
+                known_duplicate = getattr(exc, "quality_rejection", False)
                 errors.append(str(exc))
         images = [raw for raw in self._collect_images() if raw != downloaded]
         if not images and not errors:
@@ -727,7 +729,11 @@ class ChatGPTWeb:
                 digest = validator._save_candidate(raw, Path(dest))
                 return {"ok": True, "path": str(dest), "sha256": digest, "capture": "page"}
             except Exception as exc:
+                known_duplicate = known_duplicate or getattr(exc, "quality_rejection", False)
                 errors.append(str(exc))
+        if known_duplicate and self.cfg.get("studio.marketplace_profile.sharedMaster"):
+            from .pipeline import ShotQualityError
+            raise ShotQualityError("Captured image repeats a reference or earlier shot")
         raise ChatGPTError("ChatGPT image failed validation: " + "; ".join(errors[:3]))
 
     # ------------------------------------------------------------------ parallel tabs
@@ -772,7 +778,7 @@ class ChatGPTWeb:
             return {"ok": 0, "failed": 0}
         if self._ctx is None:
             raise ChatGPTError("Parallel generation requires an active browser context")
-        from .pipeline import PipelineCancelled
+        from .pipeline import PipelineCancelled, ShotQualityError
 
         n_tabs = max(1, min(8, parallel_tabs or int(self.cfg.get("chatgpt.parallel_tabs", 7)), len(tasks)))
         pending = deque(sorted(tasks, key=lambda task: task["slot_id"]))
@@ -852,6 +858,7 @@ class ChatGPTWeb:
                             # serially, so duplicate panels are still rejected.
                             validator = self._prepare_validator(row["refs"])
                             result = driver._capture_image(Path(task["dest"]), validator)
+                            result["attempts"] = task.get("attempt", 1)
                             if on_slot_success:
                                 on_slot_success(task["slot_id"], result)
                             stats["ok"] += 1
@@ -863,9 +870,14 @@ class ChatGPTWeb:
                     except Exception as exc:
                         # This request was submitted; a lost page or invalid
                         # capture must not cause a duplicate automatic request.
-                        if not getattr(exc, "stops_batch", False) and not getattr(exc, "unsafe_to_retry", False):
+                        if not isinstance(exc, ShotQualityError) and not getattr(exc, "stops_batch", False) and not getattr(exc, "unsafe_to_retry", False):
                             exc = ChatGPTSubmissionUncertain(f"ChatGPT submitted image could not be captured safely: {exc}")
-                        failure(task, exc)
+                        attempt = task.get("attempt", 1)
+                        if isinstance(exc, ShotQualityError) and not stop_reason and attempt <= int(self.cfg.get("chatgpt.slot_retries", 1)):
+                            pending.append({**task, "attempt": attempt+1, "prompt": task["prompt"] +
+                                "\n\nRETRY CORRECTION: " + str(exc) + ". Create a new camera angle, framing or action as required."})
+                        else:
+                            failure(task, exc, attempt)
                         done = True
                     finally:
                         if done:

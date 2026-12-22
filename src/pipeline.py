@@ -14,7 +14,7 @@ from .models import ProductData
 from .marketplaces import active_ids, profile_for, model_ids, master_profile
 from .product_brief import BRIEF_VERSION, product_brief
 from .prompt_gallery import GALLERY_VERSION, SLOT_IDS
-from .prompts import PROMPT_VERSION, build_bundle, save_prompt_bundle
+from .prompts import PROMPT_VERSION, prompt_version, build_bundle, save_prompt_bundle
 from .tracker import build_tracker, NullTracker
 from .utils import (aspect_targets, atomic_write_bytes, ensure_dir, human_delay,
                     image_fingerprint, iter_real_files, log, operation_lock,
@@ -22,6 +22,10 @@ from .utils import (aspect_targets, atomic_write_bytes, ensure_dir, human_delay,
                     verify_generated_image, write_json)
 from .wm_clean import clean_generated_image
 from .api_fetcher import fetch_products_via_api
+
+
+class ShotQualityError(ValueError):
+    """A confirmed downloaded image failed local QA; not an uncertain submission."""
 
 
 class PipelineCancelled(RuntimeError):
@@ -54,7 +58,7 @@ def compute_input_digest(cfg: Config, item: dict, ref_hashes: list[str], *, incl
                          if provider == "chatgpt" else
                          {"url": cfg.get("gemini.url", "https://gemini.google.com/images"),
                           "max_reference_images": cfg.get("gemini.max_reference_images", 6)})
-    data = {"version": PROMPT_VERSION, "cast_version": CAST_VERSION, "gallery_version": GALLERY_VERSION,
+    data = {"version": prompt_version(cfg), "cast_version": CAST_VERSION, "gallery_version": GALLERY_VERSION,
             "brief_version": BRIEF_VERSION,
             "provider": provider, "provider_contract": provider_contract, "prompt": item["prompt"],
             "references": ref_hashes, "studio": studio,
@@ -287,7 +291,7 @@ class Pipeline:
 
     def _ensure_plan(self, asin: str, product: ProductData, refs: list[Path],
                      extra_notes: str, *, refresh: bool = False, selected_ids: list[str] | None = None,
-                     established_identity: dict | None = None) -> dict[str, Any] | None:
+                     established_identity: dict | None = None, existing_directions: list[dict] | None = None) -> dict[str, Any] | None:
         """Return a current selected-provider plan, creating one only when inputs changed."""
         planning_enabled = self.cfg.get("studio.ai_planning",
                                         self.cfg.get("studio.gemini_planning", True))
@@ -301,7 +305,7 @@ class Pipeline:
         ids = selected_ids if selected_ids is not None else active_ids(self.cfg)
         if selected_ids is not None:
             from .shot_examples import digest as example_digest
-            digest = hashlib.sha256(json.dumps([digest, ids, established_identity,
+            digest = hashlib.sha256(json.dumps([digest, ids, established_identity, existing_directions,
                                      [example_digest(self.cfg, asin, sid) for sid in ids]], sort_keys=True).encode()).hexdigest()
         path = planning.plan_path(self.asin_dir(asin), provider=provider)
         cached = planning.load_plan(path, asin, digest, provider=provider, ids=ids)
@@ -314,7 +318,7 @@ class Pipeline:
         casting = local_casting(product, self.cfg, extra_notes)
         brief = product_brief(product, casting, self.cfg)
         request = planning.build_plan_request(product, casting, brief, self.cfg,
-                                              extra_notes, selected_ids, established_identity)
+                                              extra_notes, selected_ids, established_identity, existing_directions)
         # The driver rejects more attachments than the provider limit, which
         # used to turn every larger gallery into a silent local fallback.
         limit = int(self.cfg.get(f"{provider}.max_reference_images", 6))
@@ -324,7 +328,7 @@ class Pipeline:
             # Planning receives a bounded sample, labelled by exact attachment
             # index. Generation separately receives its own shot's examples.
             labelled = [(sid, path) for sid in selected_ids for path in paths(self.cfg, asin, sid)]
-            sample = labelled[:max(0, limit-1)]
+            sample = labelled[:max(0, limit-min(2, len(refs)))]
             if sample:
                 plan_refs = refs[:limit-len(sample)]
                 request += "\n\nCOMPOSITION EXAMPLES (not product evidence): " + "; ".join(
@@ -373,10 +377,11 @@ class Pipeline:
         if self.cfg.get("studio.marketplace_profile.sharedMaster"):
             from .shot_examples import digest as example_digest
             current = (doc.get("asin") == asin and doc.get("provider") == provider_name(self.cfg)
-                       and doc.get("version") == PROMPT_VERSION and doc.get("source_digest") == source
+                       and doc.get("version") == prompt_version(self.cfg) and doc.get("source_digest") == source
                        and doc.get("contract_digest") == contract)
             previous = [item for item in items if current and item.get("slot_id") in ids
-                        and item.get("exampleDigest") == example_digest(self.cfg, asin, item["slot_id"])]
+                        and item.get("exampleDigest") == example_digest(self.cfg, asin, item["slot_id"])
+                        and not (self.force and item["slot_id"] in selected)]
             retained_ids = {item["slot_id"] for item in previous}
             # Invalid plans cannot silently keep an old model anchor or approval.
             for sid, record in manifest["slots"].items():
@@ -391,7 +396,10 @@ class Pipeline:
             casting = doc.get("casting") if current else None
             identity = (casting or {}).get("model_identity")
             plan = self._ensure_plan(asin, product, refs, extra_notes, selected_ids=missing,
-                                     established_identity=identity)
+                                     established_identity=identity, refresh=self.force,
+                                     existing_directions=[{"slot_id": item["slot_id"], **item.get("direction", {})} for item in previous] +
+                                     [{"slot_id": item["slot_id"], "replace_previous": True, **item.get("direction", {})}
+                                      for item in items if current and self.force and item["slot_id"] in selected])
             bundle, _ = build_bundle(product, adir, self.cfg, extra_notes=extra_notes, plan=plan,
                                      source_digest=source, contract_digest=contract, selected_ids=missing,
                                      existing_items=previous, existing_casting=casting)
@@ -526,12 +534,20 @@ class Pipeline:
             reference_hashes.update(image_fingerprint(p) for sid in selected for p in paths(self.cfg, asin, sid))
         accepted, pending = [], []
         cached = 0
+        unsupported = 0
         for item in bundle:
             sid = item["slot_id"]
             item = {**item, "input_digest": self._input_digest(item, fingerprints),
                     "generation_digest": compute_input_digest(self.cfg, item, fingerprints, include_watermark=False)}
             destination = safe_child(gen_dir, item["target_file"])
             previous = manifest["slots"].get(sid, {})
+            if item.get("unsupported"):
+                manifest["slots"][sid] = {"status": "failed", "review_status": "pending",
+                    "needs_regeneration": True, "error": item["unsupported"], "attempts": 0}
+                if sid in selected:
+                    unsupported += 1
+                    self._event("slot_complete", asin=asin, slot_id=sid, status="failed", error=item["unsupported"])
+                continue
             force_this = self.force and sid in selected
             check = None
             valid = False
@@ -544,6 +560,8 @@ class Pipeline:
                     status_ok = previous.get("status") in (None, "ok", "pending")
                     sha_ok = recorded_sha is None or recorded_sha == check["sha256"]
                     valid = digest_ok and file_ok and status_ok and sha_ok
+                    if valid and profile and profile.get("sharedMaster"):
+                        valid = not self._similar_to(destination, accepted)
             if valid:
                 record = manifest["slots"].setdefault(sid, {})
                 reused_without_proof = previous.get("status") != "ok" or not previous.get("file_sha256")
@@ -584,14 +602,14 @@ class Pipeline:
             manifest["user_id"] = user_id
         self.save_manifest(asin, manifest)
         if not pending:
-            return self._finish(asin, product, manifest, cached, 0)
+            return self._finish(asin, product, manifest, cached, unsupported)
         if client is None:
             driver_class = get_driver(self.cfg)
             with driver_class(self.cfg, headless=self.cfg.get("browser.headless", False)) as generator:
                 return self._run_pending(generator, asin, product, pending, refs, manifest,
-                                         accepted, reference_hashes, seen, cached, state)
+                                         accepted, reference_hashes, seen, cached, state, unsupported)
         return self._run_pending(client, asin, product, pending, refs, manifest,
-                                 accepted, reference_hashes, seen, cached, state)
+                                 accepted, reference_hashes, seen, cached, state, unsupported)
 
     def _batch_refs(self, refs: list[Path], accepted: list[Path], product: ProductData,
                     anchor: dict[str, Any] | None = None) -> list[Path]:
@@ -601,7 +619,7 @@ class Pipeline:
         # The established model panel is the identity anchor. For hard goods the
         # earliest accepted panel still anchors product appearance across restarts.
         continuation = anchor.get("path") if anchor else None
-        if continuation is None and not model_required and accepted:
+        if continuation is None and not model_required and accepted and not self.cfg.get("studio.marketplace_profile.sharedMaster"):
             continuation = accepted[0]
         # At least one original photograph is always retained as product ground truth.
         if continuation is not None and limit >= 2:
@@ -611,8 +629,12 @@ class Pipeline:
         return refs[:limit]
 
     def _shot_refs(self, asin, sid, refs, accepted, product, anchor):
+        shared = self.cfg.get("studio.marketplace_profile.sharedMaster")
+        # Product-only shots must not be anchored to a full model photograph.
+        if shared and sid not in model_ids(self.cfg):
+            anchor = None
         base = self._batch_refs(refs, accepted, product, anchor)
-        if not self.cfg.get("studio.marketplace_profile.sharedMaster"):
+        if not shared:
             return base
         from .shot_examples import paths
         examples = paths(self.cfg, asin, sid)
@@ -625,6 +647,24 @@ class Pipeline:
         if count < 1:
             raise ValueError("Increase the provider reference limit to include product, identity and shot examples.")
         return [*refs[:limit-count-len(continuity)], *continuity, *examples[:count]]
+
+    @staticmethod
+    def _similar_to(path: Path, accepted: list[Path]) -> Path | None:
+        from .visual_diversity import near_duplicate
+        return next((peer for peer in accepted if peer != path and near_duplicate(path, peer)), None)
+
+    def _shot_prompt(self, item, refs, originals, anchor, correction=""):
+        if not self.cfg.get("studio.marketplace_profile.sharedMaster"):
+            return item["prompt"]
+        labels = []
+        for index, path in enumerate(refs, 1):
+            role = ("original product evidence" if path in originals else
+                    "identity only (face/body, never pose or composition)" if anchor and path == anchor["path"] else
+                    "shot composition example only")
+            labels.append(f"attachment {index}: {role}")
+        return item["prompt"] + "\n\nATTACHMENT ROLES: " + "; ".join(labels) + (
+            "\n\nRETRY CORRECTION: Previous output was rejected: " + correction +
+            ". Render a genuinely new shot with the specified camera, framing and action; not a small pose variation." if correction else "")
 
     def _accept_slot_result(self, asin: str, item: dict, destination: Path, result: dict[str, Any],
                             manifest: dict[str, Any], reference_hashes: set[str], seen: set[str],
@@ -640,7 +680,11 @@ class Pipeline:
             raise RuntimeError(f"Watermark cleaning/check failed: {watermark.get('detail') or watermark.get('status')}")
         check = self._gate(saved, reference_hashes, seen)
         if not check["ok"]:
-            raise ValueError(f"Final image check failed: {check['reason']}")
+            raise ShotQualityError(f"Final image check failed: {check['reason']}")
+        if self.cfg.get("studio.marketplace_profile.sharedMaster"):
+            peer = self._similar_to(saved, accepted)
+            if peer:
+                raise ShotQualityError(f"Near-duplicate of {peer.stem}; change camera, framing and pose or arrangement")
         record = manifest["slots"][sid]
         record.update(status="ok", file=f"generated/{item['target_file']}",
                       file_sha256=check["sha256"], image_fingerprint=check["fingerprint"],
@@ -648,6 +692,8 @@ class Pipeline:
         record.pop("error", None)
         record.pop("review", None)
         record.pop("needs_regeneration", None)
+        if self.cfg.get("studio.marketplace_profile.sharedMaster"):
+            record["visual_qa"] = {"status": "manual", "reason": "Awaiting visual review; not a human approval."}
         seen.add(check["fingerprint"])
         accepted.append(saved)
         if (state is not None and state.get("model_required") and state.get("anchor") is None
@@ -659,22 +705,96 @@ class Pipeline:
         self.save_manifest(asin, manifest)
         client.set_completed_images(accepted)
 
+    def _visual_review(self, client, asin, product, pending, refs, manifest) -> int:
+        """Use the website's vision planner after all image tabs finish.
+        A missing/uncertain verdict never becomes a pass or human approval.
+        """
+        if not self.cfg.get("studio.marketplace_profile.sharedMaster"):
+            return 0
+        candidates = [item for item in pending if manifest["slots"].get(item["slot_id"], {}).get("status") == "ok"]
+        if not candidates:
+            return 0
+        enabled = self.cfg.get("studio.ai_shot_validation", True) and self.cfg.get("studio.ai_planning", True)
+        limit = int(self.cfg.get(f"{provider_name(self.cfg)}.max_reference_images", 6))
+        rejected = 0
+        provider_available = enabled
+        originals = refs[:1] if limit < 4 or len(refs) == 1 else [refs[0], refs[-1]]
+        group_size = max(1, limit-len(originals))
+        for start in range(0, len(candidates), group_size):
+            self._checkpoint()
+            group = candidates[start:start+group_size]
+            records = [manifest["slots"][item["slot_id"]] for item in group]
+            for record in records:
+                record["visual_qa"] = {"status": "manual", "reason": "AI visual review unavailable or disabled; inspect the shot."}
+            if provider_available and limit >= 2 and getattr(client, "supports_planning", False):
+                from .planning import _json_objects
+                paths = [safe_child(self.asin_dir(asin), record["file"]) for record in records]
+                # One original is always first; remaining attachments are explicitly labelled.
+                request = ("Act as a strict catalogue photo inspector. Return JSON only: "
+                           '{"results":[{"slot_id":"exact id","verdict":"pass|reject|uncertain","reason":"specific visible evidence"}]}. '
+                           f"The first {len(originals)} attachments are original product evidence. Each later attachment is a generated candidate. "
+                           "Inspect actual pixels, not just the expected instruction. Reject confidently wrong viewpoint (back means true rear), "
+                           "framing, lifestyle context, product changes, or substantially repeated compositions among candidates. "
+                           "Do not reject merely because the same exact item and model appear. If evidence is insufficient, use uncertain. "
+                           "Never infer hidden product construction. Do not generate images. PRODUCT: " + product.title +
+                           "\nCANDIDATE SHOTS: " + json.dumps([{"attachment": i+len(originals)+1, "slot_id": item["slot_id"],
+                               "instruction": item["intent"], "direction": item.get("direction", {})} for i, item in enumerate(group)], ensure_ascii=False))
+                try:
+                    output = client.plan_prompts(request, [*originals, *paths])
+                    expected = {item["slot_id"] for item in group}
+                    verdicts = {}
+                    for obj in _json_objects(output):
+                        rows = obj.get("results")
+                        if not isinstance(rows, list) or len(rows) != len(expected):
+                            continue
+                        if not all(isinstance(row, dict) and row.get("slot_id") in expected and
+                                   row.get("verdict") in {"pass", "reject", "uncertain"} and isinstance(row.get("reason"), str)
+                                   and row["reason"].strip() for row in rows):
+                            continue
+                        verdicts = {row["slot_id"]: row for row in rows}
+                        if set(verdicts) == expected:
+                            break
+                        verdicts = {}
+                    for item, record in zip(group, records):
+                        sid = item["slot_id"]
+                        verdict = verdicts.get(sid)
+                        if not verdict:
+                            continue
+                        reason = verdict["reason"][:600]
+                        record["visual_qa"] = {"status": verdict["verdict"], "reason": reason}
+                        if verdict["verdict"] == "reject":
+                            record.update(status="failed", review_status="pending", needs_regeneration=True,
+                                          error="AI visual review: " + reason)
+                            record.pop("review", None)
+                            if manifest.get("model_anchor", {}).get("slot_id") == sid:
+                                manifest.pop("model_anchor", None)
+                            rejected += 1
+                            self._event("slot_complete", asin=asin, slot_id=sid, status="failed", error=record["error"])
+                except PipelineCancelled:
+                    raise
+                except Exception as exc:
+                    provider_available = False
+                    log.warning("%s: visual review unavailable: %s", asin, exc)
+            self.save_manifest(asin, manifest)
+        return rejected
+
     def _run_pending_parallel(self, client, asin, product, pending, refs, manifest,
                               accepted, reference_hashes, seen, cached, state,
-                              parallel_tabs: int) -> dict[str, int]:
+                              parallel_tabs: int, initial_failed: int = 0) -> dict[str, int]:
         items_by_id = {item["slot_id"]: item for item in pending}
         destinations = {
             item["slot_id"]: safe_child(self.asin_dir(asin), "generated", item["target_file"])
             for item in pending
         }
-        ok, failed, stop_reason = cached, 0, ""
+        ok, failed, stop_reason = cached, initial_failed, ""
         client.set_completed_images(accepted)
 
         def make_task(item: dict) -> dict[str, Any]:
+            shot_refs = self._shot_refs(asin, item["slot_id"], refs, accepted, product, state["anchor"])
             return {
                 "slot_id": item["slot_id"],
-                "prompt": item["prompt"],
-                "reference_images": self._shot_refs(asin, item["slot_id"], refs, accepted, product, state["anchor"]),
+                "prompt": self._shot_prompt(item, shot_refs, refs, state["anchor"]),
+                "reference_images": shot_refs,
                 "dest": destinations[item["slot_id"]],
             }
 
@@ -718,7 +838,7 @@ class Pipeline:
             # On selective regeneration use an existing valid anchor, or establish the
             # first requested model panel alone if the hero was not requested.
             provider = provider_name(self.cfg)
-            anchor_first = bool(self.cfg.get(f"{provider}.parallel_anchor_first", True))
+            anchor_first = bool(self.cfg.get("studio.marketplace_profile.sharedMaster") or self.cfg.get(f"{provider}.parallel_anchor_first", True))
             anchor_index = None
             if anchor_first and len(pending) > 1 and state["anchor"] is None:
                 anchor_index = next((i for i, item in enumerate(pending)
@@ -761,20 +881,21 @@ class Pipeline:
                     slot.update(status="pending", error="Cancelled at a checkpoint", at=utc_now())
             self.save_manifest(asin, manifest)
             raise
-        return self._finish(asin, product, manifest, ok, failed)
+        rejected = self._visual_review(client, asin, product, pending, refs, manifest) if not stop_reason else 0
+        return self._finish(asin, product, manifest, ok-rejected, failed+rejected)
 
     def _run_pending(self, client, asin, product, pending, refs, manifest,
-                     accepted, reference_hashes, seen, cached, state) -> dict[str, int]:
+                     accepted, reference_hashes, seen, cached, state, initial_failed=0) -> dict[str, int]:
         self._checkpoint()
         provider = provider_name(self.cfg)
         parallel_tabs = int(self.cfg.get(f"{provider}.parallel_tabs", 7 if provider == "chatgpt" else 8))
         pending = sorted(pending, key=lambda item: item["order"])
         if parallel_tabs > 1 and hasattr(client, "generate_parallel"):
             return self._run_pending_parallel(client, asin, product, pending, refs, manifest,
-                                              accepted, reference_hashes, seen, cached, state, parallel_tabs)
+                                              accepted, reference_hashes, seen, cached, state, parallel_tabs, initial_failed)
 
         retries = int(self.cfg.get(f"{provider}.slot_retries", 2))
-        ok, failed, stop_reason = cached, 0, ""
+        ok, failed, stop_reason = cached, initial_failed, ""
         anchor_blocked = False
         for index, item in enumerate(pending):
             self._checkpoint()
@@ -807,7 +928,7 @@ class Pipeline:
                     else:
                         client.begin_batch(reference_images=batch_refs)
                     client.set_completed_images(accepted)
-                    result = client.generate_image(prompt=item["prompt"], reference_images=batch_refs,
+                    result = client.generate_image(prompt=self._shot_prompt(item, batch_refs, refs, state["anchor"], str(last_error) if isinstance(last_error, ShotQualityError) or getattr(last_error, "quality_rejection", False) else ""), reference_images=batch_refs,
                                                    dest=destination, dry_run=False)
                     self._accept_slot_result(asin, item, destination, result, manifest,
                                              reference_hashes, seen, accepted, client, attempt, state)
@@ -837,7 +958,8 @@ class Pipeline:
             self._event("slot_complete", asin=asin, slot_id=sid, status=record["status"],
                         error=record.get("error", ""))
 
-        return self._finish(asin, product, manifest, ok, failed)
+        rejected = self._visual_review(client, asin, product, pending, refs, manifest) if not stop_reason else 0
+        return self._finish(asin, product, manifest, ok-rejected, failed+rejected)
 
     def _finish(self, asin, product, manifest, ok, failed) -> dict[str, int]:
         complete = sum(manifest["slots"].get(s, {}).get("status") == "ok" for s in active_ids(self.cfg))

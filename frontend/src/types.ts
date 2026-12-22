@@ -60,6 +60,7 @@ export interface Slot {
   imageUrl?: string | null;
   imageVersion?: string | null;
   validationDetail?: string;
+  visualQa?: {status: string; reason: string};
   watermarkStatus: string;
   watermarkDetail?: string;
   attempts?: number;
@@ -153,7 +154,7 @@ export interface WatermarkRow {
 export type QualityTier = "standard" | "highQuality" | "highRes";
 export interface MarketplaceSizeRule {
   standard: [number, number]; highQuality: [number, number]; highRes: [number, number];
-  defaultTier: QualityTier; whiteMain: boolean; maxImages: number | null;
+  defaultTier: QualityTier; whiteMain: boolean; maxImages: number | null; minBytes?: number | null; maxBytes?: number | null;
 }
 export interface CatalogShotRule {
   id: string; title: string; instruction: string; model: boolean; categories: string[];
@@ -188,7 +189,7 @@ export interface Settings {
     planningTimeoutSec: number;
     uploadTimeoutSec: number;
   };
-  studio: { panelWidth: number; panelHeight: number; panelCount: number; aiPlanning: boolean; autoGenerateAfterScrape: boolean };
+  studio: { panelWidth: number; panelHeight: number; panelCount: number; aiPlanning: boolean; aiShotValidation?: boolean; autoGenerateAfterScrape: boolean };
   paapi: { accessKey: string; secretKey: string; associateTag: string; marketplace: string };
   spapi: { clientId: string; clientSecret: string; refreshToken: string; marketplaceId: string; region: string };
   scraper: {
@@ -256,6 +257,8 @@ export interface CreativePlan {
     title: string;
     promptSource: string;
     prompt: string;
+    direction?: Record<string, string>;
+    unsupported?: string | null;
   }[];
 }
 

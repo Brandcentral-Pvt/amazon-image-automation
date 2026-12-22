@@ -70,6 +70,8 @@ export function PlanPanel({ asin, marketplace = "" }: { asin: string; marketplac
                   </span>
                   <span>{panel.title || panel.id.replaceAll("_", " ")}</span>
                 </summary>
+                {panel.unsupported && <p className="error-text" role="alert">{panel.unsupported}</p>}
+                {panel.direction && <dl className="plan-facts">{Object.entries(panel.direction).map(([key, value]) => <div key={key}><dt>{key.replaceAll("_", " ")}</dt><dd>{value}</dd></div>)}</dl>}
                 <pre className="plan-prompt">{panel.prompt}</pre>
               </details>
             ))}

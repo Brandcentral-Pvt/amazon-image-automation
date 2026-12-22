@@ -292,11 +292,11 @@ export function AsinDetail() {
   const { asin = "" } = useParams();
   const [params, setParams] = useSearchParams();
   const rawMarket = params.get("marketplace");
-  const marketplace = MARKETPLACES.find(([id]) => id === rawMarket)?.[0] || "";
   const product = useResource<Asin>(
     `/api/asins/${encodeURIComponent(asin)}`,
     10000,
   );
+  const marketplace = MARKETPLACES.find(([id]) => id === rawMarket)?.[0] || product.data?.marketplace || "";
   const slots = useResource<Slot[]>(
     `/api/asins/${encodeURIComponent(asin)}/slots${marketplace ? `?marketplace=${marketplace}` : ""}`,
     5000,
