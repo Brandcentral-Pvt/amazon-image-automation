@@ -164,6 +164,46 @@ it("queues server-derived marketplace slots without creative notes", async () =>
   });
 });
 
+it("selects optional shots and queues chosen quality tier", async () => {
+  const requests: { path: string; body: unknown }[] = [];
+  const product = {
+    asin: "B012345678", title: "Women's kurta", scrapedCategory: "Kurtas",
+    categoryLabel: "Apparel / topwear", width: 1200, height: 1600, ratio: "3:4",
+    format: "JPEG", background: "light grey", source: "https://example.com/guidelines",
+    warning: "Recommended preset", profileDigest: "server-profile", maxImages: 2,
+    slots: [
+      { id: "01_hero_white", title: "Main / front", status: "completed", reviewStatus: "approved", recommended: true },
+      { id: "02_back_view", title: "Back view", status: "pending", reviewStatus: "pending", recommended: false },
+    ],
+  };
+  vi.stubGlobal("fetch", vi.fn((path: string, init: RequestInit) => {
+    if (init.method === "POST") {
+      requests.push({ path, body: JSON.parse(init.body as string) });
+      return Promise.resolve(reply(path.endsWith("/api/generation/preview") ? [product] : { jobId: "job-real" }));
+    }
+    return Promise.resolve(reply([]));
+  }));
+  const user = userEvent.setup();
+  mount(<GenerationPage />, "/generation?asins=B012345678");
+  await user.selectOptions(screen.getByLabelText("Marketplace"), "myntra");
+  await user.selectOptions(screen.getByLabelText("Image quality"), "standard");
+  await user.click(screen.getByRole("button", { name: "Load image requirements" }));
+  expect(await screen.findByText("1200 × 1600 px")).toBeInTheDocument();
+  expect(screen.queryByLabelText("Creative notes")).not.toBeInTheDocument();
+  expect(screen.getByRole("checkbox", { name: /Back view/ })).not.toBeChecked();
+  await user.click(screen.getByRole("checkbox", { name: /Back view/ }));
+  await user.click(screen.getByRole("button", { name: "Queue image generation" }));
+  expect(await screen.findByText(/Generation queued as job-real/)).toBeInTheDocument();
+  expect(requests[1].path.endsWith("/api/generate")).toBe(true);
+  expect(requests[1].body).toEqual({
+    asins: ["B012345678"], marketplace: "myntra",
+    qualityTier: "standard",
+    slotSelections: { B012345678: ["01_hero_white", "02_back_view"] },
+    profileDigests: { B012345678: "server-profile" },
+    force: false, out: "",
+  });
+});
+
 it("uses ChatGPT mode without blocking on Gemini connection state", async () => {
   const chatgptSettings = structuredClone(settings);
   chatgptSettings.generation.provider = "chatgpt";

@@ -12,7 +12,7 @@ from functools import lru_cache
 from pathlib import Path
 
 from .config import Config
-from .prompt_gallery import SLOT_IDS
+from .marketplaces import active_ids
 from .utils import image_fingerprint, read_json, safe_child, sha256_file, validate_asin
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".webp"}
@@ -105,7 +105,7 @@ def current_proof(cfg: Config, asin: str, manifest: dict, *,
         expected = {item["slot_id"]: _expected_digest(config_json, template_stamp, gallery_stamp,
                                                      item["prompt"], tuple(hashes), include_watermark)
                     for item in saved.get("slots", []) if isinstance(item, dict)
-                    and item.get("slot_id") in SLOT_IDS and isinstance(item.get("prompt"), str)}
+                    and item.get("slot_id") in active_ids(cfg) and isinstance(item.get("prompt"), str)}
         return True, expected
     except (OSError, ValueError, TypeError, AttributeError):
         return False, {}

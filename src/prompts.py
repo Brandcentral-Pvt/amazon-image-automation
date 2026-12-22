@@ -40,13 +40,10 @@ def load_studio(cfg: Config) -> tuple[list[SlotSpec], str]:
         raise ValueError("Slot filenames must be the canonical slot ID with a .png extension")
     profile = cfg.get("studio.marketplace_profile")
     if profile:
-        specifications = {item["id"]: item for item in profile["slots"]}
-        slots = [slot for slot in slots if slot.id in specifications]
-        for order, slot in enumerate(slots, 1):
-            slot.order = order
-            item = specifications[slot.id]
-            slot.title, slot.intent, slot.template = item["title"], item["instruction"], item["instruction"]
-            slot.allowed_text = False
+        slots = [SlotSpec(id=item["id"], order=order, title=item["title"],
+                          file=f"{item['id']}.png", intent=item["instruction"],
+                          template=item["instruction"], allowed_text=False)
+                 for order, item in enumerate(profile["slots"], 1)]
     return slots, str(raw.get("master_rules", ""))
 
 
@@ -93,7 +90,11 @@ def build_studio_prompt(slot: SlotSpec, product: ProductData, casting: dict[str,
     if slot.id == "01_hero_white":
         background = "This main image always uses pure white (#FFFFFF), regardless of other panel backgrounds."
     dynamic = bool(cfg.get("studio.dynamic_prompts", True))
-    if body_override and body_override.strip():
+    profile = cfg.get("studio.marketplace_profile")
+    if profile:
+        brief = brief or product_brief(product, casting, cfg)
+        body = slot.template
+    elif body_override and body_override.strip():
         brief = brief or product_brief(product, casting, cfg)
         body = body_override.strip()
     elif dynamic:
@@ -103,12 +104,12 @@ def build_studio_prompt(slot: SlotSpec, product: ProductData, casting: dict[str,
         body = slot.template.strip() if casting["model_required"] else HARD_GOODS[slot.id]
     profile = cfg.get("studio.marketplace_profile")
     if profile:
-        body = slot.template
-        background = f"Use {profile['background']} consistently. No unrelated props."
-        if profile["marketplace"] == "amazon" and slot.id in {"05_lifestyle", "06_styling_lookbook"}:
-            background = f"Use {casting['background_family']} for this supporting image."
-        if profile["marketplace"] == "ajio" and profile["category"] in {"apparel", "kids_apparel"} and slot.id == "01_hero_white":
-            body += " For topwear or bottomwear, frame the sold garment prominently; do not clip the garment itself."
+        spec = next(item for item in profile["slots"] if item["id"] == slot.id)
+        body = slot.template + ("\nProduct-specific creative direction (subject to the slot and fidelity rules): " + body_override.strip() if body_override and body_override.strip() else "")
+        background = ("Pure white (#FFFFFF); no decorative objects." if spec["whiteBackground"]
+                      else f"Use {profile['background']} consistently except when the shot calls for a realistic use setting.")
+        if not spec["model"]:
+            casting = {**casting, "model_required": False, "model_card": "Product-only photography; no people or human body parts."}
     facts = {"asin": product.asin, "title": product.title, "brand": product.brand,
              "category": product.category, "bullets": product.bullets[:6],
              "attributes": dict(list(product.attributes.items())[:12])}
@@ -169,7 +170,7 @@ def build_bundle(product: ProductData, asin_dir: Path, cfg: Config,
                        "prompt": build_studio_prompt(slot, product, casting, cfg, suggestion,
                                                      extra_notes, brief or None, body),
                        "source": "aiie", "gallery_ref": (suggestion or {}).get("ref", ""),
-                       "prompt_source": ("marketplace-preset" if cfg.get("studio.marketplace_profile") else f"{plan.get('provider', 'ai')}-plan" if planned else
+                       "prompt_source": ("marketplace-ai-plan" if cfg.get("studio.marketplace_profile") and planned else "marketplace-preset" if cfg.get("studio.marketplace_profile") else f"{plan.get('provider', 'ai')}-plan" if planned else
                                          "product-data" if dynamic else "template"),
                        "product_brief_version": BRIEF_VERSION if dynamic or planned else 0,
                        "prompt_version": PROMPT_VERSION})

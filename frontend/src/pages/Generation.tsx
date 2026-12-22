@@ -3,7 +3,7 @@ import { useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { Play } from "lucide-react";
 import { useApi, useResource, useSession } from "../context";
-import type { GeminiConnection, Settings, WorkspaceOptions, Marketplace, MarketplaceProduct } from "../types";
+import type { GeminiConnection, Settings, WorkspaceOptions, Marketplace, MarketplaceProduct, QualityTier } from "../types";
 import { GeminiConnectionPanel } from "../components/GeminiConnection";
 import { AsinInput } from "../components/AsinInput";
 import { parseAsins } from "../lib/api";
@@ -22,11 +22,14 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
     [params] = useSearchParams();
   const [asins, setAsins] = useState(params.get("asins") || ""),
     [marketplace, setMarketplace] = useState<Marketplace>("amazon");
+  const [quality, setQuality] = useState<QualityTier | "">("");
   const [preview, setPreview] = useState<MarketplaceProduct[]>([]);
   const [previewKey, setPreviewKey] = useState("");
   const [slots, setSlots] = useState<Record<string, string[]>>({});
-  const currentKey = JSON.stringify([output, marketplace, parseAsins(asins).asins, parseAsins(asins).invalid]);
+  const currentKey = JSON.stringify([output, marketplace, quality, parseAsins(asins).asins, parseAsins(asins).invalid]);
   const currentPreview = previewKey === currentKey ? preview : [];
+  const recommended = (product: MarketplaceProduct) => product.slots.filter(slot => slot.recommended !== false).map(slot => slot.id);
+  const invalidSelection = currentPreview.some(product => !slots[product.asin]?.length || (product.maxImages != null && slots[product.asin].length > product.maxImages));
   const selectedCount = currentPreview.reduce((n, product) => n + (slots[product.asin]?.length || 0), 0);
   async function loadPreview() {
     setError(null);
@@ -40,10 +43,10 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
     setBusy(true);
     try {
       const products = await api.post<MarketplaceProduct[]>("/api/generation/preview", {
-        asins: parsed.asins, marketplace, out: output,
+        asins: parsed.asins, marketplace, out: output, ...(quality ? {qualityTier: quality} : {}),
       });
       setPreview(products);
-      setSlots(Object.fromEntries(products.map(product => [product.asin, product.slots.map(slot => slot.id)])));
+      setSlots(Object.fromEntries(products.map(product => [product.asin, recommended(product)])));
       setPreviewKey(currentKey);
     } catch (e) { setError(e); }
     finally { setBusy(false); }
@@ -82,8 +85,8 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
       );
       return;
     }
-    if (!currentPreview.length || currentPreview.some(product => !slots[product.asin]?.length)) {
-      setError(new Error("Load the marketplace requirements and select at least one image for each product."));
+    if (!currentPreview.length || invalidSelection) {
+      setError(new Error("Load the marketplace requirements and select at least one image for each product within its marketplace limit."));
       return;
     }
     setBusy(true);
@@ -91,6 +94,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
       const job = await api.post<{ jobId: string }>("/api/generate", {
         asins: parsed.asins,
         marketplace,
+        ...(quality ? {qualityTier: quality} : {}),
         slotSelections: Object.fromEntries(currentPreview.map(product => [product.asin, slots[product.asin]])),
         profileDigests: Object.fromEntries(currentPreview.map(product => [product.asin, product.profileDigest])),
         force,
@@ -137,6 +141,10 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
               <MarketplaceSelect value={marketplace} onChange={value => {
                 if (value) setMarketplace(value);
               }} />
+              <label>Image quality<select value={quality} onChange={e => setQuality(e.target.value as QualityTier | "")}>
+                <option value="">Use marketplace default</option><option value="standard">Standard</option>
+                <option value="highQuality">High quality</option><option value="highRes">High-res</option>
+              </select></label>
               <p className="field-help">Category, dimensions and slots are derived from the saved product listing. No manual category selection.</p>
               <button type="button" className="button secondary" disabled={busy || (!admin && (!options.data || Boolean(options.error)))} onClick={() => void loadPreview()}>
                 {busy ? "Please wait…" : "Load image requirements"}
@@ -148,9 +156,10 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
               <div className="row wrap">
                 <strong>{currentPreview.length} products · {selectedCount} selected images</strong>
                 <button type="button" className="button secondary small" onClick={() =>
-                  setSlots(Object.fromEntries(currentPreview.map(product => [product.asin, product.slots.map(slot => slot.id)])))}>
-                  Select all
+                  setSlots(Object.fromEntries(currentPreview.map(product => [product.asin, recommended(product)])))}>
+                  Select recommended
                 </button>
+                <button type="button" className="button secondary small" onClick={() => setSlots(Object.fromEntries(currentPreview.map(product => [product.asin, []])))}>Clear selections</button>
               </div>
               {currentPreview.map(product => <fieldset key={product.asin} className="marketplace-product">
                 <legend>{product.asin} · {product.categoryLabel}</legend>
@@ -159,17 +168,21 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
                 <div className="row wrap">
                   <strong>{product.width} × {product.height} px</strong>
                   <span>{product.ratio} · {product.format} export</span>
+                  {product.qualityTier && <span>{product.qualityTier === "highRes" ? "High-res" : product.qualityTier === "highQuality" ? "High quality" : "Standard"} · {product.sizeSource}</span>}
+                  {product.maxImages != null && <span>{slots[product.asin]?.length || 0} / {product.maxImages} images selected</span>}
+                  {product.whiteMain && <span>White main image</span>}
                   <span>{product.background}</span>
                   {product.maxBytes && <span>{product.minBytes / 1000}–{product.maxBytes / 1000} KB</span>}
                 </div>
                 <p className="small-text muted">{product.warning} <a href={product.source} target="_blank" rel="noreferrer">Image guidelines</a></p>
                 <div className="slot-options">
-                  {product.slots.map(slot => <label className="check-option" key={slot.id}>
+                  {product.slots.map(slot => <label className="check-option" key={slot.id} title={slot.instruction}>
                     <input type="checkbox" checked={slots[product.asin]?.includes(slot.id) || false}
+                      disabled={product.maxImages != null && (slots[product.asin]?.length || 0) >= product.maxImages && !slots[product.asin]?.includes(slot.id)}
                       onChange={e => setSlots(previous => ({ ...previous, [product.asin]: e.target.checked
                         ? [...(previous[product.asin] || []), slot.id]
                         : (previous[product.asin] || []).filter(id => id !== slot.id) }))} />
-                    <span>{slot.title}<small className="muted"> · {slot.status}{slot.reviewStatus === "approved" ? " · Approved" : ""}</small></span>
+                    <span>{slots[product.asin]?.includes(slot.id) && <b>{product.slots.filter(item => slots[product.asin]?.includes(item.id)).findIndex(item => item.id === slot.id) + 1}. </b>}{slot.title}{slot.recommended && <small className="muted"> · Recommended</small>}<small className="muted"> · {slot.status}{slot.reviewStatus === "approved" ? " · Approved" : ""}</small></span>
                   </label>)}
                 </div>
                 <Link to={`/images?asin=${encodeURIComponent(product.asin)}&marketplace=${marketplace}`}>Review this marketplace set</Link>
@@ -189,7 +202,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
           {force && (
             <p className="small-text error-text">
               Selected existing outputs will be replaced by newly generated
-              results. Review the new images again. Replacing the full marketplace set creates a fresh plan. Replacing selected images keeps the existing plan and identity where available.
+              results. Review the new images again. Replacing selected images keeps the existing plan and identity where available.
             </p>
           )}
           <ErrorNotice error={error} />
@@ -202,7 +215,7 @@ export function GenerationPage({ admin = true }: { admin?: boolean }) {
                   ? "Generation uses the signed-in ChatGPT website in the saved Chrome profile. Keep Chrome open while jobs run."
                   : "Generation uses your saved Gemini Chrome profile. Keep Chrome open while jobs run."}
             </p>
-            <button className="button primary" type="submit" disabled={busy || providerUnavailable || !currentPreview.length || currentPreview.some(product => !slots[product.asin]?.length) || (!admin && (!options.data || Boolean(options.error)))}>
+            <button className="button primary" type="submit" disabled={busy || providerUnavailable || !currentPreview.length || invalidSelection || (!admin && (!options.data || Boolean(options.error)))}>
               <Play size={16} />
               {busy ? "Queueing..." : "Queue image generation"}
             </button>

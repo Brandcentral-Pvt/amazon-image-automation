@@ -150,7 +150,21 @@ export interface WatermarkRow {
   detail?: string;
   generatedAt?: string;
 }
+export type QualityTier = "standard" | "highQuality" | "highRes";
+export interface MarketplaceSizeRule {
+  standard: [number, number]; highQuality: [number, number]; highRes: [number, number];
+  defaultTier: QualityTier; whiteMain: boolean; maxImages: number | null;
+}
+export interface CatalogShotRule {
+  id: string; title: string; instruction: string; model: boolean; categories: string[];
+}
+export interface CatalogRules {
+  sizes: Record<string, MarketplaceSizeRule>;
+  categorySizes: Record<string, Record<string, MarketplaceSizeRule>>;
+  shots: CatalogShotRule[];
+}
 export interface Settings {
+  catalog?: CatalogRules;
   generation: { provider: "gemini" | "chatgpt" };
   gemini: {
     browserMode: "existing" | "isolated";
@@ -274,5 +288,11 @@ export interface MarketplaceProduct {
   profileDigest: string;
   minBytes: number;
   maxBytes: number | null;
-  slots: { id: string; title: string; instruction: string; exportFile: string; status: string; reviewStatus: string }[];
+  qualityTier?: QualityTier;
+  sizes?: Record<QualityTier, [number, number]>;
+  sizeSource?: string;
+  maxImages?: number | null;
+  mainSlot?: string;
+  whiteMain?: boolean;
+  slots: { id: string; title: string; instruction: string; exportFile: string; status: string; reviewStatus: string; recommended?: boolean; model?: boolean }[];
 }

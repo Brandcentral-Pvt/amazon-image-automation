@@ -29,8 +29,8 @@ def source(cfg, title="Women's embroidered kurta", category="Clothing & Accessor
 
 
 @pytest.mark.parametrize("market,dimensions,ratio", [
-    ("amazon", (1536, 2048), "3:4"), ("myntra", (1200, 1600), "3:4"),
-    ("flipkart", (1500, 2000), "3:4"), ("ajio", (1600, 2000), "4:5"),
+    ("amazon", (2000, 2400), "5:6"), ("myntra", (2250, 3000), "3:4"),
+    ("flipkart", (1800, 2400), "3:4"), ("ajio", (1600, 2000), "4:5"),
 ])
 def test_scraped_fashion_profile(pipeline_config, market, dimensions, ratio):
     product = source(pipeline_config)
@@ -38,21 +38,22 @@ def test_scraped_fashion_profile(pipeline_config, market, dimensions, ratio):
     assert profile["category"] == "apparel"
     assert (profile["width"], profile["height"]) == dimensions
     assert profile["ratio"] == ratio
-    assert any(s["title"] == "Neckline & sleeve detail" for s in profile["slots"])
+    assert any(s["title"] == "Fabric & craft detail" and s["recommended"] for s in profile["slots"])
+    assert len(profile["slots"]) == 30
     scoped = scoped_market_config(pipeline_config, ASIN, market)
     assert scoped.asin_dir(ASIN) == pipeline_config.asin_dir(ASIN) / "marketplaces" / market
     assert scoped.source_asin_dir(ASIN) == pipeline_config.asin_dir(ASIN)
     bundle, _ = build_bundle(product, scoped.asin_dir(ASIN), scoped)
     assert [slot["slot_id"] for slot in bundle] == active_ids(scoped)
     assert all(not slot["allowed_text"] and f"{dimensions[0]}x{dimensions[1]}" in slot["prompt"] for slot in bundle)
-    assert all(profile["background"] in slot["prompt"] for slot in bundle if slot["slot_id"] not in {"05_lifestyle", "06_styling_lookbook"})
+    assert all(profile["background"] in slot["prompt"] for slot in bundle if slot["slot_id"] != "shot_white")
 
 
 def test_category_specific_slots_and_unknown_fallback(pipeline_config):
     footwear = source(pipeline_config, "Men's running shoes", "Clothing & Accessories")
     assert category_for(footwear) == "footwear"
-    assert {"Top view", "Sole view"} <= {s["title"] for s in profile_for(footwear, "flipkart")["slots"]}
-    assert profile_for(footwear, "amazon")["ratio"] == "1:1"
+    assert {"Top view", "Bottom / sole view"} <= {s["title"] for s in profile_for(footwear, "flipkart")["slots"]}
+    assert profile_for(footwear, "amazon")["ratio"] == "5:6"
     kid = ProductData(asin=ASIN, title="Baby kurta", category="Kurtas")
     assert not profile_for(kid, "amazon")["modelRequired"]
     assert "unclassified" in profile_for(ProductData(asin=ASIN), "myntra")["categoryLabel"]
@@ -83,6 +84,10 @@ def test_dry_run_reuses_marketplace_bundle_and_source_lineage(pipeline_config):
 
 def test_square_verification_and_jpeg_export(pipeline_config, tmp_path: Path):
     product = source(pipeline_config, "Cookware", "Home & Kitchen")
+    from src.catalog_rules import effective_rules
+    rules = effective_rules()
+    rules["sizes"]["amazon"] = {"standard": [1000, 1000], "highQuality": [1500, 1500], "highRes": [2000, 2000], "whiteMain": True, "defaultTier": "highRes", "maxImages": 9}
+    pipeline_config.data["catalog"] = {"rules": rules}
     cfg = scoped_market_config(pipeline_config, ASIN, "amazon")
     profile = cfg.get("studio.marketplace_profile")
     path = tmp_path / "square.png"
@@ -93,3 +98,36 @@ def test_square_verification_and_jpeg_export(pipeline_config, tmp_path: Path):
         assert image.size == (2000, 2000) and image.format == "JPEG"
         assert image.info["dpi"] == (72, 72)
     assert path.suffix == ".png"
+
+def test_dynamic_exact_category_override_and_custom_shot(pipeline_config):
+    from src.catalog_rules import effective_rules
+    product = source(pipeline_config)
+    rules = effective_rules()
+    sizes = dict(rules["sizes"]["amazon"], defaultTier="standard")
+    rules["categorySizes"][product.category] = {"amazon": sizes}
+    rules["shots"].append({"id": "shot_custom", "title": "Custom detail", "instruction": "Show documented stitching.", "model": False, "categories": [product.category]})
+    pipeline_config.data["catalog"] = {"rules": rules}
+    cfg = scoped_market_config(pipeline_config, ASIN, "amazon")
+    profile = cfg.get("studio.marketplace_profile")
+    assert (profile["width"], profile["height"]) == (1600, 1920)
+    assert profile["sizeSource"] == "category override"
+    assert "shot_custom" in active_ids(cfg)
+    bundle, _ = build_bundle(product, cfg.asin_dir(ASIN), cfg)
+    item = next(s for s in bundle if s["slot_id"] == "shot_custom")
+    assert "Show documented stitching." in item["prompt"]
+    assert "1600x1920" in item["prompt"]
+
+
+def test_invalid_mismatched_tiers_rejected():
+    from src.catalog_rules import SizeRule
+    with pytest.raises(ValueError):
+        SizeRule(standard=(1080, 1440), highQuality=(1500, 2000), highRes=(2000, 2000))
+
+def test_per_job_quality_tier_changes_profile_digest(pipeline_config):
+    product = source(pipeline_config)
+    standard = scoped_market_config(pipeline_config, ASIN, "amazon", "standard")
+    high = scoped_market_config(pipeline_config, ASIN, "amazon", "highRes")
+    assert standard.get("studio.panel_width") == 1600
+    assert high.get("studio.panel_width") == 2000
+    assert profile_digest(standard.get("studio.marketplace_profile")) != profile_digest(high.get("studio.marketplace_profile"))
+    assert profile_for(product, "amazon", standard, "standard") == standard.get("studio.marketplace_profile")

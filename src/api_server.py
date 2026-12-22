@@ -127,10 +127,12 @@ Marketplace = Literal["amazon", "myntra", "flipkart", "ajio"]
 
 class MarketplacePreviewRequest(ASINRequest):
     marketplace: Marketplace
+    qualityTier: Literal["standard", "highQuality", "highRes"] | None = None
 
 
 class GenerateRequest(ASINRequest):
     marketplace: Marketplace | None = None
+    qualityTier: Literal["standard", "highQuality", "highRes"] | None = None
     slotSelections: dict[str, list[str]] | None = None
     profileDigests: dict[str, str] | None = None
     notes: str = Field(default="", max_length=10000)
@@ -146,7 +148,7 @@ class GenerateRequest(ASINRequest):
 class DownloadRequest(ASINRequest):
     """Generated images of one or more products, packed into a single ZIP."""
     asins: list[str] = Field(min_length=1, max_length=200)
-    slotIds: list[str] | None = Field(default=None, min_length=1, max_length=8)
+    slotIds: list[str] | None = Field(default=None, min_length=1, max_length=100)
     approvedOnly: bool = False
     marketplace: Marketplace | None = None
 
@@ -201,7 +203,7 @@ class SettingsRequest(StrictModel):
 class ReviewRequest(StrictModel):
     approved: bool
     notes: str = Field(default="", max_length=2000)
-    slot_ids: list[str] | None = Field(default=None, min_length=1, max_length=8)
+    slot_ids: list[str] | None = Field(default=None, min_length=1, max_length=100)
 
     @field_validator("slot_ids")
     @classmethod
@@ -618,7 +620,7 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 control()
                 selected = selections[asin]
                 try:
-                    market_settings = scoped_market_config(settings, asin, payload["marketplace"])
+                    market_settings = scoped_market_config(settings, asin, payload["marketplace"], payload.get("qualityTier"))
                     profile = market_settings.get("studio.marketplace_profile")
                     if profile_digest(profile) != payload["profileDigests"][asin]:
                         raise ValueError("Marketplace profile changed after queueing. Preview and submit a new job.")
@@ -929,7 +931,12 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
     def marketplace_settings(settings: Config, asin: str, marketplace: str | None) -> Config:
         if not marketplace:
             return settings
-        return scoped_market_config(settings, asin, validate_marketplace(marketplace))
+        scoped = scoped_market_config(settings, asin, validate_marketplace(marketplace))
+        manifest = _manifest(scoped, asin)
+        tier = manifest.get("qualityTier")
+        if tier in {"standard", "highQuality", "highRes"}:
+            scoped = scoped_market_config(settings, asin, marketplace, tier)
+        return scoped
 
     @application.post("/api/generation/preview", dependencies=workspace)
     def preview_generation(req: MarketplacePreviewRequest, request: Request):
@@ -937,8 +944,8 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
         products = []
         for asin in req.asins:
             product = product_for(settings, asin)
-            profile = profile_for(product, req.marketplace)
-            market_settings = marketplace_settings(settings, asin, req.marketplace)
+            profile = profile_for(product, req.marketplace, settings, req.qualityTier)
+            market_settings = scoped_market_config(settings, asin, req.marketplace, req.qualityTier)
             states = {slot["id"]: slot for slot in _slots(market_settings, asin)}
             products.append({"asin": asin, "title": product.title, "scrapedCategory": product.category,
                              **profile, "profileDigest": profile_digest(profile),
@@ -959,16 +966,28 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
                 slots = _slots(product_settings, asin)
             except HTTPException:
                 continue  # unknown here; other requested products are still packed
-            for slot in slots:
-                if slot["status"] != "completed" or (wanted and slot["id"] not in wanted):
-                    continue
-                if req.approvedOnly and slot["reviewStatus"] != "approved":
-                    continue
+            eligible = [slot for slot in slots if slot["status"] == "completed"
+                        and (not wanted or slot["id"] in wanted)
+                        and (not req.approvedOnly or slot["reviewStatus"] == "approved")]
+            profile = product_settings.get("studio.marketplace_profile")
+            if profile and profile["maxImages"] is not None and len(eligible) > profile["maxImages"]:
+                raise HTTPException(422, f"{asin}: select at most {profile['maxImages']} completed shots for export.")
+            extra = 0
+            for slot in eligible:
                 path = _image_path(product_settings, asin, {"file": slot.get("file")})
                 if path:
-                    profile = product_settings.get("studio.marketplace_profile")
                     if profile:
-                        export_file = next(spec["exportFile"] for spec in profile["slots"] if spec["id"] == slot["id"])
+                        if req.marketplace == "amazon":
+                            if slot["id"] == profile["mainSlot"]:
+                                export_file = f"{asin}.MAIN.jpg"
+                            else:
+                                extra += 1
+                                export_file = f"{asin}.PT{extra:02d}.jpg"
+                        elif req.marketplace == "ajio":
+                            extra += 1
+                            export_file = "MODEL.jpg" if extra == 1 else f"MODEL{extra}.jpg"
+                        else:
+                            export_file = next(spec["exportFile"] for spec in profile["slots"] if spec["id"] == slot["id"])
                         name = f"{asin}/{req.marketplace}/{export_file}"
                     else:
                         name = f"{asin}/{path.name}"
@@ -1175,15 +1194,16 @@ def create_app(*, config_loader: Callable[[], Config] | None = None,
             if set(req.slotSelections) != set(req.asins) or set(req.profileDigests) != set(req.asins):
                 raise HTTPException(422, "Preview and select slots for every requested ASIN.")
             for asin in req.asins:
-                profile = profile_for(product_for(settings, asin), req.marketplace)
+                profile = profile_for(product_for(settings, asin), req.marketplace, settings, req.qualityTier)
                 selected = req.slotSelections[asin]
                 if (not selected or len(selected) != len(set(selected))
+                        or (profile["maxImages"] is not None and len(selected) > profile["maxImages"])
                         or not set(selected).issubset({slot["id"] for slot in profile["slots"]})):
-                    raise HTTPException(422, f"{asin}: select valid category-specific slots.")
+                    raise HTTPException(422, f"{asin}: select valid shots within the marketplace image limit.")
                 if req.profileDigests[asin] != profile_digest(profile):
                     raise HTTPException(409, f"{asin}: profile changed; refresh the generation preview.")
             return enqueue(request, "generate", req.model_dump())
-        if req.slotSelections is not None or req.profileDigests is not None:
+        if req.slotSelections is not None or req.profileDigests is not None or req.qualityTier is not None:
             raise HTTPException(422, "Select a marketplace for per-product slot selections.")
         if req.onlySlots:
             allowed = {item["id"] for item in _catalog(cfg())}

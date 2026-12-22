@@ -289,8 +289,14 @@ def test_marketplace_preview_and_queue_enforce_seller_and_profile(setup_sellers)
     profile = data(response)[0]
     assert profile["category"] == "apparel"
     assert profile["ratio"] == "3:4"
+    assert len(profile["slots"]) == 30
+    standard = data(client.post("/api/generation/preview", headers=h["alice"], json={**request, "qualityTier": "standard"}))[0]
+    assert (standard["width"], standard["height"]) == (1080, 1440)
+    assert standard["profileDigest"] != profile["profileDigest"]
+    too_many = {"slotSelections": {ASIN: [s["id"] for s in profile["slots"][:9]]}, "profileDigests": {ASIN: profile["profileDigest"]}}
+    assert client.post("/api/generate", headers=h["alice"], json={**request, **too_many}).status_code == 422
     assert client.post("/api/generation/preview", headers=h["bob"], json=request).status_code == 403
-    payload = {**request, "slotSelections": {ASIN: [SLOT]}, "profileDigests": {ASIN: profile["profileDigest"]}}
+    payload = {**request, "slotSelections": {ASIN: [profile["mainSlot"]]}, "profileDigests": {ASIN: profile["profileDigest"]}}
     assert client.post("/api/generate", headers=h["bob"], json=payload).status_code == 403
     assert client.post("/api/generate", headers=h["alice"], json={**payload, "slotSelections": {ASIN: ["07_feature_highlight"]}}).status_code == 422
     assert client.post("/api/generate", headers=h["alice"], json={**payload, "profileDigests": {ASIN: "stale"}}).status_code == 409
@@ -315,17 +321,18 @@ def test_marketplace_review_download_and_legacy_outputs_are_separate(setup_selle
     product = ProductData.from_dict(read_json(base.asin_dir(ASIN) / "product.json"))
     refs = [image_fingerprint(p) for p in (base.asin_dir(ASIN) / "base_images").iterdir()]
     prompts, _ = build_bundle(product, directory, market)
-    path = generated / f"{SLOT}.png"
-    Image.new("RGB", (2000, 2000), "blue").save(path)
-    record = {"status": "ok", "file": f"generated/{SLOT}.png", "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    slot_id = market.get("studio.marketplace_profile")["mainSlot"]
+    path = generated / f"{slot_id}.png"
+    Image.new("RGB", (2000, 2400), "blue").save(path)
+    record = {"status": "ok", "file": f"generated/{slot_id}.png", "file_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
               "image_fingerprint": image_fingerprint(path), "input_digest": compute_input_digest(market, prompts[0], refs)}
     write_json(directory / "manifest.json", {"asin": ASIN, "source_digest": compute_source_digest(product, refs),
-                                             "slots": {SLOT: record}})
+                                             "slots": {slot_id: record}})
     query = "?out=seller-a&marketplace=amazon"
     slots = data(client.get(f"/api/asins/{ASIN}/slots{query}", headers=h["alice"]))
     assert slots[0]["status"] == "completed" and "marketplace=amazon" in slots[0]["imageUrl"]
     reviewed = data(client.post(f"/api/asins/{ASIN}/review{query}", headers=h["alice"],
-                               json={"approved": True, "slot_ids": [SLOT]}))
+                               json={"approved": True, "slot_ids": [slot_id]}))
     assert reviewed[0]["reviewStatus"] == "approved"
     assert data(client.get(f"/api/asins/{ASIN}/slots?out=seller-a", headers=h["alice"]))[0]["reviewStatus"] == "pending"
     archive = client.post("/api/download", headers=h["alice"],
@@ -334,7 +341,7 @@ def test_marketplace_review_download_and_legacy_outputs_are_separate(setup_selle
     with zipfile.ZipFile(io.BytesIO(archive.content)) as z:
         assert z.namelist() == [f"{ASIN}/amazon/{ASIN}.MAIN.jpg"]
         with Image.open(io.BytesIO(z.read(z.namelist()[0]))) as image:
-            assert image.format == "JPEG" and image.size == (2000, 2000)
+            assert image.format == "JPEG" and image.size == (2000, 2400)
     assert legacy.read_bytes() == legacy_bytes
     assert client.get(f"/api/asins/{ASIN}/slots{query}", headers=h["bob"]).status_code == 403
     # Re-scrape changed source data invalidates only market lineage, not file bytes.
