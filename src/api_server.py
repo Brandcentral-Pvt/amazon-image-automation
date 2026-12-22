@@ -406,7 +406,7 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
         for directory in root.iterdir():
             if (directory.is_dir() and ASIN_PATTERN.fullmatch(directory.name) and not directory.is_symlink()
                     and not getattr(directory, "is_junction", lambda: False)()):
-                rows[directory.name] = {}
+                rows[directory.name] = {"marketplace": None}
         # Also discover ASINs scoped under marketplaces/<marketplace>/<ASIN>
         # so the same product can appear once per marketplace with its own
         # slots, plan and generated images.
@@ -419,7 +419,7 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
                     if (directory.is_dir() and ASIN_PATTERN.fullmatch(directory.name)
                             and not directory.is_symlink()
                             and not getattr(directory, "is_junction", lambda: False)()):
-                        rows[directory.name] = {}
+                        rows[directory.name] = {"marketplace": mp_dir.name}
     # Supplement with tracking CSV metadata (only for ASINs that exist in this folder)
     for row in _tracking_rows(cfg):
         try:
@@ -475,6 +475,7 @@ def _asin_records(cfg: Config, manager: JobManager) -> list[dict]:
         image_count = sum(p.is_file() and not p.is_symlink() and p.suffix.lower() in IMAGE_EXTENSIONS for p in bases.iterdir()) if bases.is_dir() and not bases.is_symlink() else 0
         result.append({"asin": asin, "title": product.get("title") or row.get("product_title", ""),
                        "brand": product.get("brand") or row.get("brand", ""), "category": product.get("category", ""),
+                       "marketplace": row.get("marketplace"),
                        "price": product.get("price") or None, "status": state, "imageCount": image_count,
                        "slotsCompleted": completed, "slotsTotal": total_expected,
                        "createdAt": manifest.get("created_at") or row.get("updated_at", ""),

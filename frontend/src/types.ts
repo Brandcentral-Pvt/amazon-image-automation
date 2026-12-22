@@ -35,6 +35,7 @@ export interface Asin {
   title: string;
   brand: string;
   category: string;
+  marketplace?: Marketplace | null;
   price?: string | null;
   status: string;
   createdAt: string;

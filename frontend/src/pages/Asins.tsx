@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Link, useNavigate, useParams } from "react-router-dom";
+import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import { useQueryClient } from "@tanstack/react-query";
 import { ArrowLeft, ArrowUpRight, Plus, Search } from "lucide-react";
 import { useApi, useResource, useSession } from "../context";
@@ -16,6 +16,7 @@ import {
   RefreshButton,
 } from "../components/Common";
 import { ImageCard } from "../components/Images";
+import { MarketplaceSelect, MARKETPLACES } from "../components/MarketplaceSelect";
 import { AsinInput } from "../components/AsinInput";
 import { DownloadZipButton } from "../components/Downloads";
 import { PlanPanel } from "../components/PlanPanel";
@@ -287,12 +288,15 @@ export function AsinsPage() {
 
 export function AsinDetail() {
   const { asin = "" } = useParams();
+  const [params, setParams] = useSearchParams();
+  const rawMarket = params.get("marketplace");
+  const marketplace = MARKETPLACES.find(([id]) => id === rawMarket)?.[0] || "";
   const product = useResource<Asin>(
     `/api/asins/${encodeURIComponent(asin)}`,
     10000,
   );
   const slots = useResource<Slot[]>(
-    `/api/asins/${encodeURIComponent(asin)}/slots`,
+    `/api/asins/${encodeURIComponent(asin)}/slots${marketplace ? `?marketplace=${marketplace}` : ""}`,
     5000,
   );
   return (
@@ -308,12 +312,22 @@ export function AsinDetail() {
           product.data?.brand || "Product reference and output review"
         }
         action={
-          <Link
-            className="button primary"
-            to={`/generation?asins=${encodeURIComponent(asin)}`}
-          >
-            Generate image set
-          </Link>
+          <div className="row wrap">
+            <MarketplaceSelect
+              value={marketplace}
+              onChange={value => {
+                if (value) {
+                  setParams({ marketplace: value });
+                }
+              }}
+            />
+            <Link
+              className="button primary"
+              to={`/generation?asins=${encodeURIComponent(asin)}${marketplace ? `&marketplace=${marketplace}` : ""}`}
+            >
+              Generate image set
+            </Link>
+          </div>
         }
       />
       <ErrorNotice error={product.error} />
@@ -343,9 +357,10 @@ export function AsinDetail() {
       {product.data?.lastError && (
         <ErrorNotice error={product.data.lastError} />
       )}
-      <PlanPanel asin={asin} />
+      <PlanPanel asin={asin} marketplace={marketplace} />
       <SlotWorkspace
         asin={asin}
+        marketplace={marketplace}
         slots={slots.data || []}
         pending={slots.isPending}
         error={slots.error}

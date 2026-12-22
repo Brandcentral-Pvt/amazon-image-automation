@@ -93,6 +93,7 @@ def profile_for(product: ProductData, marketplace: str) -> dict:
     ratio = "1:1" if width == height else "4:5" if market == "ajio" else "3:4"
     background = ("pure white (#FFFFFF)" if market == "amazon" else
                   "light grey studio background with a natural soft shadow" if apparel else
+                  "suitable background that complements the product" if market == "flipkart" else
                   "plain light neutral studio background with natural soft shadow")
     # Internal recommendations are not claims about the marketplace's complete
     # category-specific mandatory angle list.
