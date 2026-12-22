@@ -1,17 +1,74 @@
 flowchart TD
-    A[CLI or authenticated dashboard] --> B[Serial operation lock]
-    B --> C[Amazon scrape and validated references]
-    C --> D[Local product casting and eight prompts]
-    D --> E{Current verified cache?}
-    E -->|Yes| J[Current technical results]
-    E -->|No| F[Gemini browser generation]
-    F --> G[Decode, duplicate and reference checks]
-    G --> H[Exact PNG output and optional cleaner]
-    H --> I[Final validation and atomic manifest]
-    I --> J
-    J --> K[Human review tied to image digest]
-    K --> L[Approved download for manual listing use]
-    F --> M[Explicit failure or uncertain submission]
-    G --> M
-    H --> M
-    M --> N[Recorded failure and controlled retry]
+    subgraph Clients["Clients and Access"]
+        CLI["CLI (run.py / bot.py)"]
+        UI["React Dashboard (frontend/)"]
+        LAN["Caddy 2 HTTPS Gateway (run.py serve)"]
+    end
+
+    subgraph Security["Auth, RBAC and Isolation (src/auth.py, src/sellers.py)"]
+        AUTH["Sessions, scrypt auth, rate limits (data/auth.sqlite3)"]
+        SELLER["Seller registry, memberships and immutable output root"]
+    end
+
+    subgraph API["FastAPI Backend and Durable Queue (src/api_server.py, src/jobs.py)"]
+        FASTAPI["46-route REST API (loopback + Origin/HTTPS guards)"]
+        JOBS["SQLite JobStore (data/jobs.sqlite3, WAL) and worker lock"]
+        MODE{"worker_mode"}
+        SHARED["Shared worker (1 Chrome CDP session)"]
+        DED["Dedicated workers (1-3 user profiles, loopback CDP ports)"]
+    end
+
+    subgraph Acquire["Product Acquisition"]
+        FETCH["Optional PA-API / SP-API (src/api_fetcher.py)"]
+        SCRAPE["Playwright Amazon Scraper (src/scraper.py)"]
+        DL["SSRF-guarded Image Downloader (src/downloader.py)"]
+        SRC["product.json + base_images/ + shot_examples/"]
+    end
+
+    subgraph Plan["Planning and Rules"]
+        RULES["Catalogue Rules (src/catalog_rules.py, catalog.rules)"]
+        BRIEF["Product Brief & Casting (src/product_brief.py, src/casting.py)"]
+        PLAN["Optional AI Prompt Planner (src/planning.py) + local fallback"]
+        PROMPTS["Self-contained prompts + example digests (src/prompts.py)"]
+    end
+
+    subgraph Generate["Generation Providers (src/backends.py)"]
+        GEM["Gemini Web (src/gemini_web.py, /images)"]
+        GPT["ChatGPT Web (src/chatgpt_web.py, chatgpt.com)"]
+        ANCHOR["Anchor-first identity reference propagation"]
+    end
+
+    subgraph Validate["Validation, Storage and Review"]
+        CHECK["Decode, size, aspect, ref-echo & duplicate checks"]
+        CLEAN["Optional Watermark Cleaner (src/wm_clean.py)"]
+        STORE["catalog-master/ (default 2250x3000 PNG) or legacy 8-panel"]
+        PROV["Manifest & SHA-256 provenance (src/provenance.py)"]
+        TRACK["CSV / optional Sheets tracker (src/tracker.py)"]
+        REVIEW["Manual human approval bound to file digest"]
+        EXPORT["Multi-marketplace JPEG ZIP export (src/marketplaces.py)"]
+    end
+
+    CLI --> Acquire
+    CLI --> Plan
+    UI --> LAN --> FASTAPI
+    UI --> FASTAPI
+    FASTAPI --> AUTH --> SELLER --> JOBS
+    JOBS --> MODE
+    MODE -->|shared| SHARED
+    MODE -->|dedicated| DED
+    SHARED --> Acquire
+    DED --> Acquire
+    FETCH -->|fallback| SCRAPE --> DL --> SRC
+    FETCH --> DL
+    SRC --> BRIEF --> PLAN --> PROMPTS
+    RULES --> PLAN
+    SHARED --> Generate
+    DED --> Generate
+    PROMPTS --> ANCHOR --> GEM
+    ANCHOR --> GPT
+    GEM --> CHECK
+    GPT --> CHECK
+    CHECK --> CLEAN --> STORE
+    CHECK --> STORE
+    STORE --> PROV --> TRACK
+    PROV --> REVIEW --> EXPORT

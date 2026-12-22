@@ -1,6 +1,9 @@
 # Historical Gemini-only remediation baseline
 
-This document records the earlier Gemini-only remediation. The current repository additionally supports selecting the signed-in ChatGPT website for image generation and structured prompt planning through `studio.ai_planning`; ChatGPT web mode is not an OpenAI API integration. Product classification, casting, safety rules, and the planner fallback remain local.
+> [!NOTE]
+> For the current architecture and full audit of active bugs, security checks, and repo hygiene across PRs #1–#21, see [ARCHITECTURE.md](ARCHITECTURE.md) and [ANALYSIS.md](ANALYSIS.md).
+
+This document records the earlier Gemini-only remediation. The current repository additionally supports selecting the signed-in ChatGPT website for image generation and structured prompt planning through `studio.ai_planning`, multi-user RBAC, seller isolation, dedicated worker browsers, and shared catalogue masters; ChatGPT web mode is not an OpenAI API integration. Product classification, casting, safety rules, and the planner fallback remain local.
 
 ## Issue coverage
 

@@ -1,39 +1,48 @@
 # Amazon Image Automation
 
-A local pipeline for turning Amazon product references into eight image panels using either the Gemini or ChatGPT website. It scrapes product facts and images, prepares provider-aware prompts, controls an authenticated local browser session, saves verified PNG files, and records a separate manual review decision. The dashboard uses the same Python pipeline through an authenticated local API.
+A local, self-hosted pipeline and dashboard for turning Amazon product listings and reference photographs into marketplace-ready image sets using either the **Google Gemini** (`https://gemini.google.com/images`) or **OpenAI ChatGPT** (`https://chatgpt.com/`) website via local Chrome automation. **Neither provider uses a paid image-generation API key.**
 
-Choose `generation.provider: gemini` or `chatgpt`. Both providers use signed-in website sessions through local Chrome; **ChatGPT website mode is not an OpenAI API integration and requires no API key**. The optional AI prompt planner asks the selected website model for a structured eight-panel plan, validates it, then wraps each panel in local product-fidelity and output constraints. If planning fails or is disabled, deterministic local product-derived prompts are used. No Redis server is required.
+It supports:
 
-The code verifies file decoding, output geometry, reference echoes, exact pixel duplicates, recorded provenance, and resume state. Those checks do not establish product fidelity, text accuracy, model identity, or marketplace compliance. Inspect every panel before using it in a listing. This repository has offline regression tests; a successful live generation run in your Google account is a separate prerequisite for operational use.
+- **Shared catalogue masters (current marketplace workflow, PR #20–#21)**: Editable `catalog.rules` presets, default `2250×3000` PNG shared masters under `<out_root>/<ASIN>/catalog-master/`, per-shot composition reference examples (`shot_examples/`), shared cross-marketplace human review, and non-mutating multi-marketplace JPEG ZIP export for **Amazon India**, **Myntra**, **Flipkart**, and **AJIO**.
+- **Legacy 8-panel workflow**: Canonical `01_hero_white`–`08_detail_closeup` PNG panels (default `1536×2048`, `3:4`) used by CLI commands, `bot.py`, and non-marketplace API calls.
+- **Multi-user RBAC & seller isolation (Phases 1–2)**: Individual `scrypt`-hashed accounts, revocable sessions, persistent seller registry, immutable output root binding, and seller-scoped job/file/download/example authorization.
+- **Shared or dedicated worker topology (Phase 3)**: One shared Chrome CDP session by default, or opt-in `dedicated` mode (`1–3` concurrent workers, one loopback Chrome profile/port per user ID).
+- **One-command secure LAN launcher**: `python run.py serve --lan-ip <private-ipv4>` builds the React dashboard and serves it plus `/api/*` through Caddy 2 HTTPS with a private local CA.
 
-## What it produces
+No Redis server is required. Technical validation checks file decoding, geometry, reference echoes, exact pixel duplicates, provenance, and resume state — **it does not establish product fidelity, text accuracy, model identity, or marketplace compliance.** Inspect every generated and exported image manually before publishing.
 
-Each ASIN has eight canonical slots. The defaults are **1536 × 2048 pixels, 3:4 portrait, actual PNG encoding**. The source must already have an acceptable portrait aspect and minimum resolution. Final normalization preserves the full image with proportional resizing and white padding; it does not crop away product details.
+## Documentation Map
 
-| Slot ID | Purpose |
-|---|---|
-| `01_hero_white` | Main product image with a pure white background |
-| `02_back_view` | Back view |
-| `03_side_view` | Side view |
-| `04_craft_story` | Material, construction, or product detail |
-| `05_lifestyle` | Appropriate use setting |
-| `06_styling_lookbook` | Styling or a complementary product presentation |
-| `07_feature_highlight` | Editorial feature callout — 3–5 verified attributes, minimal graphics |
-| `08_detail_closeup` | Tight macro detail — texture, stitching, hardware, finish |
+| Document | Contents |
+| --- | --- |
+| [DOCUMENTATION/ARCHITECTURE.md](DOCUMENTATION/ARCHITECTURE.md) | All 33 `src/` modules, 46-route REST API table, SQLite schemas, worker conflict matrix, security model, and CI overview |
+| [DOCUMENTATION/CATALOG_RULES.md](DOCUMENTATION/CATALOG_RULES.md) | `catalog.rules` configuration, default marketplace sizes, 30-shot library, shared `catalog-master/`, `shot_examples/`, and JPEG export |
+| [DOCUMENTATION/ANALYSIS.md](DOCUMENTATION/ANALYSIS.md) | Active audit findings (`config.yaml` nesting, `provenance.py`, `api_fetcher.py`, `gemini_web.py`, `api_server.py`, `wm_clean.py`, repo hygiene, frontend bugs, dead code) |
+| [DOCUMENTATION/project_flowchart.mmd](DOCUMENTATION/project_flowchart.mmd) | End-to-end architecture Mermaid diagram |
+| [frontend/README.md](frontend/README.md) | Dashboard routes, dev/build setup, HTTP integration runner, and UI caveats |
+| [DOCUMENTATION/REMEDIATION.md](DOCUMENTATION/REMEDIATION.md) | Historical Gemini-only remediation baseline |
 
-With `studio.model_policy: fresh`, apparel prompts request a newly cast, age-appropriate model whose identity is invented locally and deterministically from the ASIN: the same listing always resumes with the same face, hair, skin tone and build, while different listings receive different models. The identity is never derived from a person in the source photographs. The first successful model-bearing panel (the hero, by default) anchors that identity, and every remaining model panel is generated with the anchor attached as a reference. `preserve_reference` requests the person already visible in the references instead. Product-only categories request no people. Seller corrections can be supplied under `casting.overrides.<ASIN>` for `audience`, `age_group`, `model_required`, and `background_family`. These are prompt instructions, not a face-recognition or product-fidelity guarantee.
+## Project Layout
 
-The historic prompt gallery is optional and disabled by default (`gallery.enabled: false`). When enabled, it contributes only bounded pose suggestions for adult apparel slots 05 and 06. Its raw persona and product instructions are never inserted into prompts. The main image always retains the white-background requirement.
+```text
+amazon-image-automation/
+├── run.py                    # Main CLI entry point (scrape/generate/serve/api/probe/...)
+├── bot.py                    # Local JSON command wrapper (status/generate/clean)
+├── *.bat                     # Windows wrappers requiring .venv\Scripts\python.exe
+├── config.example.yaml       # Portable configuration template (fallback if config.yaml absent)
+├── prompts/aiie_studio.yaml  # Legacy 8-panel slot definitions and rules
+├── src/                      # 33 Python backend modules (pipeline, providers, API, RBAC, LAN)
+├── frontend/                 # Vite 6 + React 18 + TypeScript dashboard
+├── tests/                    # 26 offline Python regression suites (+ gated live E2E / Caddy tests)
+└── DOCUMENTATION/            # Architecture, catalogue rules, analysis, flowchart, historical prompts
+```
 
-### Dynamic product-derived prompts
+---
 
-With `studio.dynamic_prompts: true` (the default), each panel body is composed from the scraped listing instead of a static slot template. `src/product_brief.py` deterministically extracts the visible product type, main colour, materials, pattern/finish, garment details (neckline, sleeves, length, fit, closure, pockets), verified feature bullets, measurements, care data, and a suitable use context. Other sellable colour variants are not treated as the product shown in the gallery.
+## Install & Quick Verification
 
-The brief is recorded in `prompts/prompts.json` for audit and embedded into each prompt as data. Slot 07 labels only sourced feature facts; slot 08 is a single macro detail close-up without text, measurement graphics or callout lines. With `studio.ai_planning: true` (default), the selected signed-in website model also proposes a structured plan; its result is validated and cached per ASIN, references, provider, and notes. The planner receives at most `<provider>.max_reference_images` photographs (the first ones in gallery order); raise that setting if the plan should see a larger gallery. Invalid/unavailable plans fall back to local prompts, and `prompts/prompts.json` records `planned_by` so you can tell which planner produced a bundle. Set `studio.ai_planning: false` to use only the deterministic local planner; set `studio.dynamic_prompts: false` to fall back to static slot bodies. Neither approach replaces manual review for product fidelity, text accuracy, or marketplace compliance.
-
-## Install
-
-Use Python **3.12** and, for the dashboard, Node.js **22.12 or newer**. Run commands from the repository root unless stated otherwise.
+Use **Python 3.12** (tested in CI on Linux and Windows) and, for the dashboard, **Node.js 22.12 or newer**. Run commands from the repository root unless noted otherwise.
 
 ```sh
 python -m venv .venv
@@ -46,27 +55,77 @@ python -m pip install -r requirements.txt
 python -m playwright install chromium
 ```
 
-Copy `config.example.yaml` to `config.yaml` and adjust paths and marketplace settings. The example is portable and contains no personal Chrome paths or credentials. If `config.yaml` is absent, the loader uses `config.example.yaml` automatically, so a fresh clone can at least run the offline commands and tests. `--config other.yaml` selects another file. Relative configured paths resolve from the repository root.
+Copy `config.example.yaml` to `config.yaml` and adjust paths and marketplace settings:
 
-On Windows, use `Copy-Item config.example.yaml config.yaml`. On macOS or Linux, use `cp config.example.yaml config.yaml`.
+```powershell
+# Windows PowerShell
+Copy-Item config.example.yaml config.yaml
+# macOS / Linux
+cp config.example.yaml config.yaml
+```
 
-After installing, verify the clone without touching Amazon or Gemini:
+If `config.yaml` does not exist, `load_config()` falls back to `config.example.yaml` automatically. Use `--config other.yaml` to select another file. Relative paths resolve from the repository root.
+
+Verify the install offline (without touching Amazon, Gemini, or ChatGPT):
 
 ```sh
 python run.py health
+python -m pip install -r requirements-dev.txt
 python -m pytest -q
 ```
 
-`requirements.txt` includes the API dependencies. Development tools are in `requirements-dev.txt`. An optional `.env` can supply Google Sheets credential environment variables. Generation uses your Google browser session.
+An optional `.env` file can supply environment variables referenced via `${VAR}` syntax in YAML or Google Sheets credentials (see `.env.example`).
 
-## Secure Google Chrome sign-in and persistent Gemini profile
+---
 
-Google may block sign-in from a browser controlled by automation. The login
-command now starts **normal installed Google Chrome** without Playwright,
-Chromium, remote debugging, profile copying, or automation flags.
-See Google's explanation: https://support.google.com/accounts/answer/7675428
+## Generation Workflows
 
-Keep one dedicated data directory for Gemini in your local `config.yaml`:
+### 1. Marketplace shared masters (current dashboard workflow)
+
+The **Generation** page selects a target marketplace (`amazon`, `myntra`, `flipkart`, `ajio`), quality tier (`standard`, `highQuality`, `highRes`), and validated shot IDs derived from scraped `product.json` facts.
+
+- **Dashboard scrape-only collection**: **ASIN workspace** sends `scrapeOnly: true` so employees choose shots before generating.
+- **Shared master directory**: `<out_root>/<ASIN>/catalog-master/{prompts/, generated/shot_*.png, manifest.json, README.md}` (default `2250×3000` PNG, `3:4`). Source facts and references stay under `<out_root>/<ASIN>/`.
+- **Editable rules**: Admins customize master dimensions, marketplace/category size overrides, and the 30-shot library under **Settings > Catalogue rules** (persisted under `catalog.rules` in `config.yaml`).
+- **Composition examples (`src/shot_examples.py`)**: Up to 3 JPEG/PNG/WebP images per shot (≤5 MB each) stored under `<out_root>/<ASIN>/shot_examples/<shot_id>/`. Changing an example invalidates **only that shot**.
+- **Shared review & non-mutating JPEG export**: Approve/reject once per shared master, then export ZIP archives targeting one or more marketplaces using `ImageOps.pad` (white padding for `shot_white`, sampled border colour otherwise), sRGB/72 DPI metadata, and per-market byte caps.
+
+| Marketplace | `standard` | `highQuality` | `highRes` (default) | Ratio | White main | Max images | JPEG byte range |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Amazon India | `1600×1920` | `1800×2160` | `2000×2400` | `5:6` | Yes (`shot_white`) | 9 | None |
+| Myntra | `1080×1440` | `1800×2400` | `2250×3000` | `3:4` | Yes (`shot_white`) | 8 | `500 KB – 1 MB` |
+| Flipkart | `1080×1440` | `1500×2000` | `1800×2400` | `3:4` | No (`shot_hero`) | 8 | None |
+| AJIO | `1080×1350` | `1200×1500` | `1600×2000` | `4:5` | No (`shot_hero`) | Unlimited | `200 KB – 1 MB` |
+
+These are editable production presets, not verified marketplace compliance guarantees. Earlier PR #19 per-marketplace directories (`<ASIN>/marketplaces/<mp>/`) remain readable, reviewable, and individually exportable until a `catalog-master/manifest.json` exists. See [DOCUMENTATION/CATALOG_RULES.md](DOCUMENTATION/CATALOG_RULES.md) for full details.
+
+### 2. Legacy 8-panel bundle (`CLI`, `bot.py`, legacy API)
+
+CLI generation and API requests without a `marketplace` produce eight canonical PNG slots (default **`1536×2048`**, `3:4`, white-padded without cropping):
+
+| Slot ID | Purpose |
+| --- | --- |
+| `01_hero_white` | Main product image on pure white (`#FFFFFF`) |
+| `02_back_view` | Supported rear view |
+| `03_side_view` | Side or three-quarter view |
+| `04_craft_story` | Visible materials, construction, or finish |
+| `05_lifestyle` | Natural everyday use setting |
+| `06_styling_lookbook` | Complementary styling scenario |
+| `07_feature_highlight` | Editorial feature callout (verified listing attributes only) |
+| `08_detail_closeup` | Tight macro detail — texture, stitching, hardware, finish (no text/rulers) |
+
+### Dynamic prompts, casting & identity anchor
+
+- With `studio.dynamic_prompts: true` (default), `src/product_brief.py` extracts product type, main colour, materials, details, verified bullets, measurements, and care info from the scraped listing, embedding it as structured data.
+- With `studio.ai_planning: true` (default), the active website provider proposes a structured JSON prompt plan, validated by `src/planning.py` and cached per input digest. If planning fails or is disabled, deterministic local prompts are used. `prompts/prompts.json` records `planned_by`.
+- With `studio.model_policy: fresh` (default), apparel prompts invent a deterministic, ASIN-seeded model identity (never copied from people in source photos). `parallel_anchor_first: true` generates the first model panel solo and attaches it as the identity reference for remaining model panels. `preserve_reference` requests keeping the reference person. Product-only categories request no people. Seller overrides go under `casting.overrides.<ASIN>`.
+- Legacy prompt gallery hints (`src/prompt_gallery.py`) contribute only bounded pose suggestions for adult apparel slots `05`/`06`. Note: `config.example.yaml` sets `gallery.enabled: false`, whereas missing keys default to `True` in code — keep `gallery.enabled: false` explicit in `config.yaml`.
+
+---
+
+## Provider Setup & Chrome Sign-In
+
+Select `generation.provider: gemini` (default) or `generation.provider: chatgpt`. Both attach to an **already running, loopback-only Chrome CDP session** configured under `gemini.*`:
 
 ```yaml
 gemini:
@@ -77,251 +136,102 @@ gemini:
   chrome_executable_path: ""   # optional installed Chrome path
 ```
 
-Do not change this directory after signing in. If you might move the
-repository, set `gemini.user_data_dir` to a stable absolute path.
+Chrome 136+ requires a **nondefault user-data directory** for remote debugging (never point this at your everyday Chrome `User Data` folder). Keep the CDP port bound to `127.0.0.1` only.
 
-### Choosing one Google account in a multi-account profile
+### Choosing a Google account in a multi-account profile
 
-Chrome can keep several Google accounts in one profile. Gemini opens the
-`/u/0/` account unless the URL pins another index, so generation can silently
-use the wrong account. Pin it with `/u/<index>/images`, where the index is
-0-based in the order the accounts were added to the profile:
+Pin the account index with `/u/<index>/images` and optionally verify the email:
 
 ```yaml
 gemini:
-  url: https://gemini.google.com/u/1/images   # second signed-in account
-  account_email: you@example.com               # optional verification
+  url: https://gemini.google.com/u/1/images
+  account_email: you@example.com
 ```
 
-To find the index, open Gemini in the dedicated profile and read the
-`u/<index>/` part of the address bar (`/u/0/` is the first account, `/u/1/` the
-second). `python run.py browser-start` opens the configured URL, so the visible
-tab matches the pinned account. When `gemini.account_email` is set, generation
-fails before submitting any prompt if the page is signed in as a different
-account. The email is stored only in your local `config.yaml`, which is
-gitignored.
+> [!WARNING]
+> See [DOCUMENTATION/ANALYSIS.md](DOCUMENTATION/ANALYSIS.md) (issue H1): `src/provenance.py` currently omits `gemini.url` and `gemini.max_reference_images` from its cache-key contract, so non-default values can cause newly generated slots to display as `stale` until that bug is fixed.
 
-### First sign-in and future recovery
+### First sign-in and recovery
 
-1. Run `python run.py login`. This opens real Google Chrome using the
-   dedicated persistent profile **without a debugging connection**.
-   Sign in to your own Google account normally and open Gemini.
-2. Close **all Chrome windows using that dedicated profile** after sign-in.
-   Do not delete its directory or clear its site cookies.
-3. Run `python run.py browser-start`. It launches installed Chrome with a
-   local debugging connection using that **same profile**. If the local
-   debugging endpoint is already active, it does not open another browser.
-4. Run `python run.py browser-status` to check profile location and whether
-   the local debugging endpoint is responding. Then start generation.
+1. Run `python run.py login`. Normal installed Google Chrome opens using the dedicated profile **without** Playwright or remote debugging (avoiding Google's automated-browser sign-in block). Sign in to Gemini or ChatGPT normally.
+2. Close **all Chrome windows** using that profile. Never delete or copy the profile directory.
+3. Run `python run.py browser-start`. Chrome starts with loopback CDP using that same profile.
+4. Run `python run.py browser-status` (or `python run.py health --deep`) to confirm reachability and UI readiness.
 
-The generator attaches to the Chrome browser and does not close it on exit.
-Neither login nor browser-start copies or exports cookies, accesses passwords,
-or replaces the profile. A missing login or blocked sign-in produces an
-actionable error, rather than silently launching a new disposable profile.
+The generator attaches to Chrome and leaves it open on exit. Neither `login` nor `browser-start` copies cookies or accesses passwords. `gemini.browser_mode: isolated` exists for advanced use, but never sign in to Google inside a Playwright-controlled browser.
 
-If Google logs you out, close the automation Chrome window, run
-`python run.py login`, sign in normally, close that profile, then run
-`python run.py browser-start` again. Google can expire or revoke an account
-session. No application can guarantee permanent Google authentication or
-make an unsupported automated login trusted.
+### Dedicated Gemini `/images` flow
 
-Chrome 136+ requires a **nondefault user-data directory** for remote
-debugging. The normal Chrome User Data folder, including its `Profile 2`
-subfolder, is not a supported debugging profile. See
-https://developer.chrome.com/blog/remote-debugging-port/
+For `https://gemini.google.com/images` (including `/u/<index>/images`), the driver skips model pickers and Tools menus: it verifies a clean chat, uploads and confirms exact attachment count, fills the rich-textarea editor (`gemini.selectors.images_prompt_box`), clicks submit (`gemini.selectors.images_send_button`), waits for the new image, downloads via overflow menu/lightbox (with fallback capture), validates, normalizes to PNG, and records hashes.
 
-**Security:** The debugging endpoint allows local processes to control the
-attached Chrome session. Keep it bound to 127.0.0.1, do not expose the port
-to a network, and use the dedicated profile only for the provider websites you intend to automate. Chrome login
-and browser-start do not confirm image-generation entitlement or quota.
-An already-active debugging endpoint cannot itself prove which Chrome
-profile owns it; use a single dedicated profile and avoid other debuggers
-on the same port.
+### ChatGPT website provider (`generation.provider: chatgpt`)
 
-### Advanced isolated browser mode
+Automates the signed-in `https://chatgpt.com/` web UI (no OpenAI API key). Uses the same dedicated Chrome profile and loopback CDP endpoint (`gemini.cdp_url`).
 
-`gemini.browser_mode: isolated` remains supported for advanced automation
-with a separate persisted profile, but **do not sign in to Google inside
-the automated Playwright browser**. Use the normal Chrome login flow and
-existing-connection mode above. The legacy settings for copying or
-refreshing your everyday Chrome profile are rejected, since copies can
-lose encrypted cookies and break login persistence.
+- Opens a separate tab with a fresh empty conversation per request, checks signed-out indicators (`Log in` / `Sign up`), dismisses comparison prompts via **Skip**, and enforces `chatgpt.parallel_tabs` (default `7`, range `1–8`).
+- **Plan requirement**: Every request re-uploads up to `chatgpt.max_reference_images` photos (planning + each panel ≈ 54 uploads per 8-panel ASIN at default `6`). Free ChatGPT accounts exhaust daily upload limits quickly; when exhausted, the driver stops the batch with that error.
 
-### Dedicated Gemini Images page
+> [!NOTE]
+> Parallel mode for both Gemini and ChatGPT submits each prompt once and stops unsubmitted tabs on uncertain submission. Sequential `GeminiWeb.send_prompt()` currently has `max_retries=2` (tracked in [DOCUMENTATION/ANALYSIS.md](DOCUMENTATION/ANALYSIS.md) as H3).
 
-For `https://gemini.google.com/images`, the normal image-generation
-workflow **does not** open a model picker, Tools menu, or select Create images.
-The Images page is already in generation mode. The required order is:
+### Connecting from the dashboard
 
-1. Navigate to Images and verify a clean conversation.
-2. Upload and verify the selected reference images.
-3. Fill the Images page editor with the current panel prompt.
-4. Click the Images page submit button and wait for the latest image response.
-5. Validate the returned image, save it to the designated ASIN slot in
-   `output/<ASIN>/generated/`, and record its content hash.
+With the API running locally, open **Settings > Gemini connection** or **Generation > Gemini connection** (admin only, loopback-only by default, rejected while jobs are active):
 
-The code uses the operator-confirmed rich-textarea and submit button XPaths
-in `gemini.selectors.images_prompt_box` and
-`gemini.selectors.images_send_button`, with structural CSS fallbacks.
-The rich-textarea XPath identifies the outer component; the driver fills its
-editable child. The submit XPath identifies the inner span; the driver prefers
-clicking its enclosing button. These selectors can change when Google updates
-the interface. A failed submission will not be automatically repeated when
-the outcome is uncertain.
+1. Click **Connect** to open normal installed Chrome on the dedicated profile and sign in.
+2. Close all windows for that profile, then click **Start saved session**.
+3. Wait for or click **Check login** until the UI reports **ready**.
 
-Image-only mode bypasses the old `ensure_image_model` setting even if it
-remains enabled in an existing local config. Other Gemini routes still use the
-explicit mode-selection logic.
+---
 
-### ChatGPT website provider
+## CLI Workflow (`run.py`, `bot.py`, `.bat`)
 
-Set `generation.provider: chatgpt` in `config.yaml`, or choose **ChatGPT** under **Settings > Generation provider**. This selects browser automation of `https://chatgpt.com/`; it does not call an OpenAI endpoint and does not use an API key. Sign in to ChatGPT in the same dedicated Chrome profile that exposes the configured loopback CDP endpoint (`gemini.cdp_url`; the profile directory and endpoint are still configured under `gemini.*` for both providers).
-
-With this provider selected, `python run.py login`, `python run.py browser-start`, `python run.py auto` and the dashboard's connection panel open `chatgpt.url` instead of Gemini:
-
-1. Close any Chrome window that is using the dedicated profile, then run `python run.py login` and sign in to ChatGPT in the normal Chrome window that opens.
-2. Close that window and run `python run.py browser-start`.
-3. Run `python run.py health --deep`. It reports `needs_login` while chatgpt.com still shows **Log in** / **Sign up**, because the signed-out site displays a prompt box too. Generation refuses to start in that state.
-
-**Plan requirement.** Every request re-uploads the reference photos, so one ASIN needs up to `chatgpt.max_reference_images` uploads for planning plus the same again for each of the eight panels (about 54 uploads at the default of 6), and eight image generations. A Free ChatGPT account cannot do this: its daily upload allowance ran out after fewer than ten photos in testing, after which the attach menu shows "Get Plus for more uploads / Or wait 23 hours to upload again". Use an account whose plan covers that volume. When the allowance is used up the driver reports it within a few seconds, and the batch stops with that reason on every remaining slot instead of retrying each one.
-
-The ChatGPT driver opens a separate ChatGPT tab, loads a new empty conversation for each prompt, checks that the session is signed in, attaches and verifies the reference set, submits once, and captures the image of the newest reply. With parallel generation enabled, it opens bounded independent conversations after the hero panel, using the ChatGPT-specific tab limit. chatgpt.com serves different page markup to different sessions; the driver recognises the signed-in layout, the signed-out layout, and the older markup, and it dismisses the occasional "Which option do you prefer?" comparison screen with **Skip** so the reply can be read. The optional prompt planner uses the same signed-in ChatGPT website to produce JSON for all eight panels; every planned body is wrapped with local source-of-truth, audience, slot, text, and output requirements. Planner failures fall back to deterministic local prompts. The final image is normalized to the configured PNG dimensions and still passes the standard duplicate, reference-echo, provenance, and manual-review workflow.
-
-ChatGPT's web interface, login, image entitlement, image ratio choices, and generated-image DOM are controlled by OpenAI and can change. The current selectors are configurable under `chatgpt.selectors`. A visible composer is only a basic preflight, not proof of image-generation access. Run a small authenticated test batch, inspect the saved images and local logs, and update selectors as needed before production use. An ambiguous submission is not automatically resent. The browser's saved session remains local; the application does not read or store the ChatGPT password or cookies.
-
-### Connect Gemini directly from the frontend
-
-With the API and dashboard running on the same computer, open **Settings >
-Gemini connection** or **Generation > Gemini connection**. The connection
-workflow uses authenticated local API routes and does not require terminal
-commands after the API is running:
-
-1. If Gemini is not connected, select **Connect Gemini**. Normal installed
-   Google Chrome opens with your one dedicated persistent profile. Sign in
-   to Google normally in this window.
-2. Close all windows using that Gemini Chrome profile, then select
-   **Start saved Gemini session** in the dashboard. Chrome starts with a
-   local debugging port and the **same profile**, keeping the session data
-   managed by Chrome itself.
-3. The dashboard checks the Gemini prompt editor in the existing Chrome
-   tab and displays **Gemini ready** only if the editor is visible. You may
-   manually select **Check Gemini login** again. Generation is disabled in
-   the UI when the connection has been confirmed unavailable.
-
-If Google expires the session, close the automated Chrome and select
-**Sign in again**, sign in normally and restart the saved session. If you
-already have a saved profile, you do not need to reconnect on every restart.
-An existing debugging endpoint alone never proves Google login or Gemini
-image-generation quota.
-
-Browser launch and verification endpoints accept the local dashboard bearer
-token and require the request to originate from the API machine's loopback
-interface. They reject requests while a generation or other pipeline job is
-active. This dashboard controls the Chrome installation on the **API computer**,
-not on another computer opening a remote frontend. The API must be installed
-and running there.
-
-**Cookie handling:** The browser stores its own login cookies in the fixed
-`gemini.user_data_dir` folder, which is not tracked in Git. The API does not
-copy cookie values, put them in a database, send them to the frontend, or
-store them in application-managed browser storage. Do not delete, move or
-replace this profile directory. Google may still expire or revoke sessions.
-
-## CLI workflow
-
-Supply an ASIN with `--asin`, a comma-separated list with `--asins`, or a file with one ASIN or Amazon product URL per line. Blank lines and `#` comments are allowed. ASINs must contain exactly ten letters or digits. Invalid tokens and missing files fail instead of silently shrinking the requested batch.
+Supply ASINs via `--asin`, comma-separated `--asins`, or a file with one ASIN or Amazon URL per line (`#` comments allowed). Use `--out <folder>` to isolate runs under `output/<folder>/<ASIN>/` (same folder name for `scrape`, `generate`, `clean`, and `status`).
 
 ```sh
+# Browser lifecycle & diagnostics
+python run.py login
+python run.py browser-start
+python run.py browser-status
+python run.py health              # add --deep for live UI check
+python run.py probe --interactive --steps
+
+# Pipeline stages
 python run.py scrape --asin B0DEMO1234
 python run.py generate --asin B0DEMO1234
+python run.py generate --asin B0DEMO1234 --dry-run
+python run.py generate --asin B0DEMO1234 --slots 01_hero_white,03_side_view --force
+python run.py generate --asin B0DEMO1234 --notes "Keep the supplied trim pattern visible"
+python run.py all --asins data/asin.txt --out seller-a --limit 5
+python run.py one --asin B0DEMO1234
+python run.py auto --asin B0DEMO1234   # auto-starts Chrome CDP + scrape + generate
+python run.py clean --asin B0DEMO1234
 python run.py status --asin B0DEMO1234
 
-python run.py all --asins data/asin.txt
-python run.py one --asin B0DEMO1234
-python run.py generate --asins "B0DEMO1234,B0DEMO5678" --limit 2
+# Servers
+python run.py api                      # loopback FastAPI (recommended over python -m src.api_server)
+python run.py dashboard                # Vite dev server
+python run.py serve --lan-ip 192.168.0.226 --caddy "C:\Tools\Caddy\caddy.exe"
 ```
 
-The ASINs shown here are examples. Replace them with real product ASINs.
+Exit codes: `0` success, `1` operational/partial failure, `2` invalid input/setup, `130` interrupted.
 
-### Batch or seller folders (`--out`)
+- **Windows wrappers**: `run.bat`, `login.bat`, `scrape.bat`, `generate.bat`, `clean.bat` require `.venv\Scripts\python.exe` and preserve exit codes.
+- **Local JSON interface (`bot.py`)**: `python bot.py status <ASIN>`, `python bot.py generate <ASIN...> [--force]`, `python bot.py clean <ASIN>` emit JSON on stdout and logs on stderr.
 
-Add `--out <folder>` to keep a batch or seller separate. Everything for that run is read from and written to `output/<folder>/<ASIN>/` instead of `output/<ASIN>/`:
+---
 
-```sh
-python run.py all --asins data/seller-a.txt --out seller-a
-python run.py generate --asin B0DEMO1234 --out seller-a
-python run.py status --asin B0DEMO1234 --out seller-a
-```
+## Dashboard, RBAC, Sellers & Worker Topology
 
-Use the same `--out` value for `scrape`, `generate`, `clean` and `status`, because each folder has its own product data, references and manifest. The name must be a single folder (letters, digits, dot, underscore or hyphen, at most 64 characters); paths such as `../x` or `a/b` are rejected. In the dashboard, the **Output** box in the top bar selects the same folder for every page and every job it queues.
-
-`scrape` collects product facts and the currently selected gallery, validates downloaded image contents, and atomically refreshes the base image set. It stops a CAPTCHA attempt with an explicit failure. Scraping uses the `browser` profile settings, while generation uses the provider selected in `generation.provider` and its matching settings. Marketplace localization follows the page and browser session; postal-code selection is not automated.
-
-`generate` requires a successful `product.json` and valid product references. `all` and `one` scrape first, then generate. Failures remain in batch totals. Exit status is `0` for the requested operation succeeding, `1` for operational or partial failure, `2` for invalid input or setup, and `130` for interruption. A generated bundle still requires manual review.
-
-### Resume, selected slots, and prompt preparation
-
-```sh
-# Prepare prompts from already-scraped inputs without contacting the selected website:
-python run.py generate --asin B0DEMO1234 --dry-run
-
-# Regenerate a selected panel:
-python run.py generate --asin B0DEMO1234 --slots 01_hero_white --force
-
-# Select multiple canonical slot IDs:
-python run.py generate --asin B0DEMO1234 --slots 02_back_view,03_side_view
-
-# Add product-specific creative notes:
-python run.py generate --asin B0DEMO1234 --notes "Keep the supplied trim pattern visible"
-```
-
-Resume requires current, decodable files with the recorded hashes, exact configured output format and dimensions, and matching input/prompt provenance. A manifest entry alone is insufficient. `--force` replaces selected completed slots and invalidates their prior review. `--dry-run` suppresses website generation and AI planning; `all --dry-run` can still scrape Amazon because prompt preparation needs product inputs.
-
-With the Gemini provider, generation starts a verified empty chat for each ASIN batch. With `gemini.parallel_tabs` (default `8`, range `1`-`8`), pending slots open up to eight independent Gemini tabs concurrently on the Playwright thread, stagger reference uploads and prompt submissions via `gemini.parallel_stagger_sec`, and capture/validate results as each tab completes. ChatGPT uses one fresh conversation per request with its independent `chatgpt.parallel_tabs` limit (default 7, range 1–8). For both providers, the default `<provider>.parallel_anchor_first: true` generates the hero alone before the remaining tabs, establishing model identity when applicable; set it to `false` to allow a single concurrent group. Setting the provider tab limit to 1 runs sequentially. An uncertain ChatGPT submission or upload limit blocks further submissions in that ASIN batch; already submitted tabs can finish. ChatGPT parallel attempts are not automatically resent. References are validated before upload, and the exact completed attachment count must match. Per-slot reference, model, and new-chat settings are honored. Prompts are sent once; an ambiguous submission outcome fails that attempt without an automatic resend (halting unsubmitted tabs while allowing already-submitted parallel tabs to finish). Resume reuses every completed slot that still matches its recorded provenance and generates only the missing or invalid slots; `--force` regenerates all selected slots. Subsequent retry or resume seeds the identity context from the accepted model anchor.
-
-### Browser diagnostics
-
-```sh
-python run.py probe
-python run.py probe --interactive --steps
-```
-
-The probe writes local DOM inventories, HTML, screenshots, and suggested selectors under `logs/gemini/`. These files can contain account and conversation information. Review them locally before sharing. Suggested selectors are candidates for `gemini.selectors`; they are not automatically trusted or installed. Gemini's changing interface may require updated selectors. Probe steps inspect controls; they do not submit an image prompt automatically.
-
-### Windows wrappers and JSON commands
-
-`run.bat` forwards its arguments directly to `run.py`. `login.bat`, `scrape.bat`, `generate.bat`, and `clean.bat` select their corresponding command. All require `.venv\Scripts\python.exe` and preserve Python's exit code.
-
-```bat
-run.bat generate --asin B0DEMO1234
-scrape.bat --asins data\asin.txt
-```
-
-For a local script integration:
-
-```sh
-python bot.py status B0DEMO1234
-python bot.py generate B0DEMO1234 --force
-python bot.py clean B0DEMO1234
-```
-
-`bot.py` emits a single JSON result on stdout and logs on stderr. It does not connect to a messaging platform or send messages. Status always reports eight expected slots and shares the API's read-only source, prompt, template, and settings provenance checks. It validates the recorded files and distinguishes generated panels from approved panels.
-
-## Dashboard and authenticated API
-
-### First-time administrator setup (also required when upgrading)
-
-On the backend Windows computer, open the repository with its Python environment active:
+### First-time setup
 
 ```sh
 python -m pip install -r requirements.txt
-python -m src.auth create-admin
-python -m src.api_server
+python -m src.auth create-admin    # works only when data/auth.sqlite3 is empty
+python run.py api
 ```
 
-The administrator command prompts for a username, display name and password (at least 15 characters). It works only while the user database is empty. If you forget the administrator password, run `python -m src.auth reset-admin` locally. There are no default accounts, public registration routes, or legacy bearer-token fallback. Old `API_TOKEN`, `api.auth_token`, and `.api-token` credentials are no longer accepted: remove them when the upgrade is verified. Existing output folders, config, and job history are retained.
-
-Start the local frontend in another terminal:
+Start the dashboard in a second terminal:
 
 ```sh
 cd frontend
@@ -329,260 +239,148 @@ npm ci
 npm run dev
 ```
 
-Open `http://127.0.0.1:5173`, use the local API URL and sign in with your new administrator account. Administrators can create named employees or additional administrators in **User management**, change roles, deactivate accounts, reset temporary passwords and review recent account activity. New users must change their temporary password before entering the workspace. A disabled account, changed role or changed password revokes its existing sessions. Passwords use salted scrypt hashes, and only token hashes are stored in the authentication database. Sessions expire after 12 hours or 30 minutes without a request; login attempts are throttled. The dashboard retains its session token in tab-scoped session storage, not URLs or persistent local storage. Each new job records the authenticated creator's user ID; historical jobs may not have an owner.
+Open `http://127.0.0.1:5173` and sign in with your administrator account (minimum 15-character password). Forgot the admin password? Run `python -m src.auth reset-admin` locally. Legacy `API_TOKEN`, `api.auth_token`, and `.api-token` credentials are no longer accepted.
 
-### Seller management and employee access (Phase 2)
+> [!NOTE]
+> Always prefer `python run.py api` over `python -m src.api_server` behind a reverse proxy: `run.py api` enables `proxy_headers=True` and `forwarded_allow_ips="127.0.0.1"`, whereas `src/api_server.py`'s `__main__` block does not.
 
-The administrator can open **Seller management**, create a seller with a permanent storage folder and assign one or more active employees. Employees complete their temporary password change and then see only their assigned active sellers in the workspace selector. A user with no assigned seller can manage their account but cannot access product data. Global settings, provider browser controls, user management, unregistered output folders and the default folder remain administrator-only.
+### Security & access model (Phases 1–2)
 
-- Seller folders are stored directly under the configured output root as `<output.root>/<seller-folder>/<ASIN>`. A seller's display name may be changed; the folder identity cannot. Register an existing batch folder explicitly using **Register an existing output folder**. This makes its existing products visible to the assigned employees, so inspect the contents before adoption. No existing files are moved or deleted. Products at the default root are not adopted automatically; back them up, then move the intended ASIN directories into the appropriate seller folder with the backend stopped before registering/assigning them. Do not move the same product folder into several sellers without deliberately making independent copies.
-- The server checks the authenticated account, current assignment and registered folder on every operational request, including exact image URLs, ZIP downloads, plans, review updates, statistics, cleanup, and job mutations. Employees can work on all products in their assigned seller; coworkers assigned the same seller may view its jobs but only the owner or an administrator can control them. The same ASIN can exist independently in different sellers.
-- Job records created after registration carry an immutable seller ID and a server-derived owner. Scrape-to-generation follow-ups and retries retain the seller scope; the retry records the operator who requested it. Old unbound job history stays administrator-only. An administrator requeuing an old job in a registered folder creates a new seller-bound job.
-- Assignments can be changed at any time. An employee loses API access immediately when removed; the dashboard refreshes the assigned seller list periodically. Already accepted jobs belong to the seller and may finish even if their submitter loses access; the administrator can cancel them. A seller must have no unfinished jobs before archiving; archives preserve files and are read-only for admins. Disabling a user or changing their role removes assignments and revokes sessions. Re-enabling them requires explicit reassignment.
-- Tracking for every non-default output folder uses its own `tracking.csv` when tracking is enabled. The previous global CSV/Google Sheet is not read or updated for scoped folders, preventing same-ASIN collisions. Existing global tracking history remains unchanged; manifests and product files continue to be the source of truth. A separate per-seller Google Sheets integration is not included.
-- The registry, memberships and assignment audit are created additively in the existing authentication SQLite database. Once a seller is registered, changing the configured output root is rejected, even at startup, to prevent accidental rebinding of seller folders. Do not manually rename registered folders, change the root, or link folders to other locations. Back up `auth.sqlite3`, job SQLite data, the configuration and seller output folders together with the backend stopped before upgrading. Restore them as a consistent set if recovery is needed.
+- **User management**: Admins create named employees/admins, assign roles, deactivate accounts, reset temporary passwords (forced change on next login), and review audit logs. Passwords use salted `scrypt`; sessions store SHA-256 token hashes (12 h TTL / 30 min idle); role/active/password changes revoke all sessions and employee seller memberships.
+- **Seller management**: Admins create permanent seller folders (`<output.root>/<folder>/<ASIN>`) or explicitly adopt existing folders (**Register an existing output folder**), assign active employees, rename display names, or archive idle sellers (read-only). Once any seller is registered, changing `output.root` is blocked (HTTP 409).
+- **Authorization**: Employees access only their assigned active sellers across every route (images, ZIPs, shot examples, plans, reviews, stats, cleanup, jobs). Default folder, unregistered folders, global settings, user/seller management, and browser controls are admin-only.
+- **Tracking isolation**: Non-default output folders write to their own `<out_root>/tracking.csv` instead of the global CSV or Google Sheet.
 
-Job execution still uses one worker and the central shared provider session. Separate browser instances/profiles and per-user concurrent generation are a later phase; creating multiple accounts does not multiply the provider account's quota.
+### Dedicated per-user generation browsers (Phase 3)
 
-The user database defaults to `data/auth.sqlite3` (override with `api.auth_db`). Keep the database and the server's configuration private, back them up safely and set restrictive Windows filesystem ACLs for the backend service account. Do not put this data in a shared employee-accessible network folder or repository. Amazon API credentials are write-only in settings; blank updates preserve existing credentials. Remove a credential deliberately in local config while the API is stopped.
+By default, `api.worker_mode` is `shared` (one worker, one shared Chrome CDP session). To run separate sellers concurrently (up to `3` workers):
 
-### Remote LAN access
+1. Create accounts in **User management** and copy each internal user ID from **Generation browsers**.
+2. Stop the API and edit the **top-level `api:`** mapping in `config.yaml` (ensure there is **no** nested `api: api:` block):
 
-Remote clients require HTTPS. The API rejects password and session traffic over non-loopback HTTP, even on a trusted LAN. Do not expose the Vite development server, Python listener or Chrome CDP endpoint to employees or to the public internet.
+```yaml
+api:
+  host: 127.0.0.1
+  port: 8000
+  allowed_origins: [http://localhost:5173, http://127.0.0.1:5173]
+  worker_mode: dedicated
+  max_workers: 3
+  max_parallel_tabs: 8
+  worker_profile_root: ".browser-profile-workers"
+  worker_profiles:
+    "0123456789abcdef0123456789abcdef": 9301
+    "fedcba9876543210fedcba9876543210": 9302
+    "abcdef0123456789abcdef0123456789": 9303
+```
 
-#### Recommended: one-command secure LAN launcher
+3. Requirements: unique loopback ports distinct from shared/scraper CDP ports, `gemini.browser_mode: existing`, CSV tracking (not `gspread`), and `worker_profile_root` outside `output.root` and personal Chrome profiles.
+4. Restart the API, then in **User management > Generation browsers** on the API host: **Connect** → sign in → close Chrome windows for that profile → **Start saved session** → **Check editor**.
+5. Concurrency rules: distinct users on distinct non-default sellers run in parallel; same user, same seller, default folder, or concurrent `scrape` jobs serialize. Tab budget divides conservatively (`floor(max_parallel_tabs / max_workers)`, capped by `<provider>.parallel_tabs`).
 
-Install Node.js 22.12+ and [Caddy 2](https://caddyserver.com/download) on the central Windows computer. Download the standard Windows build for your architecture from Caddy's official site and extract the executable as, for example, `C:\Tools\Caddy\caddy.exe`. Check its version with `& "C:\Tools\Caddy\caddy.exe" version`. Create an administrator only if one does not already exist.
+Independent Chrome profiles do **not** bypass provider quotas or terms. Keep all CDP ports loopback-only.
 
-Stop the standalone API and Vite dashboard first. From the repository root with the Python environment active, run the following (replace the example address with the actual private IPv4 address of the host, confirmed with `ipconfig`):
+### Durable jobs & manual review
+
+Jobs persist in `data/jobs.sqlite3` (`api.jobs_db`, WAL mode) with a single-manager `.worker.lock`. Never run multiple Uvicorn workers against this queue. Pause and cancel apply at safe checkpoints (not mid-request); interrupted jobs require explicit **Retry**. Manual approve/reject decisions bind to the current file SHA-256 and invalidate whenever bytes or input proofs change.
+
+---
+
+## Remote LAN Access (HTTPS Gateway)
+
+The API rejects password and session traffic over non-loopback HTTP. Do not expose port `8000`, `5173`, or Chrome CDP ports to the LAN or internet.
+
+### Recommended: one-command launcher (`run.py serve`)
+
+Install Node.js 22.12+ and [Caddy 2](https://caddyserver.com/download), stop any standalone API/Vite process, and run (substituting your host's private IPv4 address from `ipconfig`):
 
 ```powershell
-python -m pip install -r requirements.txt
 python run.py serve --lan-ip 192.168.0.226 --caddy "C:\Tools\Caddy\caddy.exe"
 ```
 
-If Caddy is on PATH, omit `--caddy`. The launcher installs locked frontend dependencies when necessary, builds the dashboard for same-origin API access, and starts one API process on `127.0.0.1:8000` and one HTTPS gateway bound only to the supplied LAN IP and loopback. It checks certificate-validated dashboard and API availability before reporting readiness. No Vite development server or publicly listening API is required. Press Ctrl+C to stop both processes. The existing configuration, accounts and output are preserved. Optional flags: `--https-port` (default 8443), `--api-port` (default configured API port), and `--config`.
+Omit `--caddy` if `caddy` is on `PATH`. The launcher builds the dashboard for same-origin API access, binds FastAPI to `127.0.0.1`, starts Caddy on `https://<lan-ip>:8443` and `https://127.0.0.1:8443`, verifies TLS + API health, and prints the public CA certificate path and SHA-256 fingerprint. Optional flags: `--https-port` (default `8443`), `--api-port`, `--config`.
 
-The example employee URL is `https://192.168.0.226:8443`. The host-only administrator URL is `https://127.0.0.1:8443`; keep provider-browser controls restricted to that local address. Employees can work only in sellers assigned by the administrator.
+**One-time CA trust on each participating Windows PC:**
 
-**One-time certificate trust on every participating Windows PC (including the host):**
+Distribute **only** the printed `amazon-image-workspace-root.cer` (never the CA signing key stored under `%LOCALAPPDATA%\AmazonImageAutomation\lan\...`). Verify its SHA-256 hash matches the host administrator's fingerprint before importing:
 
-1. The launcher prints the exact public CA certificate path and its SHA-256 fingerprint. Securely distribute **only** the printed `amazon-image-workspace-root.cer` file. Do not distribute the CA signing keys or entire Caddy storage folder.
-2. In the receiving user's PowerShell, compare the file's SHA-256 against the fingerprint obtained directly from the host administrator via a trusted channel. Only if they are identical, import it into that user's Windows root store:
+```powershell
+(Get-FileHash -Algorithm SHA256 -LiteralPath "C:\path\amazon-image-workspace-root.cer").Hash
+Import-Certificate -FilePath "C:\path\amazon-image-workspace-root.cer" -CertStoreLocation Cert:\CurrentUser\Root
+```
 
-   ```powershell
-   (Get-FileHash -Algorithm SHA256 -LiteralPath "C:\path\amazon-image-workspace-root.cer").Hash
-   Import-Certificate -FilePath "C:\path\amazon-image-workspace-root.cer" -CertStoreLocation Cert:\CurrentUser\Root
-   ```
-
-3. Restart the browser if necessary. Open the HTTPS URL and confirm there is no certificate warning before providing credentials. Never bypass a certificate warning. On managed computers, ask IT to distribute and trust the verified CA instead. Remove the trust root when this deployment is retired.
-
-The dedicated CA is stored outside the repository under the host operator's local application data (on Windows, `%LOCALAPPDATA%\AmazonImageAutomation\lan\...`). Keep this directory private using restrictive OS permissions; anyone who obtains its signing key could issue certificates trusted by participating PCs. Run the same installation from the same OS account to retain the existing CA. A corporate-managed CA is preferable where available.
-
-If a client cannot connect, verify the Windows network/firewall configuration. An administrator may allow only the HTTPS port for the trusted local subnet, for example on an authorized Private-profile network:
+Optionally allow **only** the HTTPS port from the local subnet on a Private network:
 
 ```powershell
 New-NetFirewallRule -DisplayName "Amazon Image Workspace HTTPS" -Direction Inbound -Action Allow -Protocol TCP -LocalAddress 192.168.0.226 -LocalPort 8443 -RemoteAddress LocalSubnet -Profile Private
 ```
 
-Use the actual address and port. Do not change an untrusted network to Private just to make this work; ask IT if the network is managed. From a client, check `Test-NetConnection 192.168.0.226 -Port 8443`. Never open port 8000, 5173, Chrome CDP ports, or router port forwarding for this deployment. Reserve the host's LAN address in DHCP if possible. If it changes, restart with the new address and update the firewall rule; the same host installation retains its CA.
+For an organization-managed reverse proxy instead, build with `VITE_API_URL=same-origin`, proxy `/api/*` to loopback FastAPI (`run.py api`), serve `index.html` for SPA routes, strip untrusted forwarded headers, and list exact HTTPS origins in `api.allowed_origins` if separate.
 
-#### Alternative: organization-managed HTTPS proxy
+---
 
-A trusted existing TLS reverse proxy can serve the built frontend and forward `/api/*` to the loopback API. Set `VITE_API_URL=same-origin` in the build environment (or set the HTTPS dashboard origin), replace untrusted forwarded headers, forward the real client address and HTTPS scheme, and serve `index.html` for SPA routes. Keep Uvicorn's trusted forwarded-proxy list restricted to the local proxy; never trust arbitrary client IPs. If frontend and API origins differ, add the exact HTTPS frontend origin to `api.allowed_origins`. Browser connection controls remain host-local unless `api.allow_remote_browser_controls: true` is explicitly configured; only authenticated administrators can use those controls.
+## Optional Watermark Cleanup
 
-The dashboard provides scraping, slot selection, generation jobs, image review, optional cleanup, settings, and real job controls. When `studio.auto_generate_after_scrape` is enabled, a completed scrape queues a linked generation job for successfully scraped ASINs only. Scraping and generation have independent progress and results. SQLite stores jobs in `data/jobs.sqlite3` by default, configurable with `api.jobs_db`. Use one API worker process; a process lock prevents conflicting workers from sharing its job database. CLI/API file mutations also share an output-directory operation lock.
-
-Pause and cancel take effect at safe checkpoints. They do not interrupt an external browser call already in progress. After a process shutdown, interrupted jobs remain visible; the operator chooses Retry, which resumes from validated outputs. Settings persist atomically, preserve private values, and cannot be changed while jobs are queued or active.
-
-A slot becomes technically complete after its file checks pass. Approval or rejection is a separate explicit decision bound to the current file hash. Regeneration or cleanup that changes the file invalidates that decision. Health reports browser endpoint observations; it does not claim verified Google authentication or live generation success.
-
-The shipped configuration is for local or trusted-LAN operation. Public internet hosting requires a separate deployment design covering TLS, authentication, browser access, and filesystem isolation. Do not run multiple Uvicorn workers against this local worker design.
-
-## Optional watermark cleanup
-
-Cleanup is **disabled by default**. The remover engine, ONNX model, and its Python dependencies are external and are not bundled with this repository. To enable it, configure:
+Disabled by default. Requires an external remover engine (`wm_core.py`, `cv2`, `numpy`, `onnxruntime`, and `lama_fp32.onnx`) not bundled with this repository:
 
 ```yaml
 watermark:
   enabled: true
   engine_dir: /absolute/path/to/remover
-  python: /absolute/path/to/remover/.venv/bin/python
+  python: /absolute/path/to/remover/.venv/bin/python  # .venv\Scripts\python.exe on Windows
   model: /absolute/path/to/remover/models/lama_fp32.onnx
   device: cpu
   threads: 0
   timeout_sec: 180
 ```
 
-On Windows, use the remover's `.venv\Scripts\python.exe` path. If `python` is omitted, the wrapper looks for the remover's local virtual environment and then the current Python interpreter. `wm_core.py`, its dependencies, and the model must be available.
+When enabled, slots fail closed unless cleanup returns `removed` or `no-mark` without residual-mark failure. Originals and hash-bound proofs are kept in `generated/_with_watermark/`. Run standalone cleanup via `python run.py clean --asin <ASIN>`.
 
-When enabled, each generated panel must return `removed` or `no-mark`, without a residual-mark failure, before it can count as complete. A missing engine, timeout, nonzero worker exit, encoder failure, invalid output, or unconfirmed cleanup fails the slot. Replacement is atomic. Pre-clean originals under `generated/_with_watermark/` are bound to the accepted output by original and output SHA-256 hashes; stale backups are not treated as current references.
+> [!NOTE]
+> `src/wm_clean.py` and the Watermark page currently target legacy 8-panel `SLOT_IDS` directories only and do not yet support `catalog-master/` or `marketplaces/<mp>/` directories (see [DOCUMENTATION/ANALYSIS.md](DOCUMENTATION/ANALYSIS.md), M1).
 
-To clean an existing bundle explicitly:
+---
 
-```sh
-python run.py clean --asin B0DEMO1234
+## Output Layout & Tracking
+
+```text
+<output.root>/<seller-or-folder>/<ASIN>/
+├── product.json                        # Scraped product facts and status
+├── base_images/                        # Validated reference images (current scrape)
+├── shot_examples/<shot_id>/<sha>.jpg   # Optional composition examples (up to 3 per shot)
+├── catalog-master/                     # Current shared marketplace masters (PR #20–#21)
+│   ├── prompts/
+│   ├── generated/shot_*.png            # Default 2250×3000 PNG masters
+│   ├── manifest.json
+│   └── README.md
+├── marketplaces/<mp>/                  # Legacy PR #19 per-marketplace outputs (read-only/compat)
+├── prompts/                            # Legacy 8-panel prompts & planning cache
+├── generated/                          # Legacy 8-panel PNGs + _with_watermark/ + clean_report.json
+├── manifest.json                       # Legacy 8-panel manifest
+└── README.md                           # Technical + human-review checklist
 ```
 
-Standalone cleanup operates on manifest-recorded images, updates their technical state and fingerprints, invalidates approvals of changed bytes, and refreshes the bundle index. If cleanup settings change, a recorded generation digest can establish that the product, references, prompt, and generation settings are unchanged. Only successful cleanup of the accepted original bytes can then update the full settings provenance. A stale source, changed image, missing proof, or previously unaccepted slot cannot become current through cleanup. Legacy outputs without sufficient proof require regeneration. Disabled cleanup or missing generated inputs produces a nonzero command result. Inspect cleaned product edges and text manually; a detector result does not certify visual quality.
+Default tracking uses locked atomic CSV (`data/tracking.csv`, or `<out_root>/tracking.csv` when scoped). Optional Google Sheets tracking (`sheet.backend: gspread`) applies to the default folder only. Keep browser profiles, `.env`, `config.yaml`, SQLite DBs, diagnostics (`logs/gemini/`), and product data private.
 
-## Output and tracking
+---
 
-Each `output/<ASIN>/` directory (or `output/<folder>/<ASIN>/` with `--out <folder>`) contains:
-
-| Path | Content |
-|---|---|
-| `product.json` | Scraped product facts and scrape status |
-| `base_images/` | Validated product references from the current successful scrape |
-| `prompts/` | Generated prompt files and local planning artifacts |
-| `generated/<slot_id>.png` | Canonical panel outputs |
-| `generated/_with_watermark/` | Optional originals and hash-bound cleanup provenance |
-| `generated/clean_report.json` | Explicit standalone cleanup results |
-| `manifest.json` | Stage state, slot attempts, input/output hashes, and review decisions |
-| `README.md` | Technical and human-review checklist for the bundle |
-
-The default tracker is a locked CSV at `data/tracking.csv`. Optional Google Sheets tracking uses `sheet.backend: gspread`, a spreadsheet ID, worksheet name, and service-account credentials. Share the target spreadsheet with that service account. The sheet is a tracker; the bundle files and manifest remain the output record. Keep browser profiles, credentials, tokens, diagnostics, and generated product data private.
-
-## Verification
+## Verification & Known Issues
 
 ```sh
 python -m pip install -r requirements-dev.txt
-python -m pytest -q
+python -m compileall -q src run.py bot.py
 python -m pyflakes src run.py bot.py
+python -m pytest -q
 
 cd frontend
 npm ci
 npm run typecheck
-npm test
-# Run with the repository Python environment active:
-npm run test:api
+npm test -- --run
+npm run test:api     # requires active Python env
 npm run build
 ```
 
-The Python suite exercises orchestration, reference and duplicate rejection, atomic writes, browser ownership, upload confirmation, uncertain submissions, resume invalidation, provenance, tracking, API authentication, persistent jobs, review, and CLI failure reporting. Frontend tests exercise real request shapes and UI behavior; the separate HTTP integration suite starts a temporary Python API with fixture files and its external worker disabled. These tests do not scrape Amazon, authenticate to Google, or generate a live image.
+- Live end-to-end tests in `tests/test_e2e_workflow.py` are skipped unless `AMZ_LIVE_E2E=1` is set with an authenticated Chrome session.
+- The live Caddy TLS test in `tests/test_lan.py` requires `caddy` on `PATH` (enforced in Linux CI via `AMZ_REQUIRE_CADDY=1`).
+- Before production batches, run one real ASIN end to end (including marketplace JPEG export) and inspect all outputs visually.
 
-The live end-to-end checks in `tests/test_e2e_workflow.py` launch Chrome, scrape a real ASIN, and can generate real Gemini images, so they are skipped by default. Enable them deliberately with `AMZ_LIVE_E2E=1` and an authenticated Gemini profile:
-
-```sh
-# Windows PowerShell
-$env:AMZ_LIVE_E2E = "1"; python -m pytest -q tests/test_e2e_workflow.py
-# macOS / Linux
-AMZ_LIVE_E2E=1 python -m pytest -q tests/test_e2e_workflow.py
-```
-
-Before using the pipeline for a production batch, complete one real ASIN end to end in your configured browser and inspect all eight panels, retry behavior, product details, source/model consistency, text, and review decisions. Account availability and a changing web interface remain external dependencies.
-
-### Phase 3: dedicated user generation browsers
-
-The default is still one shared Chrome session and one worker. To run separate
-seller jobs concurrently, the host administrator can opt into dedicated mode:
-
-1. In User management, create accounts and copy each internal user ID from
-   Generation browsers. Assign their sellers as usual.
-2. Stop the API and any standalone pipeline commands. Edit the existing
-   `api:` mapping in the host's private `config.yaml` (do not add a duplicate
-   mapping). For three users, for example:
-
-   ```yaml
-   worker_mode: dedicated
-   max_workers: 3
-   max_parallel_tabs: 8
-   worker_profile_root: ".browser-profile-workers"
-   worker_profiles:
-     "0123456789abcdef0123456789abcdef": 9301
-     "fedcba9876543210fedcba9876543210": 9302
-     "abcdef0123456789abcdef0123456789": 9303
-   ```
-
-   Use actual IDs. Each port must be different from the shared/scraper CDP
-   ports and all other user ports. Keep `gemini.browser_mode: existing` for
-   either provider. Use CSV tracking. Profile directories must be outside seller
-   output folders; never copy or share Chrome cookie stores.
-3. Install updated requirements, rebuild the frontend, and restart the API
-   and trusted HTTPS dashboard. In User management on the API computer, select
-   Connect for each assigned user. Complete provider sign-in normally, close
-   all windows for that profile, select Start saved session, and Check editor.
-   Keep those separate automation Chrome windows open. Only administrators
-   can control these profiles; employees submit jobs via the dashboard.
-4. Test different employees on different assigned sellers, then confirm jobs for
-   the same employee or seller wait. A paused running job retains its worker
-   and profile; cancel or resume it to release that worker. The Amazon scraper
-   uses its separate common session, so scrape jobs are serialized with each
-   other. All output operations are still locked per seller.
-
-The selected generation provider applies to each worker. The tab budget is
-divided conservatively across configured workers (8 total with 3 workers
-allows 2 concurrent generation tabs per worker). The provider's own lower
-parallel-tab setting still applies. A maximum of 24 total tabs is configurable,
-but independent Chrome profiles do not create additional account allowance.
-Only share an account if the provider and your organization authorize it.
-Do not attempt to bypass limits or account restrictions. Start with a small
-budget and confirm actual host resources and provider behavior. Browser ports
-are loopback-only. Do not expose them through Caddy, a firewall rule, or a
-remote tunnel. Keep the Windows account and profile storage private.
-
-Existing ASIN requests reuse the exact saved creative plan and verified model
-anchor when source and generation settings match. Notes apply to a newly
-created plan, not a continuation. A selective replacement resets review and
-applies any correction notes only to selected images while retaining the other
-current images and their identity.
-Replacing the full eight-image set explicitly creates a fresh plan and
-clears prior approvals. Changed product facts, reference pixels, or generation
-settings still invalidate old provenance; old approvals are never transferred
-to changed inputs. A retry resumes valid outputs rather than replacing them.
-
-## Marketplace generation workspace
-
-The Generation page now uses the selected target marketplace and **saved Amazon product facts**, not manual Creative Notes or a user-selected category. Enter already-scraped ASINs, select a marketplace, load image requirements, and select the desired slots for each product. Mixed-category batches can have different slot counts and dimensions. The server recomputes and validates each profile before queueing and again at execution. Missing/failed scrapes must be corrected first.
-
-| Target | Apparel production preset | Other categories |
-| --- | --- | --- |
-| Amazon India | 1536 × 2048 (3:4) | 2000 × 2000 (1:1) |
-| Myntra | 1200 × 1600 (3:4) | 1200 × 1600 (3:4) |
-| Flipkart | 1500 × 2000 (3:4) | 1600 × 1600 (1:1) |
-| AJIO | 1600 × 2000 (4:5) | 1600 × 2000 (4:5) |
-
-These are versioned production presets, not a guarantee of listing approval. Amazon's
-[India image requirements](https://sellercentral.amazon.in/help/hub/reference/external/G9D4LHG7VDLCMHTY)
-and [clothing guide](https://sellercentral.amazon.in/gp/help/external/G200498950?locale=en-IN)
-inform its defaults. The [Myntra](https://documentation.fynd.com/commerce/docs/openapi/listings-management/myntra/image-guidelines-myntra),
-[Flipkart](https://documentation.fynd.com/commerce/docs/openapi/listings-management/flipkart/image-guidelines-flipkart)
-and [AJIO](https://documentation.fynd.com/commerce/docs/openapi/listings-management/ajio/image-guidelines-ajio)
-presets use the Fynd integration guidelines; confirm the marketplace's current
-seller vertical template before upload. Unknown categories use conservative
-generic slots with a warning. Category eligibility, missing source angles,
-actual product fidelity, image content, and account-specific restrictions require human review.
-Do not publish generated images that misrepresent the real product.
-
-The server resolves categories from the scraped breadcrumb, title and type
-attributes, including apparel (sarees, ethnic sets, topwear, bottomwear and kids),
-footwear, jewellery, accessories, bags, beauty, grocery, electronics and home.
-The preset supplies the slot instructions, dimensions and background; client requests
-cannot override these values. Existing plans and valid completed images are reused
-within each marketplace set, unless explicit replacement is selected.
-
-Storage is additive:
-`<seller>/<ASIN>/marketplaces/<marketplace>/{generated,prompts,manifest.json}`.
-Original `product.json` and `base_images` are read from the original ASIN directory.
-Legacy eight-panel outputs remain untouched and accessible as **Legacy image set**
-in Image Library. Select the new marketplace in Image Library to review its plan,
-approve/reject individual slots, regenerate and download the selected set.
-ZIP exports contain JPEG files with exact preset dimensions and 72 DPI/sRGB
-metadata (Amazon variant codes and AJIO sequence names where applicable).
-Myntra and AJIO enforce the documented JPEG file-size ranges at export;
-if the image cannot meet the range at the target dimensions, export fails rather
-than resizing, fabricating bytes or silently returning a nonconforming file.
-Individual preview downloads remain PNG masters.
-
-Existing CLI, auto-generation after scrape, and legacy API contracts are preserved.
-The latter continue to use the legacy pack; disable `studio.auto_generate_after_scrape`
-if you want only manually selected marketplace jobs. Marketplace jobs are visible in
-the job queue; the existing dashboard aggregate totals and legacy tracking CSV
-continue to describe legacy image sets. Dedicated browser profiles and seller
-authorization are unchanged. No database migration is needed.
-
-Before deploying, run one authenticated generation and JPEG export per marketplace,
-including a square hard-goods image and AJIO 4:5 image. Provider web interfaces
-may not honor all requested ratios; mismatched images are rejected, not silently
-stretched to the requested size. An offline pass cannot certify that Gemini or
-ChatGPT currently supplies every requested aspect ratio.
+For active bugs and prioritized cleanup items — including the **double-nested `api.api.*` block in local `config.yaml`**, **`provenance.py` omitting `gemini.url`/`max_reference_images`**, **`api_fetcher.py` config/SP-API bugs** (PA-API 5.0 and SP-API credentials are currently ineffective until aligned), **`.gitignore` UTF-16LE corruption**, and **frontend `Settings.tsx` `required` attributes** — see [DOCUMENTATION/ANALYSIS.md](DOCUMENTATION/ANALYSIS.md).
